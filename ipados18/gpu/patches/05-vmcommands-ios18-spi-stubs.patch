@@ -1,0 +1,169 @@
+diff --git a/driver/metal/VMCommands.m b/driver/metal/VMCommands.m
+--- a/driver/metal/VMCommands.m
++++ b/driver/metal/VMCommands.m
+@@ -121,6 +121,20 @@
+ - (void)waitForFence:(id<MTLFence>)fence {}
+ - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {}
+ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {}
++- (void)useResidencySet:(id)residencySet { (void)residencySet; }
++- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count { (void)residencySets; (void)count; }
++- (void)barrierAfterQueueStages:(uint64_t)afterStages beforeStages:(uint64_t)beforeStages {
++    (void)afterStages;
++    (void)beforeStages;
++    VMDevice *d = VMEncoderDevice(self);
++    [VMEncoderCB(self) recordCommand:^{ vmg_cmd_barrier(d.vmg); }];
++}
++- (void)invalidateCompressedTexture:(id<MTLTexture>)texture { (void)texture; }
++- (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level { (void)texture; (void)slice; (void)level; }
++- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern { (void)texture; (void)pattern; }
++- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor { (void)texture; (void)pattern; (void)accessor; }
++- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor slice:(NSUInteger)slice level:(NSUInteger)level { (void)texture; (void)pattern; (void)accessor; (void)slice; (void)level; }
++- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern slice:(NSUInteger)slice level:(NSUInteger)level { (void)texture; (void)pattern; (void)slice; (void)level; }
+ @end
+ 
+ id<MTLBlitCommandEncoder> VMNewBlitEncoder(VMCommandBuffer *cb) { return [[VMBlitEncoder alloc] initWithCommandBuffer:cb]; }
+@@ -226,6 +240,32 @@
+ - (void)useHeap:(id<MTLHeap>)heap {}
+ - (void)updateFence:(id<MTLFence>)fence {}
+ - (void)waitForFence:(id<MTLFence>)fence {}
++- (void)useResidencySet:(id)residencySet { (void)residencySet; }
++- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count { (void)residencySets; (void)count; }
++- (void)barrierAfterQueueStages:(uint64_t)afterStages beforeStages:(uint64_t)beforeStages {
++    (void)afterStages;
++    (void)beforeStages;
++    [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
++}
++- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    (void)stride;
++    [self setBuffer:buffer offset:offset atIndex:index];
++}
++- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    (void)stride;
++    [self setBufferOffset:offset atIndex:index];
++}
++- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range {
++    (void)strides;
++    [self setBuffers:buffers offsets:offsets withRange:range];
++}
++- (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    (void)stride;
++    [self setBytes:bytes length:length atIndex:index];
++}
++- (void)setThreadgroupDistributionMode:(NSInteger)mode { (void)mode; }
++- (void)setThreadgroupDistributionModeWithClusterGroupIndex:(uint32_t)index { (void)index; }
++- (void)setThreadgroupPackingDisabled:(BOOL)disabled { (void)disabled; }
+ - (void)endEncoding {
+     VMDevice *d = VMEncoderDevice(self);
+     [VMEncoderCB(self) recordCommand:^{ vmg_cmd_barrier(d.vmg); }];   // Metal orders encoders on a queue
+@@ -256,7 +296,13 @@
+ VM_CATCH_ALL(VMCommandBuffer)
+ 
+ - (uint64_t)protectionOptions { return 0; }               // SPI (CoreAnimation): no content protection
+-- (void)setProtectionOptions:(uint64_t)options {}
++- (void)setProtectionOptions:(uint64_t)options { (void)options; }
++- (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(unsigned int)count { (void)taskIDs; (void)count; }
++- (void)commitWithDeadline:(uint64_t)deadline { (void)deadline; [self commit]; }
++- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value agentMask:(uint64_t)agentMask { (void)agentMask; [self encodeSignalEvent:event value:value]; }
++- (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
++- (void)useResidencySet:(id)residencySet { (void)residencySet; }
++- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count { (void)residencySets; (void)count; }
+ 
+ - (instancetype)initWithQueue:(id)queue retainedReferences:(BOOL)retained {
+     if ((self = [super initWithQueue:queue retainedReferences:retained])) {
+@@ -451,6 +497,11 @@
+ - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)desc {
+     return [[VMCommandBuffer alloc] initWithQueue:self retainedReferences:desc.retainedReferences];
+ }
++- (void)addResidencySet:(id)residencySet { (void)residencySet; }
++- (void)addResidencySets:(const id *)residencySets count:(NSUInteger)count { (void)residencySets; (void)count; }
++- (void)removeResidencySet:(id)residencySet { (void)residencySet; }
++- (void)removeResidencySets:(const id *)residencySets count:(NSUInteger)count { (void)residencySets; (void)count; }
++- (void)dispatchAvailableCompletionNotifications {}
+ 
+ // VMG_TRACE_FRAME=MS (stderr; VMG_STDERR for backboardd): every command buffer that took MS or more from commit to
+ // completion (0: all), with where the time went (waiting for the GPU queue, replay, flush, GPU), what it recorded and
+diff --git a/driver/metal/VMDevice.m b/driver/metal/VMDevice.m
+--- a/driver/metal/VMDevice.m
++++ b/driver/metal/VMDevice.m
+@@ -345,6 +345,11 @@
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+     return [[VMTexture alloc] initWithDevice:self descriptor:desc iosurface:surface plane:plane];
+ }
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane slice:(NSUInteger)slice {
++    (void)slice;
++    return [self newTextureWithDescriptor:desc iosurface:surface plane:plane];
++}
++- (BOOL)supportsAtomicWaitNotify { return NO; }
+ - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+     return (MTLSizeAndAlign){ (length + 255) & ~(NSUInteger)255, 256 };
+ }
+diff --git a/driver/metal/VMRender.m b/driver/metal/VMRender.m
+--- a/driver/metal/VMRender.m
++++ b/driver/metal/VMRender.m
+@@ -203,7 +203,22 @@
+ }
+ 
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self bindBuffer:b offset:o index:i stage:VMG_VERTEX]; }
+-- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i { [self bindBuffer:b offset:o index:i stage:VMG_VERTEX]; }
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i { (void)s; [self bindBuffer:b offset:o index:i stage:VMG_VERTEX]; }
++- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i { (void)s; [self bindOffset:o index:i stage:VMG_VERTEX]; }
++- (void)setVertexBytes:(const void *)p length:(NSUInteger)l attributeStride:(NSUInteger)s atIndex:(NSUInteger)i { (void)s; [self bindBytes:p length:l index:i stage:VMG_VERTEX]; }
++- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r {
++    (void)s;
++    [self setVertexBuffers:b offsets:o withRange:r];
++}
++- (void)useResidencySet:(id)residencySet { (void)residencySet; }
++- (void)useResidencySets:(const id *)residencySets count:(NSUInteger)count { (void)residencySets; (void)count; }
++- (void)setColorAttachmentMap:(id)map { (void)map; }
++- (void)barrierAfterQueueStages:(uint64_t)afterStages beforeStages:(uint64_t)beforeStages {
++    (void)afterStages;
++    (void)beforeStages;
++    VMDevice *d = _device;
++    [_cb recordCommand:^{ vmg_cmd_barrier(d.vmg); }];
++}
+ - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { [self bindOffset:o index:i stage:VMG_VERTEX]; }
+ - (void)setVertexBytes:(const void *)p length:(NSUInteger)l atIndex:(NSUInteger)i { [self bindBytes:p length:l index:i stage:VMG_VERTEX]; }
+ - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
+diff --git a/driver/metal/VMResources.m b/driver/metal/VMResources.m
+--- a/driver/metal/VMResources.m
++++ b/driver/metal/VMResources.m
+@@ -89,6 +89,9 @@
+ - (uint64_t)protectionOptions { return 0; }
+ - (void)setProtectionOptions:(uint64_t)options {}
+ - (void)setResponsibleProcess:(int)pid {}
++- (uint64_t)colorSpaceConversionMatrix { return 0; }
++- (NSInteger)sparseBufferTier { return 0; }
++- (NSInteger)sparseTextureTier { return 0; }
+ @end
+ 
+ #pragma mark - Texture
+@@ -288,6 +291,9 @@
+                                          slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
+     return [[VMTexture alloc] initViewOf:self format:format type:type levels:levels slices:slices swizzle:&swizzle];
+ }
++- (uint64_t)colorSpaceConversionMatrix { return 0; }
++- (NSInteger)sparseBufferTier { return 0; }
++- (NSInteger)sparseTextureTier { return 0; }
+ @end
+ 
+ #pragma mark - Sampler and depth/stencil
+@@ -369,4 +375,7 @@
+ - (id<MTLDevice>)device { return _vmDevice; }
+ - (NSString *)label { return _desc.label; }
+ - (MTLDepthStencilDescriptor *)descriptor { return _desc; }
++- (BOOL)readsStencil { return NO; }
++- (BOOL)writesDepth { return NO; }
++- (BOOL)writesStencil { return NO; }
+ @end
+diff --git a/driver/metal/VMPipeline.m b/driver/metal/VMPipeline.m
+--- a/driver/metal/VMPipeline.m
++++ b/driver/metal/VMPipeline.m
+@@ -233,6 +233,8 @@
+ - (BOOL)supportIndirectCommandBuffers { return NO; }
+ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { return 0; }
+ - (MTLResourceID)gpuResourceID { return (MTLResourceID){ (uint64_t)(uintptr_t)(__bridge void *)self }; }
++- (NSInteger)shaderValidation { return 0; }
++- (NSInteger)shaderValidationState { return 0; }
+ @end
+ 
+ #pragma mark - Visible functions (G4)

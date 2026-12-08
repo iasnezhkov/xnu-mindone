@@ -1,0 +1,623 @@
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index e10a7fe..503ad8c 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -579,6 +579,14 @@ trust_cache_runtime_init(void)
+ 	allow_legacy_caches = true;
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (img4if == NULL || amfi == NULL || amfi->TrustCache.version < 2) {
++		trust_cache_rt = NULL;
++		trust_cache_mut_rt = NULL;
++		printf("SWEET: trust caches unavailable (Image4/AMFI not installed)\n");
++		return;
++	}
++#endif
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+@@ -809,6 +817,12 @@ check_trust_cache_runtime_for_uuid(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (trust_cache_rt == NULL) {
++		return KERN_NOT_FOUND;
++	}
++#endif
++
+ #if CONFIG_SPTM
+ 	ret = txm_check_trust_cache_runtime_for_uuid(check_uuid);
+ #elif PMAP_CS_PPL_MONITOR
+@@ -911,6 +925,11 @@ load_trust_cache_with_type(
+ 		panic("overflow on the img4 object: %p | %lu", img4_object, img4_object_len);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (trust_cache_rt == NULL) {
++		return KERN_NOT_SUPPORTED;
++	}
++#endif
+ 	/* img4_ext_manifest is optional */
+ 	if (img4_ext_manifest_len != 0) {
+ 		if (!img4_ext_manifest) {
+@@ -1049,6 +1068,12 @@ load_legacy_trust_cache(
+ 		panic("overflow on the module: %p | %lu", module_data, module_size);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (trust_cache_rt == NULL) {
++		return KERN_NOT_SUPPORTED;
++	}
++#endif
++
+ #if CONFIG_SPTM
+ 	ret = txm_load_legacy_trust_cache(module_data, module_size);
+ #elif PMAP_CS_PPL_MONITOR
+@@ -1079,6 +1104,15 @@ query_trust_cache(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (trust_cache_rt == NULL) {
++		if (query_type >= kTCQueryTypeTotal) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		return KERN_NOT_FOUND;
++	}
++#endif
++
+ #if CONFIG_SPTM
+ 	ret = txm_query_trust_cache(query_type, cdhash, query_token);
+ #elif PMAP_CS_PPL_MONITOR
+@@ -1314,6 +1348,12 @@ static_trust_cache_capabilities(
+ 	*capabilities0_ret = kTCCapabilityNone;
+ 	*capabilities1_ret = kTCCapabilityNone;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (trust_cache_rt == NULL) {
++		return KERN_NOT_SUPPORTED;
++	}
++#endif
++
+ 	/* Ensure static trust caches have been initialized */
+ 	if (trust_cache_static_init == false) {
+ 		panic("attempted to query static trust cache capabilities without init");
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+new file mode 100644
+index 0000000..ed51afa
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -0,0 +1,155 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <arm64/proc_reg.h>
++#include <kern/processor.h>
++#include <machine/atomic.h>
++#include <machine/machine_routines.h>
++#include <IOKit/IOCPU.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++
++class SweetCPU : public IOCPU {
++	OSDeclareDefaultStructors(SweetCPU);
++
++private:
++	const OSSymbol *cpuName;
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
++	void quiesceCPU(void) APPLE_KEXT_OVERRIDE;
++	kern_return_t startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	void haltCPU(void) APPLE_KEXT_OVERRIDE;
++	void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
++	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetCPU, IOCPU);
++
++bool
++SweetCPU::start(IOService *provider)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	const ml_topology_cpu_t *cpu = topology->boot_cpu;
++	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
++	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
++
++	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
++	    logical->unsigned32BitValue() != cpu->cpu_id ||
++	    *(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++		return false;
++	}
++	if (topology->num_cpus != 1) {
++		panic("SWEET CPU: only single-CPU bring-up is supported");
++	}
++	if (!IOCPU::start(provider)) {
++		return false;
++	}
++	cpuName = OSSymbol::withCStringNoCopy("ARM64");
++	if (cpuName == NULL) {
++		return false;
++	}
++	setCPUNumber(cpu->cpu_id);
++
++	ml_processor_info_t info = {};
++	info.cpu_id = reinterpret_cast<cpu_id_t>(this);
++	info.phys_id = cpu->phys_id;
++	info.log_id = cpu->cpu_id;
++	info.cluster_id = cpu->cluster_id;
++	info.cluster_type = cpu->cluster_type;
++	info.l2_cache_id = cpu->l2_cache_id;
++	info.l2_cache_size = cpu->l2_cache_size;
++	info.l3_cache_id = cpu->l3_cache_id;
++	info.l3_cache_size = cpu->l3_cache_size;
++	perfmon_interrupt_handler_func pmi_handler = NULL;
++	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
++	if (result != KERN_SUCCESS) {
++		panic("SWEET CPU: ml_processor_register failed: %d", result);
++	}
++	if (pmi_handler != NULL) {
++		panic("SWEET CPU: PMI routing is not implemented");
++	}
++	if (getCPUState() != kIOCPUStateRunning) {
++		panic("SWEET CPU: boot CPU failed to reach running state");
++	}
++	ml_cpu_init_completed();
++	cpusRunning();
++	registerService();
++	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
++
++	ml_set_max_cpus(topology->max_cpu_id + 1);
++	IOLog("SWEET CPU: boot CPU %u registered, SGI1 verified, initialization complete\n",
++	    getCPUNumber());
++	return true;
++}
++
++void
++SweetCPU::free(void)
++{
++	OSSafeReleaseNULL(cpuName);
++	IOCPU::free();
++}
++
++void
++SweetCPU::initCPU(bool boot)
++{
++	if (!boot) {
++		panic("SWEET CPU: resume is not implemented");
++	}
++	assert(cpu_number() == (int)getCPUNumber());
++	assert(ml_get_interrupts_enabled());
++	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++
++	signalCPU(this);
++	ml_wait_for_cpu_signal_to_enable();
++	assert_ml_cpu_signal_is_enabled(true);
++	setCPUState(kIOCPUStateRunning);
++}
++
++void
++SweetCPU::signalCPU(IOCPU *target)
++{
++	if (target != this || cpu_number() != (int)getCPUNumber()) {
++		panic("SWEET CPU: secondary CPU signalling is not implemented");
++	}
++	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	unsigned int aff0 = mpidr & 0xff;
++	if (aff0 >= 16) {
++		panic("SWEET CPU: SGI target requires unsupported range selector");
++	}
++	uint64_t sgi = (((mpidr >> 32) & 0xff) << 48) |
++	    (((mpidr >> 16) & 0xff) << 32) |
++	    (((mpidr >> 8) & 0xff) << 16) |
++	    ((uint64_t)SWEET_IPI_SGI << 24) | (1ULL << aff0);
++	__builtin_arm_dsb(DSB_ISHST);
++	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
++	__builtin_arm_isb(ISB_SY);
++}
++
++kern_return_t
++SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr __unused)
++{
++	return KERN_NOT_SUPPORTED;
++}
++
++void
++SweetCPU::quiesceCPU(void)
++{
++	panic("SWEET CPU: CPU quiesce is not implemented");
++}
++
++void
++SweetCPU::haltCPU(void)
++{
++	panic("SWEET CPU: CPU halt/suspend is not implemented");
++}
++
++const OSSymbol *
++SweetCPU::getCPUName(void)
++{
++	return cpuName;
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+new file mode 100644
+index 0000000..b18239c
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -0,0 +1,76 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++
++class SweetPlatformExpert : public IODTPlatformExpert {
++	OSDeclareDefaultStructors(SweetPlatformExpert);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
++	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	bool getTargetName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
++	bool getProductName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
++
++bool
++SweetPlatformExpert::start(IOService *provider)
++{
++	IOLog("SWEET: starting device-tree platform expert\n");
++	if (!IODTPlatformExpert::start(provider)) {
++		return false;
++	}
++	registerService();
++	IOLog("SWEET: platform expert registered\n");
++	return true;
++}
++
++const char *
++SweetPlatformExpert::deleteList(void)
++{
++	return "()";
++}
++
++const char *
++SweetPlatformExpert::excludeList(void)
++{
++	return "('chosen', 'defaults', 'cpus', 'options')";
++}
++
++void
++SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
++{
++	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
++	if (cpus != NULL) {
++		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++		cpus->release();
++	}
++	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++}
++
++bool
++SweetPlatformExpert::getTargetName(char *name, int maxLength)
++{
++	if (name == NULL || maxLength <= 0) {
++		return false;
++	}
++	strlcpy(name, "sweet", (size_t)maxLength);
++	return true;
++}
++
++bool
++SweetPlatformExpert::getProductName(char *name, int maxLength)
++{
++	if (name == NULL || maxLength <= 0) {
++		return false;
++	}
++	strlcpy(name, "iKKO MindOne", (size_t)maxLength);
++	return true;
++}
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 559a9db..4da6023 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,20 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++    "   {"
++    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'xiaomi,sweet';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo470';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index ac071ba..463d858 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -5,6 +5,8 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ 
+ # SMP
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
++iokit/Kernel/arm/SweetPlatformExpert.cpp                         optional iokitcpp
++iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
+ 
+ # tightbeamc generated implementation files
+ ./Exclaves/IOService.tightbeam.c		optional iokitcpp config_exclaves
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index f51b4b0..e52bb30 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -280,6 +280,131 @@ early_random_init(void)
+ 	cc_clear(sizeof(earlyseed), earlyseed);
+ }
+ 
++#if defined(SWEET)
++#include <kern/startup.h>
++
++static LCK_GRP_DECLARE(sweet_prng_group, "sweet-prng");
++static LCK_MTX_DECLARE(sweet_prng_lock, &sweet_prng_group);
++static struct cckprng_ctx sweet_prng_ctx;
++static const struct ccdrbg_nisthmac_custom sweet_prng_custom = {
++	.di = &ccsha256_ltc_di,
++	.strictFIPS = 0,
++};
++static cckprng_getentropy sweet_getentropy;
++static void *sweet_getentropy_arg;
++static unsigned sweet_max_ngens;
++static bool sweet_generators[MAX_CPUS];
++
++static struct ccdrbg_state *
++sweet_prng_state(struct cckprng_ctx *ctx)
++{
++	return (struct ccdrbg_state *)ctx->drbg_state;
++}
++
++static void
++sweet_prng_check(int status)
++{
++	if (status != CCDRBG_STATUS_OK) {
++		panic("SWEET HMAC DRBG error %d", status);
++	}
++}
++
++static void
++sweet_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned max_ngens,
++    size_t seed_nbytes, const void *seed, size_t nonce_nbytes, const void *nonce,
++    cckprng_getentropy getentropy, void *getentropy_arg)
++{
++	assert(max_ngens > 0 && max_ngens <= MAX_CPUS);
++	ccdrbg_factory_nisthmac(&ctx->drbg_info, &sweet_prng_custom);
++	assert(ctx->drbg_info.size <= sizeof(ctx->drbg_state));
++	const char ps[] = "xnu sweet kernel random";
++	sweet_prng_check(ccdrbg_init(&ctx->drbg_info, sweet_prng_state(ctx),
++	    seed_nbytes, seed, nonce_nbytes, nonce, sizeof(ps) - 1, ps));
++	sweet_getentropy = getentropy;
++	sweet_getentropy_arg = getentropy_arg;
++	sweet_max_ngens = max_ngens;
++}
++
++static void
++sweet_prng_init(struct cckprng_ctx *ctx, size_t seed_nbytes, const void *seed,
++    size_t nonce_nbytes, const void *nonce, cckprng_getentropy getentropy,
++    void *getentropy_arg)
++{
++	sweet_prng_init_with_getentropy(ctx, MAX_CPUS, seed_nbytes, seed,
++	    nonce_nbytes, nonce, getentropy, getentropy_arg);
++}
++
++static void
++sweet_prng_initgen(__unused struct cckprng_ctx *ctx, unsigned gen_idx)
++{
++	lck_mtx_lock(&sweet_prng_lock);
++	assert(gen_idx < sweet_max_ngens);
++	assert(!sweet_generators[gen_idx]);
++	sweet_generators[gen_idx] = true;
++	lck_mtx_unlock(&sweet_prng_lock);
++}
++
++static void
++sweet_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
++{
++	lck_mtx_lock(&sweet_prng_lock);
++	sweet_prng_check(ccdrbg_reseed(&ctx->drbg_info, sweet_prng_state(ctx),
++	    nbytes, seed, 0, NULL));
++	lck_mtx_unlock(&sweet_prng_lock);
++}
++
++static void
++sweet_prng_refresh(struct cckprng_ctx *ctx)
++{
++	if (!lck_mtx_try_lock(&sweet_prng_lock)) {
++		return;
++	}
++	uint8_t entropy[CCKPRNG_ENTROPY_SIZE];
++	size_t nbytes = sizeof(entropy);
++	int32_t nsamples = sweet_getentropy(&nbytes, entropy, sweet_getentropy_arg);
++	if (nsamples < 0) {
++		panic("SWEET PRNG entropy health test failed");
++	}
++	if (nsamples >= 256) {
++		assert(nbytes >= SEED_SIZE && nbytes <= sizeof(entropy));
++		sweet_prng_check(ccdrbg_reseed(&ctx->drbg_info, sweet_prng_state(ctx),
++		    nbytes, entropy, 0, NULL));
++	}
++	cc_clear(sizeof(entropy), entropy);
++	lck_mtx_unlock(&sweet_prng_lock);
++}
++
++static void
++sweet_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx,
++    size_t nbytes, void *out)
++{
++	assert(nbytes <= CCKPRNG_GENERATE_MAX_NBYTES);
++	lck_mtx_lock(&sweet_prng_lock);
++	assert(gen_idx < sweet_max_ngens && sweet_generators[gen_idx]);
++	sweet_prng_check(ccdrbg_generate(&ctx->drbg_info, sweet_prng_state(ctx),
++	    nbytes, out, 0, NULL));
++	lck_mtx_unlock(&sweet_prng_lock);
++}
++
++__startup_func
++static void
++sweet_prng_startup(void)
++{
++	(void)early_random();
++	const struct cckprng_funcs funcs = {
++		.init = sweet_prng_init,
++		.initgen = sweet_prng_initgen,
++		.reseed = sweet_prng_reseed,
++		.refresh = sweet_prng_refresh,
++		.generate = sweet_prng_generate,
++		.init_with_getentropy = sweet_prng_init_with_getentropy,
++	};
++	register_and_init_prng(&sweet_prng_ctx, &funcs);
++	kprintf("SWEET PRNG: HMAC-SHA256 registered\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, sweet_prng_startup);
++#endif
++
+ static void read_erandom(void * buf, size_t nbytes);
+ 
+ /*
+@@ -463,12 +588,21 @@ int
+ write_random(void * buffer, u_int numbytes)
+ {
+ 	uint8_t seed[SHA256_DIGEST_LENGTH];
++#if defined(SWEET)
++	const struct ccdigest_info *di = &ccsha256_ltc_di;
++	ccdigest_di_decl(di, ctx);
++	ccdigest_init(di, ctx);
++	ccdigest_update(di, ctx, numbytes, buffer);
++	ccdigest_final(di, ctx, seed);
++	ccdigest_di_clear(di, ctx);
++#else
+ 	SHA256_CTX ctx;
+ 
+ 	/* hash the input to minimize the time we need to hold the lock */
+ 	SHA256_Init(&ctx);
+ 	SHA256_Update(&ctx, buffer, numbytes);
+ 	SHA256_Final(seed, &ctx);
++#endif
+ 
+ 	prng_funcs.reseed(prng_ctx, sizeof(seed), seed);
+ 	cc_clear(sizeof(seed), seed);
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 6f4b1e0..41c2e92 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -2790,22 +2790,68 @@ kmem_sizeclass_init(void)
+ 	}
+ }
+ 
++#if defined(SWEET)
++/*
++ * No corecrypto kext is loaded on SWEET yet. The kmem RNG contract permits
++ * a non-cryptographic generator and requires lock-free generation. Keep
++ * allocator RNG state per CPU/sizeclass; seed it from XNU's built-in early
++ * HMAC-SHA256 DRBG during single-CPU initialization.
++ *
++ * SplitMix64: Sebastiano Vigna, 2015, public-domain reference:
++ * https://prng.di.unimi.it/splitmix64.c
++ * This is private to kmem; it does not register or replace crypto services.
++ */
++struct sweet_kmem_rng {
++	uint64_t state;
++};
++
++static uint64_t
++sweet_kmem_random64(struct sweet_kmem_rng *rng)
++{
++	uint64_t value = (rng->state += 0x9e3779b97f4a7c15ULL);
++	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
++	return value ^ (value >> 31);
++}
++
++static uint64_t
++sweet_kmem_uniform(struct sweet_kmem_rng *rng, uint64_t bound)
++{
++	assert(bound != 0);
++	/* Reject the incomplete residue interval to avoid modulo bias. */
++	const uint64_t threshold = -bound % bound;
++	uint64_t value;
++	do {
++		value = sweet_kmem_random64(rng);
++	} while (value < threshold);
++	return value % bound;
++}
++#endif /* SWEET */
++
+ /*
+  * This is done during EARLY_BOOT as it needs the corecrypto module to be
+- * set up.
++ * set up on platforms that use it for allocator randomness.
+  */
+ __startup_func
+ static void
+ kmem_crypto_init(void)
+ {
++#if defined(SWEET)
++	vm_size_t ctx_size = sizeof(struct sweet_kmem_rng);
++#else
+ 	vm_size_t ctx_size = crypto_random_kmem_ctx_size();
++#endif
+ 
+ 	for (uint32_t i = 0; i < KMEM_NUM_SIZECLASS; i++) {
+ 		struct kmem_sizeclass *ks = &kmem_size_array[i];
+ 
+ 		ks->ks_rng_ctx = zalloc_percpu_permanent(ctx_size, ZALIGN_PTR);
+ 		zpercpu_foreach(ctx, ks->ks_rng_ctx) {
++#if defined(SWEET)
++			((struct sweet_kmem_rng *)ctx)->state = early_random();
++#else
+ 			crypto_random_kmem_init(ctx);
++#endif
+ 		}
+ 	}
+ }
+@@ -3062,17 +3108,20 @@ kmem_get_next_slot(
+ 	assert(num_slots > 0);
+ 	if (__improbable(startup_phase < STARTUP_SUB_EARLY_BOOT)) {
+ 		/*
+-		 * Use early random prior to early boot as the ks_rng_ctx requires
+-		 * the corecrypto module to be setup before it is initialized and
+-		 * used.
++		 * Use early random before the per-CPU allocator generators have
++		 * been initialized during EARLY_BOOT.
+ 		 *
+ 		 * num_slots can't be 0 as we take this path when we have more than
+ 		 * one slot left.
+ 		 */
+ 		slot_idx = kmem_get_random16((uint16_t)num_slots - 1);
+ 	} else {
++#if defined(SWEET)
++		slot_idx = sweet_kmem_uniform(zpercpu_get(sizeclass.ks_rng_ctx), num_slots);
++#else
+ 		crypto_random_uniform(zpercpu_get(sizeclass.ks_rng_ctx), num_slots,
+ 		    &slot_idx);
++#endif
+ 	}
+ 
+ 	return kmem_get_nth_free_slot(meta, slot_idx, bitmap);

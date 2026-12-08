@@ -1,0 +1,181 @@
+Third-Party Notices and License Boundaries for xnu-mindone
+==========================================================
+
+Original host tooling, clean-room drivers, display shims, tests, and
+documentation in this repository are licensed under the MIT License (LICENSE).
+Upstream open-source components fetched at build time or patched by this
+repository retain their own licenses and copyright notices as documented below.
+
+
+1. dipa-studio/ios-sweet (MIT License)
+--------------------------------------
+
+https://github.com/dipa-studio/ios-sweet
+
+Unchanged tools/sweet-init.S, tools/mkinit.py, and XNU SWEET patches are
+fetched at the immutable revision pinned in upstream.lock.json.
+
+MIT License
+
+Copyright (c) 2026 dipa-studio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+2. Nik300/ios-viva / dipa-studio/ios-viva (MIT License; APSL-2.0 XNU patches)
+-----------------------------------------------------------------------------
+
+https://github.com/Nik300/ios-viva (also mirrored at https://github.com/dipa-studio/ios-viva)
+Branch: viva
+
+MIT License (Copyright (c) 2026 dipa-studio and contributors). XNU kernel
+patches in ios-viva and MindOne patches built on top of them extend APSL-2.0
+Apple XNU.
+
+
+3. viva-gpu (GNU GPL v3.0 or later with Section 7(b) Additional Term)
+---------------------------------------------------------------------
+
+    viva-gpu by Nicola Leone Ciardi - https://github.com/Nik300/viva-gpu
+
+Copyright (C) 2026 Nicola Leone Ciardi
+https://github.com/Nik300/viva-gpu (also mirrored at https://github.com/dipa-studio/viva-gpu)
+
+viva-gpu is free software licensed under the GNU General Public License,
+version 3 or (at your option) any later version, with the following Section
+7(b) Additional Attribution Term:
+
+    Anyone who conveys this program, or a work based on it, in source or object
+    form, must preserve the following attribution:
+
+        viva-gpu by Nicola Leone Ciardi - https://github.com/Nik300/viva-gpu
+
+    and must also preserve the credits to the third-party projects listed in
+    viva-gpu's NOTICE file. A modified version must be marked as such and must
+    not be presented as the original.
+
+Architectural boundary and modification notices:
+- viva-gpu is fetched at build time and built strictly as a separate userspace
+  Metal plug-in bundle (VivaMTLDriver.bundle) communicating with the XNU kernel
+  driver solely across the MIT-licensed IOKit UAPI boundary (viva_gpu_uapi.h).
+  No GPLv3 code from viva-gpu is compiled or statically linked into APSL-2.0 XNU.
+- Third-party moraea-glass* test shaders from viva-gpu (shim/tests/glass/) are
+  stripped during staging and verified absent by automated checks.
+- The five patches in ipados18/gpu/patches/ modify viva-gpu for iPadOS 18 /
+  MT6789 compatibility (LLVM opaque pointers, Apple3 limits parser, CA debug
+  option scan, Metal 3.2 residency/log-state stubs, and _MTL* SPI overrides).
+  Those patches are conveyed under GPL-3.0-or-later with Section 7(b)
+  attribution; binaries built with ipados18/gpu/viva_gpu_build.py are a
+  modified version of viva-gpu for iKKO MindOne (iPadOS 18) and must not be
+  presented as the unmodified original.
+
+Preserved third-party credits from viva-gpu NOTICE:
+- Mesa 3D (https://mesa3d.org), including Gallium Panfrost and the Valhall
+  compiler (MIT license; also includes BSD-2-Clause xxHash and CC0-1.0 /
+  Apache-2.0 BLAKE3).
+- libdrm and DRM UAPI headers in libdrm-xnu/include/ (MIT license; Copyright
+  Precision Insight, Inc., VA Linux Systems, Inc., Intel Corporation, Red Hat,
+  Tungsten Graphics, Broadcom, Collabora Ltd. and others).
+- Arm Valhall ISA description (isa-v9-v14.xml, shipped with Mesa),
+  Copyright (C) Arm Ltd., MIT license:
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+
+
+4. yechenan/data-a-live (APSL-2.0 and MIT)
+------------------------------------------
+
+https://github.com/yechenan/data-a-live
+
+APSL-2.0 (xnu/patches/0333-iokitcpp-kernel-content.patch) and MIT (tools and
+scripts).
+
+
+5. blacktop/darwin-xnu-build and pwn0sec/darwin-xnu-build (MIT License)
+-----------------------------------------------------------------------
+
+https://github.com/blacktop/darwin-xnu-build
+https://github.com/pwn0sec/darwin-xnu-build
+
+MIT License. Used as pinned build reference (commit 663906528d1cd5ea8fde7de6f16de73db9511549).
+
+
+6. Apple Open Source Components (APSL-2.0)
+------------------------------------------
+
+https://github.com/apple-oss-distributions
+
+Fetched at build time from immutable tags/revisions pinned in upstream.lock.json:
+- ios16 (macos-135): xnu-8796.141.3, hfs, libpthread-514.100.2,
+  libdispatch-1415.140.2, Libsystem-1319.100.3, libplatform-292.120.1.0.1,
+  bootstrap_cmds-129, dtrace-397, AvailabilityVersions-121, distribution-macOS.
+- ipados18 (macos-156): xnu-11417.140.69, hfs-683.120.3, libpthread-536,
+  libdispatch-1521.140.2, Libsystem-1351, libplatform-349.140.6,
+  bootstrap_cmds-138, dtrace-411, AvailabilityVersions-151, distribution-macOS.
+- IOHIDFamily headers included in kernel patches retain their original Apple
+  Public Source License 2.0 (@APPLE_LICENSE_HEADER_START@) notices unchanged.
+
+
+7. BearSSL (MIT License)
+------------------------
+
+https://www.bearssl.org/
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+
+MIT License. Fetched at commit 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f.
+
+
+8. SplitMix64 (Public Domain)
+-----------------------------
+
+Sebastiano Vigna, 2015 (https://prng.di.unimi.it/splitmix64.c). Public domain.
+
+
+9. Reference-Only Projects (Not Redistributed)
+----------------------------------------------
+
+HelioDarwin (squeeeezy/HelioDarwin), ios-topaz (MakrSas/ios-topaz),
+ios-sailfish (joranv1/ios-sailfish), and UniXNU (UniXNU/UniXNU) are listed in
+upstream.lock.json as research references only. None of their code is
+redistributed in this repository.
+
+
+10. Proprietary External Inputs
+-------------------------------
+
+Proprietary Apple files (IPSW, DMG, AEA, kernelcache, dyld_shared_cache,
+DeviceTree.im4p, Assets.car, rootfs images, KDK, Xcode SDK) and MediaTek
+vendor firmware blobs are external user-supplied inputs and are never
+committed, exported, or redistributed by this repository.

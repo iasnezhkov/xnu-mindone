@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "darwin_target": {
+    "distribution": "distribution-macOS",
+    "tag": "macos-156",
+    "commit": "c5dd598fefabbef580b6b286bad79d2c939ee005",
+    "release_json_bytes": 10906,
+    "release_json_sha256": "711b6c9668eb9478579d313e6cee15c6d29b8e690fda2699cc15ea8d17d91bba",
+    "darwin_kernel_version": "24.6.0",
+    "boot_line_length": 1024,
+    "boot_args_bytes": 1152
+  },
+  "ipsw_targets": {
+    "primary": {
+      "product": "iPad7,11",
+      "board": "J171AP",
+      "version": "18.7.12",
+      "build": "22H390",
+      "filename": "iPad_10.2_18.7.12_22H390_Restore.ipsw",
+      "url": "https://updates.cdn-apple.com/2026WinterFCS/97c69315-c496-45a3-9112-dca545d5188f/iPad_10.2_18.7.12_22H390_Restore.ipsw",
+      "bytes": 7891278721,
+      "sha256": "84e7149b6a6ee0762df4629697d2345fe94b12c6e59490ceaf88673544f35f51",
+      "sha1": "13f712a8c71290e449c29acccb0410c00266e3ba",
+      "members": {
+        "os_dmg": "094-32804-046.dmg.aea",
+        "cryptex_system_os": "094-33089-046.dmg.aea",
+        "cryptex_app_os": "094-32850-046.dmg",
+        "device_tree": "Firmware/all_flash/DeviceTree.j171ap.im4p",
+        "kernelcache": "kernelcache.release.ipad7c"
+      }
+    },
+    "fallback": {
+      "product": "iPad7,11",
+      "board": "J171AP",
+      "version": "18.7.11",
+      "build": "22H384",
+      "filename": "iPad_10.2_18.7.11_22H384_Restore.ipsw",
+      "url": "https://updates.cdn-apple.com/2026WinterFCS/cae87706-e21d-4989-a880-3210b045ef28/iPad_10.2_18.7.11_22H384_Restore.ipsw",
+      "bytes": 7891326747,
+      "sha256": "579973d0a5bbbe6b8c47ffaa8ccf05b30ace59f984d885c0675074d1f877b571"
+    }
+  },
+  "bearssl": {
+    "revision": "7bea48e5e850ab4cafbe68d3765cdaba13a86d6f",
+    "urls": [
+      "https://www.bearssl.org/git/BearSSL",
+      "https://github.com/edmaren/BearSSL",
+      "https://github.com/mitchcapper/BearSSL"
+    ]
+  },
+  "source_archives": {
+    "xnu": {
+      "repo": "apple-oss-distributions/xnu",
+      "tag": "xnu-11417.140.69",
+      "revision": "43a90889846e00bfb5cf1d255cdc0a701a1e05a4",
+      "url": "https://codeload.github.com/apple-oss-distributions/xnu/tar.gz/43a90889846e00bfb5cf1d255cdc0a701a1e05a4",
+      "archive_bytes": 16390858,
+      "archive_sha256": "a4d8d9de9a12f59f83e52ce00f72ec7a8486b4270489468463f42ee2cf0ca97a"
+    },
+    "hfs": {
+      "repo": "apple-oss-distributions/hfs",
+      "tag": "hfs-683.120.3",
+      "revision": "0d90b5c1924ce74cf865ff3e92f94c0cc98cd1bc",
+      "url": "https://codeload.github.com/apple-oss-distributions/hfs/tar.gz/0d90b5c1924ce74cf865ff3e92f94c0cc98cd1bc",
+      "archive_bytes": 1800337,
+      "archive_sha256": "cb9e39183990b0f764abd28c784c190a27e92fde79004188bada02a190aaa1a6"
+    },
+    "libpthread": {
+      "repo": "apple-oss-distributions/libpthread",
+      "tag": "libpthread-536",
+      "revision": "1ebf56b3a702df53213c2996e5e128a535d2577e",
+      "url": "https://codeload.github.com/apple-oss-distributions/libpthread/tar.gz/1ebf56b3a702df53213c2996e5e128a535d2577e",
+      "archive_bytes": 230416,
+      "archive_sha256": "f79228b12798cf776826d151c967aa810b104c08fe479c75083bf3cef8d5c722"
+    },
+    "bootstrap_cmds": {
+      "repo": "apple-oss-distributions/bootstrap_cmds",
+      "tag": "bootstrap_cmds-138",
+      "revision": "c71d2d72f48995baaea76148f61002e5299841de",
+      "url": "https://codeload.github.com/apple-oss-distributions/bootstrap_cmds/tar.gz/c71d2d72f48995baaea76148f61002e5299841de",
+      "archive_bytes": 112128,
+      "archive_sha256": "4a6c42cc5b396f68c840853959a2b19c3a100f23b26c2dc485b441313744bc0b"
+    },
+    "dtrace": {
+      "repo": "apple-oss-distributions/dtrace",
+      "tag": "dtrace-411",
+      "revision": "6a6c61d813c93d4a12a0e0cec4ae144c009bdaf1",
+      "url": "https://codeload.github.com/apple-oss-distributions/dtrace/tar.gz/6a6c61d813c93d4a12a0e0cec4ae144c009bdaf1",
+      "archive_bytes": 1301142,
+      "archive_sha256": "cff5a19e5a6d1acc03e016f97174e61b8dd29639e89cea5d9da3239b9ac9a809"
+    },
+    "AvailabilityVersions": {
+      "repo": "apple-oss-distributions/AvailabilityVersions",
+      "tag": "AvailabilityVersions-151",
+      "revision": "80d3cf03b6e9a9eebe90be15bea964dfa10c476e",
+      "url": "https://codeload.github.com/apple-oss-distributions/AvailabilityVersions/tar.gz/80d3cf03b6e9a9eebe90be15bea964dfa10c476e",
+      "archive_bytes": 45834,
+      "archive_sha256": "c6d5e3198eeaac3ced061c7dbe888c8375be4ddaf19ad64b94cf8bdbc9eee382"
+    },
+    "Libsystem": {
+      "repo": "apple-oss-distributions/Libsystem",
+      "tag": "Libsystem-1351",
+      "revision": "8d7f9f7460f00a49ea1a79e86076d73fe1d36940",
+      "url": "https://codeload.github.com/apple-oss-distributions/Libsystem/tar.gz/8d7f9f7460f00a49ea1a79e86076d73fe1d36940",
+      "archive_bytes": 27529,
+      "archive_sha256": "088b5bb1a11c7c2d06ca38cc2c78967196e59f8c19bd2f3ddf722df8fbdcdde3"
+    },
+    "libplatform": {
+      "repo": "apple-oss-distributions/libplatform",
+      "tag": "libplatform-349.140.6",
+      "revision": "8b02fc711d41a40477bfe857dd39755f250d1d7e",
+      "url": "https://codeload.github.com/apple-oss-distributions/libplatform/tar.gz/8b02fc711d41a40477bfe857dd39755f250d1d7e",
+      "archive_bytes": 117564,
+      "archive_sha256": "220848da0adbbcea59c9ec29bca4a8b8fb900400e48fe688422635f40144084c"
+    },
+    "libdispatch": {
+      "repo": "apple-oss-distributions/libdispatch",
+      "tag": "libdispatch-1521.140.2",
+      "revision": "934ff27e48ab7a6ee799442c5f19ebbb990567e8",
+      "url": "https://codeload.github.com/apple-oss-distributions/libdispatch/tar.gz/934ff27e48ab7a6ee799442c5f19ebbb990567e8",
+      "archive_bytes": 615021,
+      "archive_sha256": "ae2b140eaeec45bb70ae2e0d2d6a907200dfb45ed7bb4f7b742e3ff7c7c2d0e9"
+    },
+    "darwin-xnu-build": {
+      "repo": "pwn0sec/darwin-xnu-build",
+      "tag": "HEAD",
+      "revision": "663906528d1cd5ea8fde7de6f16de73db9511549",
+      "url": "https://codeload.github.com/pwn0sec/darwin-xnu-build/tar.gz/663906528d1cd5ea8fde7de6f16de73db9511549",
+      "archive_bytes": 51458,
+      "archive_sha256": "b7bb00e624d8891091b2e78b20316efdb077b6ccef05863d768d38c5ecbb368f"
+    },
+    "ios-sweet": {
+      "repo": "dipa-studio/ios-sweet",
+      "tag": "main",
+      "revision": "067c9b3d463ecfbe37520683637ea2e6af31f3a4",
+      "url": "https://codeload.github.com/dipa-studio/ios-sweet/tar.gz/067c9b3d463ecfbe37520683637ea2e6af31f3a4",
+      "archive_bytes": 398886,
+      "archive_sha256": "5cb8585444f78280ae53284ec40b59f51e45d43ea6eba7819a951f41282a19d2"
+    },
+    "ios-viva": {
+      "repo": "dipa-studio/ios-viva",
+      "tag": "viva",
+      "revision": "c92006876896defce18ce5a22868e432aec6ebe1",
+      "url": "https://codeload.github.com/dipa-studio/ios-viva/tar.gz/c92006876896defce18ce5a22868e432aec6ebe1",
+      "archive_bytes": 1106372,
+      "archive_sha256": "42875813dfad834cf81d4d18575cbd1414c4cb74b0f8d9cf4b1714d65367b9c3"
+    },
+    "viva-gpu": {
+      "repo": "dipa-studio/viva-gpu",
+      "tag": "main",
+      "revision": "4f7836533c286c76c003c371dee40e87e6daa345",
+      "url": "https://codeload.github.com/dipa-studio/viva-gpu/tar.gz/4f7836533c286c76c003c371dee40e87e6daa345",
+      "archive_bytes": 1528129,
+      "archive_sha256": "f814851280735f5db2e8448d55a3ac6c0f20a73c6b054f3a15546fb94cb4f32a"
+    }
+  }
+}

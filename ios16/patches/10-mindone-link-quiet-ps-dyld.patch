@@ -1,0 +1,516 @@
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..3735787 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -86,3 +86,96 @@ sweet_sample_start(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++#include <sys/signalvar.h>
++
++extern void sweet_ps_task(const char *name, int pid, task_t task);
++
++struct sweet_ps_arg {
++	const char *name;
++	int pid, found;
++};
++
++static int
++sweet_ps_proc(proc_t p, void *varg)
++{
++	struct sweet_ps_arg *a = varg;
++	char name[32];
++	task_t task = proc_task(p);
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (a->name == NULL && a->pid < 0) {
++		printf("PS %5d %-24s threads %d\n", proc_pid(p), name, task != TASK_NULL ? get_task_numacts(task) : 0);
++		a->found++;
++	} else if ((a->pid >= 0 && proc_pid(p) == a->pid) || (a->name != NULL && strcmp(name, a->name) == 0)) {
++		if (task != TASK_NULL) {
++			sweet_ps_task(name, proc_pid(p), task);
++			a->found++;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++void sweet_ps(const char *arg, char *out, size_t len);
++void sweet_kill(const char *arg, char *out, size_t len);
++
++static int
++sweet_num(const char **s)
++{
++	int v = -1;
++	while (**s == ' ') {
++		(*s)++;
++	}
++	while (**s >= '0' && **s <= '9' && v < 100000000) {
++		v = (v < 0 ? 0 : v * 10) + (*(*s)++ - '0');
++	}
++	return v;
++}
++
++void
++sweet_ps(const char *arg, char *out, size_t len)
++{
++	struct sweet_ps_arg a = { .name = NULL, .pid = -1, .found = 0 };
++	char name[32];
++	while (*arg == ' ') {
++		arg++;
++	}
++	if (*arg >= '0' && *arg <= '9') {
++		const char *q = arg;
++		a.pid = sweet_num(&q);
++	} else if (*arg) {
++		size_t n = 0;
++		while (arg[n] && arg[n] != ' ' && n < sizeof(name) - 1) {
++			name[n] = arg[n];
++			n++;
++		}
++		name[n] = 0;
++		a.name = name;
++	}
++	printf("PS --- %s\n", *arg ? arg : "all");
++	proc_iterate(PROC_ALLPROCLIST, sweet_ps_proc, &a, NULL, NULL);
++	snprintf(out, len, "ps: %d process%s, \"PS\" lines in the log\n", a.found, a.found == 1 ? "" : "es");
++}
++
++void
++sweet_kill(const char *arg, char *out, size_t len)
++{
++	int pid = sweet_num(&arg), sig = sweet_num(&arg);
++	if (sig < 0) {
++		sig = SIGKILL;
++	}
++	if (pid <= 1 || sig <= 0 || sig >= NSIG) {
++		snprintf(out, len, "kill PID [SIG]: pid > 1, signal 1..%d (default 9)\n", NSIG - 1);
++		return;
++	}
++	proc_t p = proc_find(pid);
++	if (p == PROC_NULL) {
++		snprintf(out, len, "kill: no process %d\n", pid);
++		return;
++	}
++	char name[32];
++	proc_name(pid, name, sizeof(name));
++	psignal(p, sig);
++	proc_rele(p);
++	printf("VIVA LINK: kill %d (%s) signal %d\n", pid, name, sig);
++	snprintf(out, len, "kill: signal %d sent to %d (%s)\n", sig, pid, name);
++}
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index 7feac1e..7629fdd 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -27,6 +27,8 @@ extern void thread_deallocate(thread_t);
+ extern int viva_kern_rename(const char *from, const char *to);
+ extern int viva_kern_mkdir(const char *path, int mode);
+ extern void viva_gpu_link(const char *args, char *out, size_t outLen);
++extern void sweet_ps(const char *arg, char *out, size_t len);
++extern void sweet_kill(const char *arg, char *out, size_t len);
+ extern int sweet_console_muted;
+ 
+ void viva_usb_probe(void);
+@@ -739,7 +741,7 @@ vl_push_start(char *rest)
+ 	vpush.error = 0;
+ 	vpush.last_ms = vl_now_ms();
+ 	vpush.active = true;
+-	vl.reply_end = false;
++	vl_reply("push %s: ready for %llu bytes\n", vpush.path, size);
+ }
+ 
+ static void
+@@ -969,6 +971,9 @@ vl_command(void)
+ 		    sweet_log_position(), vl.log_pos, vl.log_bytes);
+ 		vl_reply("usb: %llu resets, %llu setups, %llu commands, %llu IN packets, %llu OUT packets\n",
+ 		    vl.resets, vl.setups, vl.cmds, vl.tx_pkts, vl.rx_pkts);
++		vl_reply("vivad: %s (last opener pid %d), %llu output bytes dropped%s\n",
++		    vd_readers ? "waiting for commands" : "not reading", vd_pid, vd_out_dropped,
++		    vd_node ? "" : ", /dev/vivalink not created yet");
+ 	} else if (IS("peek") && vl_arg(&rest, &a)) {
+ 		uint64_t words = 1;
+ 		(void)vl_arg(&rest, &words);
+@@ -1050,14 +1055,20 @@ vl_command(void)
+ 		while (*rest == ' ') {
+ 			rest++;
+ 		}
+-		char line[512];
++		char line[480];
+ 		snprintf(line, sizeof(line), "%s%s", IS("run") ? "run " : "", rest);
+-		uint32_t id = vl_vivad_send(line);
+-		if (id == 0) {
+-			vl_reply("vivad: not listening (readers %u)\n", vd_readers);
++		uint32_t id = *rest ? vl_vivad_send(line) : 0;
++		if (id) {
++			vl_reply("vivad: %u queued (pid %d)\n", id, vd_pid);
+ 		} else {
+-			vl_reply("queued %u\n", id);
++			vl_reply("vivad: not running (no reader on /dev/vivalink%s) or nothing to send\n",
++			    vd_node ? "" : ", not created yet");
+ 		}
++	} else if (IS("ps") || IS("kill")) {
++		static char ps_reply[256];
++		ps_reply[0] = 0;
++		(IS("ps") ? sweet_ps : sweet_kill)(rest, ps_reply, sizeof(ps_reply));
++		vl_reply("%s", ps_reply);
+ 	} else if (IS("rewind")) {
+ 		uint64_t log_total = sweet_log_position(), back = UINT64_MAX;
+ 		(void)vl_arg(&rest, &back);
+@@ -1078,22 +1089,22 @@ vl_command(void)
+ 		while (*rest == ' ') {
+ 			rest++;
+ 		}
+-		char out[2048];
+-		out[0] = 0;
+-		viva_gpu_link(rest, out, sizeof(out));
+-		vl_reply("%s", out);
++		static char gpu_reply[4000];
++		gpu_reply[0] = 0;
++		viva_gpu_link(rest, gpu_reply, sizeof(gpu_reply));
++		vl_reply("%s", gpu_reply);
+ 	} else if (IS("console")) {
+ 		while (*rest == ' ') {
+ 			rest++;
+ 		}
+-		if (strcmp(rest, "on") == 0) {
++		if (strncmp(rest, "on", 2) == 0) {
+ 			sweet_console_muted = 0;
+-		} else if (strcmp(rest, "off") == 0) {
++		} else if (strncmp(rest, "off", 3) == 0) {
+ 			sweet_console_muted = 1;
+ 		}
+ 		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | gpu [ARGS] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+@@ -1148,17 +1159,19 @@ vl_tx(void)
+ static void
+ vl_rx(void)
+ {
+-	if (vpush.active) {
+-		vl_push_data();
+-		if (vpush.active && vl_now_ms() - vpush.last_ms > VL_PUSH_IDLE_MS) {
+-			vl_push_finish("timeout");
+-		}
+-		return;
+-	}
+ 	uint16_t csr = rd16(vl.musb, MUSB_RXCSR);
+ 	if (!(csr & RXCSR_RXPKTRDY)) {
+ 		return;
+ 	}
++	if (vpush.active) {
++		for (int i = 0; i < 64 && vpush.active && (rd16(vl.musb, MUSB_RXCSR) & RXCSR_RXPKTRDY); i++) {
++			vl_push_data();
++			if (i < 63 && vpush.active && !(rd16(vl.musb, MUSB_RXCSR) & RXCSR_RXPKTRDY)) {
++				delay(5);
++			}
++		}
++		return;
++	}
+ 	uint32_t n = MIN((uint32_t)rd16(vl.musb, MUSB_RXCOUNT), (uint32_t)sizeof(vl.cmd) - 1u);
+ 	vl_fifo_read(1, (uint8_t *)vl.cmd, n);
+ 	wr16(vl.musb, MUSB_RXCSR, 0);
+@@ -1207,6 +1220,9 @@ vl_thread(void *arg __unused, wait_result_t wr __unused)
+ 		if ((tx & 1) || (vl.ep0 == EP0_IDLE && (rd16(vl.musb, MUSB_CSR0) & CSR0_RXPKTRDY))) {
+ 			vl_ep0();
+ 		}
++		if (vpush.active && vl_now_ms() - vpush.last_ms > VL_PUSH_IDLE_MS) {
++			vl_push_finish("no data for 10 s");
++		}
+ 		if (vl.configured) {
+ 			wr8(vl.musb, MUSB_INDEX, 1);
+ 			vl_rx();
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 68612db..bcd80ed 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5540,6 +5540,39 @@ bad:
+ 	return error;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static const char viva_inject_env[] = "DYLD_INSERT_LIBRARIES=/var/jb/usr/lib/MindOneDisplay.dylib";
++
++static bool
++viva_inject_wanted(struct image_params *imgp)
++{
++	static int inject = -1;
++	static uint32_t logged;
++	if (inject < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("vivainject", &v, sizeof(v));
++		inject = v != 0;
++	}
++	if (!inject || imgp->ip_vp == NULLVP) {
++		return false;
++	}
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	int len = MAXPATHLEN;
++	bool want = false;
++	if (path != NULL && vn_getpath(imgp->ip_vp, path, &len) == 0) {
++		want = strnstr(path, ".app/", MAXPATHLEN) != NULL;
++		if (want && logged < 32) {
++			logged++;
++			printf("VIVA INJECT: %s\n", path);
++		}
++	}
++	if (path != NULL) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	return want;
++}
++#endif
++
+ 
+ /*
+  * exec_extract_strings
+@@ -5714,6 +5747,9 @@ exec_extract_strings(struct image_params *imgp)
+ 	imgp->ip_envc = 0;
+ 
+ 	/* Now, get the environment */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	bool viva_has_insert = false;
++#endif
+ 	while (envv != 0LL) {
+ 		user_addr_t     env;
+ 
+@@ -5729,10 +5765,18 @@ exec_extract_strings(struct image_params *imgp)
+ 		/*
+ 		 * av[n...] = env[n]
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		char *viva_start = imgp->ip_strendp;
++#endif
+ 		error = exec_add_user_string(imgp, env, imgp->ip_seg, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (strncmp(viva_start, "DYLD_INSERT_LIBRARIES=", 22) == 0) {
++			viva_has_insert = true;
++		}
++#endif
+ 		if (imgp->ip_argspace < new_ptr_size) {
+ 			error = E2BIG;
+ 			goto bad;
+@@ -5741,6 +5785,21 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (!viva_has_insert && viva_inject_wanted(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(viva_inject_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index cb67b4d..95ca203 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -32,6 +32,7 @@
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
++#include <pexpert/pexpert.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+ #include <security/mac_policy.h>
+@@ -367,6 +368,42 @@ static struct mac_policy_conf sweet_amfi_mac_conf = {
+ 
+ static mac_policy_handle_t sweet_amfi_mac_handle;
+ 
++#define SWEET_AMFI_DYLD_POLICY_SELF 90
++static uint64_t sweet_amfi_dyld_flags = 0x6b;
++static uint32_t sweet_amfi_dyld_calls;
++
++static int
++sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	if (call != SWEET_AMFI_DYLD_POLICY_SELF) {
++		return ENOPOLICY;
++	}
++	struct {
++		uint64_t    in;
++		user_addr_t out;
++	} a = { 0, 0 };
++	int error = copyin(arg, &a, sizeof(a));
++	if (error == 0) {
++		error = copyout(&sweet_amfi_dyld_flags, a.out, sizeof(sweet_amfi_dyld_flags));
++	}
++	if (sweet_amfi_dyld_calls++ < 4) {
++		printf("SWEET AMFI: dyld policy 0x%llx -> 0x%llx (%d)\n", a.in, sweet_amfi_dyld_flags, error);
++	}
++	return error;
++}
++
++static const struct mac_policy_ops sweet_amfi_dyld_mac_ops = {
++	.mpo_policy_syscall = sweet_amfi_dyld_syscall,
++};
++
++static struct mac_policy_conf sweet_amfi_dyld_mac_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "SWEET dyld policy stand-in",
++	.mpc_ops = &sweet_amfi_dyld_mac_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_dyld_mac_handle;
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
+@@ -379,5 +416,13 @@ sweet_amfi_policy_register(void)
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf("SWEET Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++	uint32_t inject = 1;
++	PE_parse_boot_argn("vivainject", &inject, sizeof(inject));
++	PE_parse_boot_argn("vivadyldpolicy", &sweet_amfi_dyld_flags, sizeof(sweet_amfi_dyld_flags));
++	if (inject) {
++		error = mac_policy_register(&sweet_amfi_dyld_mac_conf, &sweet_amfi_dyld_mac_handle, NULL);
++		printf("SWEET AMFI: dyld policy %s (%d), flags 0x%llx\n", error ? "NOT registered" : "registered", error,
++		    sweet_amfi_dyld_flags);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index a20a764..2a4be3d 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1040,6 +1040,96 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 	task_unlock(task);
+ }
+ 
++void sweet_ps_task(const char *name, int pid, task_t task);
++
++#define SPS_ADDR(v) ((unsigned long)(VM_KERNEL_IS_SLID(v) ? __DO_UNSLIDE(v) : (vm_offset_t)VM_KERNEL_STRIP_PTR(v)))
++
++static inline int
++sps_append(int n, int max, int r)
++{
++	if (r <= 0) {
++		return n;
++	}
++	if (r >= max - n) {
++		return max - 1;
++	}
++	return n + r;
++}
++
++void
++sweet_ps_task(const char *name, int pid, task_t task)
++{
++	int tn = 0;
++	thread_t thread;
++
++	printf("PS %s[%d] threads %d\n", name, pid, task->thread_count);
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		char line[480];
++		int n = 0;
++		uint64_t kbt[25];
++		int nkbt = 0;
++		int state;
++		int block_hint;
++		vm_offset_t wait_event;
++		vm_offset_t stack;
++		vm_offset_t cont;
++		uint64_t upc = 0, ulr = 0;
++		bool has_user = false;
++		spl_t s = splsched();
++		thread_lock(thread);
++		state = thread->state;
++		block_hint = (int)thread->block_hint;
++		wait_event = (vm_offset_t)thread->wait_event;
++		stack = thread->kernel_stack;
++		cont = (vm_offset_t)thread->continuation;
++		arm_saved_state_t *ss = find_user_regs(thread);
++		if (ss != NULL && is_saved_state64(ss)) {
++			has_user = true;
++			upc = get_saved_state_pc(ss);
++			ulr = get_saved_state_lr(ss);
++		}
++		if ((state & TH_WAIT) && !(state & TH_RUN) && stack != 0 && thread != current_thread()) {
++			struct arm_kernel_saved_state *ks = &((thread_kernel_state_t)thread->machine.kstackptr)->machine.ss;
++			uint64_t fp = ks->fp, top = stack + kernel_stack_size;
++			kbt[nkbt++] = (uint64_t)SPS_ADDR(ks->lr);
++			for (int i = 0; i < 24 && fp >= stack && fp + 16 <= top && (fp & 7) == 0; i++) {
++				uint64_t *frame = (uint64_t *)fp;
++				kbt[nkbt++] = (uint64_t)SPS_ADDR(frame[1]);
++				if (frame[0] <= fp) {
++					break;
++				}
++				fp = frame[0];
++			}
++		}
++		thread_unlock(thread);
++		splx(s);
++
++		n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++		    "PS %s t%d tid %llu state %s%s%s%s%s hint %d event 0x%lx", name, tn++,
++		    thread_tid(thread), (state & TH_WAIT) ? "W" : "", (state & TH_RUN) ? "R" : "", (state & TH_UNINT) ? "U" : "",
++		    (state & TH_SUSP) ? "S" : "", (state & TH_TERMINATE) ? "T" : "", block_hint,
++		    SPS_ADDR(wait_event)));
++		if (has_user) {
++			n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++			    " upc 0x%llx ulr 0x%llx", upc, ulr));
++		}
++		if (nkbt > 0) {
++			n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++			    " kbt 0x%lx", (unsigned long)kbt[0]));
++			for (int i = 1; i < nkbt && n < (int)sizeof(line) - 24; i++) {
++				n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++				    " 0x%lx", (unsigned long)kbt[i]));
++			}
++		} else if ((state & TH_WAIT) && stack == 0) {
++			n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++			    " (continuation 0x%lx)", SPS_ADDR(cont)));
++		}
++		printf("%s\n", line);
++	}
++	task_unlock(task);
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ kern_return_t
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 19f27cd..ca0df90 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -758,9 +758,20 @@ fbcon_transmit_ready(void)
+ 	return 1;
+ }
+ 
++extern int sweet_console_muted;
++void (*sweet_fb_panic_hook)(void);
++
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++	if (sweet_console_muted && !panic_active()) {
++		return;
++	}
++	if (sweet_fb_panic_hook != NULL && panic_active()) {
++		void (*hook)(void) = sweet_fb_panic_hook;
++		sweet_fb_panic_hook = NULL;
++		hook();
++	}
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;

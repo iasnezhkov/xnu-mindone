@@ -1,0 +1,6026 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..5eb1dac 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -66,6 +66,8 @@ enum {
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define kIOSurfaceLockReadOnly          0x1
++#define kIOSurfaceLockAvoidSync         0x2
++#define SWEET_SURFACE_LOCK_WAIT_MS      1000
+ 
+ static IOLock       *sweet_surface_lock;
+ static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
+@@ -86,6 +88,8 @@ SweetSurface::free()
+ 	OSSafeReleaseNULL(kernelMap);
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
++	OSSafeReleaseNULL(gpuFence);
++	OSSafeReleaseNULL(gpuPrev);
+ 	OSObject::free();
+ }
+ 
+@@ -248,6 +252,56 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+ 	return s;
+ }
+ 
++static uint64_t
++sweet_surface_cache_op(SweetSurface *s, bool flush)
++{
++	IOBufferMemoryDescriptor *buf = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
++	if (buf == NULL || s->mapCache == kIOMapWriteCombineCache || s->mapCache == kIOMapInhibitCache) {
++		return 0;
++	}
++	uintptr_t p = (uintptr_t)buf->getBytesNoCopy();
++	uint64_t len = buf->getLength();
++	if (p == 0 || len == 0) {
++		return 0;
++	}
++	uintptr_t end = p + len;
++	for (uintptr_t line = p & ~(uintptr_t)63; line < end; line += 64) {
++		if (flush) {
++			__asm__ volatile ("dc civac, %0" : : "r"(line) : "memory");
++		} else {
++			__asm__ volatile ("dc cvac, %0" : : "r"(line) : "memory");
++		}
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	return len;
++}
++
++uint64_t
++sweet_surface_before_device_read(SweetSurface *s)
++{
++	if (s == NULL || !OSCompareAndSwap(1, 0, &s->cpuDirty)) {
++		return 0;
++	}
++	return sweet_surface_cache_op(s, false);
++}
++
++uint64_t
++sweet_surface_before_cpu_access(SweetSurface *s)
++{
++	if (s == NULL || !OSCompareAndSwap(1, 0, &s->gpuDirty)) {
++		return 0;
++	}
++	return sweet_surface_cache_op(s, true);
++}
++
++void
++sweet_surface_device_wrote(SweetSurface *s)
++{
++	if (s != NULL && OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL) {
++		OSCompareAndSwap(0, 1, &s->gpuDirty);
++	}
++}
++
+ mach_port_name_t
+ sweet_surface_port_in_task(SweetSurface *s, task_t task)
+ {
+@@ -822,13 +876,24 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
++IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+     void *, void *, void *)
+ {
+ 	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (!viva_gpu_surface_idle(s, NULL)) {
++		if ((uintptr_t)options & kIOSurfaceLockAvoidSync) {
++			s->release();
++			return kIOReturnCannotLock;
++		}
++		viva_gpu_surface_wait(s, SWEET_SURFACE_LOCK_WAIT_MS);
++	}
++	sweet_surface_before_cpu_access(s);
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly) && OSDynamicCast(IOBufferMemoryDescriptor, s->memory)) {
++		OSCompareAndSwap(0, 1, &s->cpuDirty);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+@@ -842,6 +907,9 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly) && OSDynamicCast(IOBufferMemoryDescriptor, s->memory)) {
++		OSCompareAndSwap(0, 1, &s->cpuDirty);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
+ 	s->release();
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..542bb78 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -39,6 +39,11 @@ public:
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++	volatile UInt32           cpuDirty;
++	volatile UInt32           gpuDirty;
++	OSObject                 *gpuFence;
++	OSObject                 *gpuPrev;
++	uint64_t                  gpuJobs;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -58,6 +63,12 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
++uint64_t sweet_surface_before_device_read(SweetSurface *surface);
++uint64_t sweet_surface_before_cpu_access(SweetSurface *surface);
++void sweet_surface_device_wrote(SweetSurface *surface);
++bool viva_gpu_surface_idle(SweetSurface *surface, uint64_t *jobs);
++IOReturn viva_gpu_surface_wait(SweetSurface *surface, uint32_t timeoutMs);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
+diff --git a/iokit/Kernel/arm/VivaGPU.cpp b/iokit/Kernel/arm/VivaGPU.cpp
+new file mode 100644
+index 0000000..fdd0ea4
+--- /dev/null
++++ b/iokit/Kernel/arm/VivaGPU.cpp
+@@ -0,0 +1,4196 @@
++// SPDX-License-Identifier: MIT
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <sys/proc.h>
++
++#include "VivaGPU.h"
++#include "SweetSurface.h"
++
++extern "C" IOReturn viva_pwrap_read_pmic(uint32_t addr, uint32_t *value);
++extern "C" IOReturn viva_pwrap_write_regulator(uint32_t addr, uint32_t mask, uint32_t value);
++
++extern "C" void __attribute__((weak))
++viva_energy_gpu(uint64_t ns, uint32_t mhz, uint32_t uv)
++{
++	(void)ns;
++	(void)mhz;
++	(void)uv;
++}
++
++extern "C" void __attribute__((weak))
++viva_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals)
++{
++	(void)on;
++	(void)starts;
++	(void)ms;
++	(void)signals;
++}
++
++extern "C" void __attribute__((weak))
++sweet_fb_gpu_done(void)
++{
++}
++
++volatile uint32_t __attribute__((weak)) sweet_fb_gpu_waits = 0;
++
++#ifndef MIN
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++#endif
++#ifndef MAX
++#define MAX(a, b) ((a) > (b) ? (a) : (b))
++#endif
++
++#define GPU_ID                  0x000
++#define GPU_L2_FEATURES         0x004
++#define GPU_CORE_FEATURES       0x008
++#define GPU_TILER_FEATURES      0x00c
++#define GPU_MEM_FEATURES        0x010
++#define GPU_MMU_FEATURES        0x014
++#define GPU_AS_PRESENT          0x018
++#define GPU_JS_PRESENT          0x01c
++#define GPU_IRQ_RAWSTAT         0x020
++#define GPU_IRQ_CLEAR           0x024
++#define GPU_IRQ_MASK            0x028
++#define GPU_IRQ_STATUS          0x02c
++#define GPU_COMMAND             0x030
++#define GPU_STATUS              0x034
++#define GPU_LATEST_FLUSH        0x038
++#define GPU_FAULT_STATUS        0x03c
++#define GPU_FAULT_ADDRESS_LO    0x040
++#define GPU_FAULT_ADDRESS_HI    0x044
++#define GPU_AFBC_FEATURES       0x04c
++#define GPU_TIMESTAMP_LO        0x098
++#define GPU_TIMESTAMP_HI        0x09c
++#define GPU_THREAD_MAX_THREADS  0x0a0
++#define GPU_THREAD_MAX_WG       0x0a4
++#define GPU_THREAD_MAX_BARRIER  0x0a8
++#define GPU_THREAD_FEATURES     0x0ac
++#define GPU_TEXTURE_FEATURES(n) (0x0b0 + 4 * (n))
++#define GPU_JS_FEATURES(n)      (0x0c0 + 4 * (n))
++#define GPU_SHADER_PRESENT_LO   0x100
++#define GPU_SHADER_PRESENT_HI   0x104
++#define GPU_TILER_PRESENT_LO    0x110
++#define GPU_L2_PRESENT_LO       0x120
++#define GPU_SHADER_READY_LO     0x140
++#define GPU_TILER_READY_LO      0x150
++#define GPU_L2_READY_LO         0x160
++#define GPU_SHADER_PWRON_LO     0x180
++#define GPU_SHADER_PWRON_HI     0x184
++#define GPU_TILER_PWRON_LO      0x190
++#define GPU_L2_PWRON_LO         0x1a0
++#define GPU_SHADER_PWROFF_LO    0x1c0
++#define GPU_SHADER_PWROFF_HI    0x1c4
++#define GPU_TILER_PWROFF_LO     0x1d0
++#define GPU_L2_PWROFF_LO        0x1e0
++#define GPU_SHADER_PWRTRANS_LO  0x200
++#define GPU_L2_PWRTRANS_LO      0x220
++#define GPU_COHERENCY_FEATURES  0x300
++#define GPU_COHERENCY_ENABLE    0x304
++#define GPU_THREAD_TLS_ALLOC    0x310
++#define GPU_STACK_PRESENT_LO    0xe00
++#define GPU_STACK_READY_LO      0xe10
++#define GPU_STACK_PWRON_LO      0xe20
++#define GPU_STACK_PWROFF_LO     0xe30
++#define GPU_JM_CONFIG           0xf00
++#define GPU_SHADER_CONFIG       0xf04
++#define GPU_TILER_CONFIG        0xf08
++#define GPU_L2_MMU_CONFIG       0xf0c
++
++#define GPU_IRQ_FAULT           (1u << 0)
++#define GPU_IRQ_MULTIPLE_FAULT  (1u << 7)
++#define GPU_IRQ_RESET_COMPLETED (1u << 8)
++#define GPU_IRQ_CLEAN_CACHES    (1u << 17)
++#define GPU_CMD_SOFT_RESET      0x01
++#define GPU_CMD_HARD_RESET      0x02
++#define GPU_CMD_CLEAN_INV_CACHE 0x08
++#define COHERENCY_NONE          31u
++#define SC_VAR_ALGORITHM        (1u << 29)
++#define JM_IDVS_GROUP_MASK      (0x3fu << 16)
++#define JM_IDVS_GROUP_SIZE(n)   ((uint32_t)(n) << 16)
++#define L2_MMU_TNAX_LIMIT_MASK  ((0x3fu << 7) | (0x1fu << 13))
++
++#define JOB_INT_RAWSTAT         0x1000
++#define JOB_INT_CLEAR           0x1004
++#define JOB_INT_MASK            0x1008
++#define JOB_INT_STAT            0x100c
++#define JS_BASE(n)              (0x1800 + 0x80 * (n))
++#define JS_HEAD_LO              0x00
++#define JS_HEAD_HI              0x04
++#define JS_TAIL_LO              0x08
++#define JS_CONFIG               0x18
++#define JS_COMMAND              0x20
++#define JS_STATUS               0x24
++#define JS_HEAD_NEXT_LO         0x40
++#define JS_HEAD_NEXT_HI         0x44
++#define JS_AFFINITY_NEXT_LO     0x50
++#define JS_AFFINITY_NEXT_HI     0x54
++#define JS_CONFIG_NEXT          0x58
++#define JS_COMMAND_NEXT         0x60
++#define JS_FLUSH_ID_NEXT        0x70
++#define JS_CMD_NOP              0
++#define JS_CMD_START            1
++#define JS_CMD_HARD_STOP        3
++#define JS_CFG_START_FLUSH_CLEAN_INV    (3u << 8)
++#define JS_CFG_END_FLUSH_CLEAN_INV      (3u << 12)
++#define JS_CFG_THREAD_PRI(n)            ((uint32_t)(n) << 16)
++
++#define MMU_INT_RAWSTAT         0x2000
++#define MMU_INT_CLEAR           0x2004
++#define MMU_INT_MASK            0x2008
++#define MMU_INT_STAT            0x200c
++#define AS_BASE(n)              (0x2400 + 0x40 * (n))
++#define AS_TRANSTAB_LO          0x00
++#define AS_TRANSTAB_HI          0x04
++#define AS_MEMATTR_LO           0x08
++#define AS_MEMATTR_HI           0x0c
++#define AS_LOCKADDR_LO          0x10
++#define AS_LOCKADDR_HI          0x14
++#define AS_COMMAND              0x18
++#define AS_FAULTSTATUS          0x1c
++#define AS_FAULTADDRESS_LO      0x20
++#define AS_FAULTADDRESS_HI      0x24
++#define AS_STATUS               0x28
++#define AS_TRANSCFG_LO          0x30
++#define AS_TRANSCFG_HI          0x34
++#define AS_CMD_UPDATE           1
++#define AS_CMD_LOCK             2
++#define AS_CMD_FLUSH_PT         4
++#define AS_CMD_FLUSH_MEM        5
++#define AS_STATUS_ACTIVE        (1u << 0)
++#define TRANSCFG_ADRMODE_UNMAPPED       1u
++#define TRANSCFG_ADRMODE_AARCH64_4K     6u
++#define TRANSCFG_INA_BITS(n)            ((uint32_t)(n) << 6)
++#define TRANSCFG_PTW_MEMATTR_WB         (2u << 24)
++#define TRANSCFG_PTW_RA                 (1u << 30)
++
++#define MEMATTR_LO              0x4c4c4c8fu
++#define MEMATTR_HI              0x4c4c4c4cu
++
++#define PTE_TABLE               3ull
++#define PTE_PAGE                3ull
++#define PTE_AP_UNPRIV           (1ull << 6)
++#define PTE_SH_IS               (3ull << 8)
++#define PTE_AF                  (1ull << 10)
++#define PTE_NG                  (1ull << 11)
++#define PTE_XN                  (3ull << 53)
++#define PTE_ADDR                0x0000fffffffff000ull
++#define GPU_PAGE                4096ull
++
++#define JOB_TIMEOUT_MS          3000
++#define JOB_STOP_GRACE_MS       500
++#define JOB_TIMEOUT_AFTER_FAULT_MS 500
++#define TIMER_MS                250
++#define DVFS_WINDOW_MS          50
++#define DVFS_UP_PCT             85
++#define DVFS_TARGET_PCT         70
++#define DVFS_HOLD_MS            200
++#define HEAP_CHUNK              (2ull << 20)
++#define GPU_MEMORY_LIMIT        (2048ll << 20)
++#define GPU_PROCESS_LIMIT       (1024ll << 20)
++
++#define PMIC_VGPU_EN            0x1508
++#define PMIC_VGPU_VOSEL         0x1526
++#define PMIC_VGPU_DA_VOSEL      0x151e
++#define PMIC_VGPU_DA_EN         0x1520
++#define PMIC_VSRAM_EN           0x1bc8
++#define PMIC_VSRAM_VOSEL        0x1bf4
++#define PMIC_VSRAM_DA_VOSEL     0x1be2
++#define PMIC_VSRAM_DA_EN        0x1be4
++#define UV(sel)                 (500000u + 6250u * (sel))
++
++#define SPM_POWERON_CONFIG_EN   0x000
++#define SPM_PROJECT_KEY         0x0b160001u
++#define SPM_PWR_STATUS          0x16c
++#define SPM_PWR_STATUS_2ND      0x170
++#define SPM_MFG_PWR_CON(n)      (0x308 + 4 * (n))
++#define PWR_RST_B               (1u << 0)
++#define PWR_ISO                 (1u << 1)
++#define PWR_ON                  (1u << 2)
++#define PWR_ON_2ND              (1u << 3)
++#define PWR_CLK_DIS             (1u << 4)
++#define PWR_SRAM_PDN            (1u << 8)
++#define PWR_SRAM_PDN_ACK        (1u << 12)
++#define MFG_STATUS_BIT(n)       (1u << (2 + (n)))
++
++#define PWRAP_MT6789_PA         0x10026000ull
++#define PWRAP_MT6789_SIZE       0x1000u
++#define PWRAP_SWINF_2_ACC       0x880u
++#define PWRAP_SWINF_2_WDATA     0x884u
++#define PWRAP_SWINF_2_RDATA     0x894u
++#define PWRAP_SWINF_2_VLDCLR    0x8a4u
++#define PWRAP_SWINF_2_STA       0x8a8u
++#define PWRAP_SWINF_2_FSM(x)    (((x) >> 1) & 0x7u)
++#define PWRAP_FSM_IDLE          0u
++#define PWRAP_FSM_WFVLDCLR      6u
++#define PWRAP_SWINF_WRITE_BIT   (1u << 29)
++
++#define INFRA_PROT_SET          0x2a0
++#define INFRA_PROT_CLR          0x2a4
++#define INFRA_PROT_STA1         0x228
++#define INFRA_PROT1_SET         0x2a8
++#define INFRA_PROT1_CLR         0x2ac
++#define INFRA_PROT1_STA1        0x258
++#define INFRA_PROT2_SET         0x714
++#define INFRA_PROT2_CLR         0x718
++#define INFRA_PROT2_STA1        0x724
++#define INFRA_ACP_CON           0x290
++
++#define CK_CFG_UPDATE           0x004
++#define CK_CFG_UPDATE_MFG_REF   (1u << 18)
++#define CK_CFG_4                0x050
++#define CK_CFG_4_SET            0x054
++#define CK_CFG_4_CLR            0x058
++#define CK_MFG_REF_SEL_SHIFT    16
++#define CK_MFG_REF_SEL_MASK     (3u << 16)
++#define CK_MFG_REF_MAINPLL_D5D2 3u
++#define CK_MFG_PLL_SEL_BIT      (1u << 18)
++#define CK_MFG_REF_PDN          (1u << 23)
++#define PLL_MFG_CON0            0x268
++#define PLL_MFG_CON1            0x26c
++#define PLL_MFG_PWR_CON0        0x274
++
++#define MFG_CG_CON              0x000
++#define MFG_CG_SET              0x004
++#define MFG_CG_CLR              0x008
++#define MFG_CG_BG3D             (1u << 0)
++#define MFG_ASYNC_CON           0x020
++#define MFG_ASYNC_CON_1         0x024
++#define MFG_GLOBAL_CON          0x0b0
++#define MFG_QCHANNEL_CON        0x0b4
++#define MFG_TIMESTAMP           0x130
++#define MFG_BUS_IDLE_CON        0x170
++#define MFG_BUS_IDLE_STA        0x178
++#define MFG_I2M_PROTECTOR       0xf60
++
++enum { kMapMali, kMapMfgcfg, kMapSpm, kMapTopck, kMapApmixed, kMapInfra };
++
++static VivaGPUAccelerator *gVivaGPU;
++static uint32_t oppForMHz(uint32_t mhz);
++static volatile uint32_t gVivaGPUCapMHz;
++
++static inline uint32_t rd32(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void wr32(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++static inline void set32(vm_offset_t b, uint32_t o, uint32_t v) { wr32(b, o, rd32(b, o) | v); }
++static inline void clr32(vm_offset_t b, uint32_t o, uint32_t v) { wr32(b, o, rd32(b, o) & ~v); }
++
++template <typename F>
++static bool
++pollUs(uint32_t us, F cond)
++{
++	for (uint32_t i = 0; i < us; i++) {
++		if (cond()) {
++			return true;
++		}
++		IODelay(1);
++	}
++	return cond();
++}
++
++static void say(char **p, char *end, const char *fmt, ...) __printflike(3, 4);
++
++static void
++say(char **p, char *end, const char *fmt, ...)
++{
++	if (p == NULL || *p == NULL || *p >= end - 1) {
++		return;
++	}
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(*p, (size_t)(end - *p), fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		*p += MIN((size_t)n, (size_t)(end - *p - 1));
++	}
++}
++
++static uint64_t
++nowMs(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++uint64_t
++viva_gpu_monotonic_ns(void)
++{
++	clock_sec_t sec, bsec;
++	clock_usec_t usec, busec;
++	clock_get_calendar_microtime(&sec, &usec);
++	clock_get_boottime_microtime(&bsec, &busec);
++	int64_t us = ((int64_t)sec - (int64_t)bsec) * USEC_PER_SEC + ((int64_t)usec - (int64_t)busec);
++	return us > 0 ? (uint64_t)us * NSEC_PER_USEC : 0;
++}
++
++static void
++cacheVA(const void *p, uint64_t len, int op)
++{
++	uintptr_t end = (uintptr_t)p + len;
++	for (uintptr_t line = (uintptr_t)p & ~(uintptr_t)63; line < end; line += 64) {
++		if (op == kVivaCacheFlush) {
++			__asm__ volatile ("dc civac, %0" : : "r"(line) : "memory");
++		} else {
++			__asm__ volatile ("dc cvac, %0" : : "r"(line) : "memory");
++		}
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static void
++cleanVA(const void *p, size_t len)
++{
++	cacheVA(p, len, kVivaCacheClean);
++}
++
++void
++cacheBuffer(IOBufferMemoryDescriptor *md, uint64_t offset, uint64_t len, int op)
++{
++	cacheVA((const uint8_t *)md->getBytesNoCopy() + offset, len, op);
++}
++
++static const char *
++jsStatusName(uint32_t s)
++{
++	switch (s) {
++	case 0x01: return "done";
++	case 0x03: return "stopped";
++	case 0x04: return "terminated";
++	case 0x40: return "job config fault";
++	case 0x41: return "power fault";
++	case 0x42: return "job read fault";
++	case 0x43: return "job write fault";
++	case 0x44: return "affinity fault";
++	case 0x48: return "job bus fault";
++	case 0x50: return "instr invalid pc";
++	case 0x51: return "instr invalid enc";
++	case 0x58: return "data invalid fault";
++	case 0x59: return "tile range fault";
++	case 0x5a: return "address range fault";
++	case 0x60: return "out of memory";
++	case 0x80: return "delayed bus fault";
++	case 0x88: return "shareability fault";
++	default:
++		if ((s & 0xf8) == 0xc0) {
++			return "translation fault";
++		}
++		if ((s & 0xf8) == 0xc8) {
++			return "permission fault";
++		}
++		if ((s & 0xf8) == 0xd8) {
++			return "access flag fault";
++		}
++		return "?";
++	}
++}
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++OSDefineMetaClassAndStructors(VivaGPUFence, OSObject);
++
++VivaGPUFence *
++VivaGPUFence::create(bool isSignalled)
++{
++	VivaGPUFence *f = new VivaGPUFence;
++	if (f != NULL && !f->init()) {
++		f->release();
++		return NULL;
++	}
++	if (f != NULL) {
++		f->signalled = isSignalled;
++		f->error = kIOReturnSuccess;
++		f->signalAt = 0;
++		f->waiters = 0;
++		f->promise = false;
++		f->owner = NULL;
++		f->deadline = 0;
++		f->followers = NULL;
++		f->deps = NULL;
++		f->k0jEpoch = 0;
++		f->k0jVM = NULL;
++		f->k0jDep = false;
++		f->k0jWalk = 0;
++		f->k0jCollect = 0;
++	}
++	return f;
++}
++
++void
++VivaGPUFence::free(void)
++{
++	OSSafeReleaseNULL(followers);
++	OSSafeReleaseNULL(deps);
++	OSObject::free();
++}
++
++struct VivaGPUJob {
++	VivaGPUJob   *next;
++	VivaGPUVM    *vm;
++	uint64_t      jc;
++	uint32_t      requirements;
++	OSArray      *deps;
++	OSArray      *bos;
++	VivaGPUFence *fence;
++	uint64_t      startMs;
++	uint32_t      flushId;
++	uint64_t      submitAt, startAt;
++	uint64_t      seq;
++	VivaGPUJob   *vmPrev, *vmNext;
++};
++
++OSDefineMetaClassAndStructors(VivaGPUVM, OSObject);
++
++VivaGPUVM *
++VivaGPUVM::create(VivaGPUAccelerator *g)
++{
++	VivaGPUVM *vm = new VivaGPUVM;
++	if (vm == NULL || !vm->init()) {
++		OSSafeReleaseNULL(vm);
++		return NULL;
++	}
++	vm->gpu = g;
++	vm->asSlot = -1;
++	vm->pid = proc_selfpid();
++	proc_selfname(vm->proc, sizeof(vm->proc));
++	g->vmLink(vm);
++	vm->fPool = OSArray::withCapacity(4);
++	vm->fRangeCap = 64;
++	vm->fRanges = IONewZeroData(Range, vm->fRangeCap);
++
++	vm->completionMD = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (vm->completionMD != NULL) {
++		bzero(vm->completionMD->getBytesNoCopy(), page_size);
++		vm->completion = (struct vgpu_completion *)vm->completionMD->getBytesNoCopy();
++	}
++	if (vm->fPool == NULL || vm->fRanges == NULL || vm->completionMD == NULL || (vm->rootPA = vm->newTable()) == 0) {
++		vm->release();
++		return NULL;
++	}
++	return vm;
++}
++
++void
++VivaGPUVM::seqUpdate(void)
++{
++	seqDone = jobHead != NULL ? jobHead->seq - 1 : seqNext;
++	if (completion == NULL) {
++		return;
++	}
++	completion->completed64 = seqDone;
++	completion->submitted64 = seqNext;
++	__atomic_store_n(&completion->submitted, (uint32_t)seqNext, __ATOMIC_RELEASE);
++	__atomic_store_n(&completion->completed, (uint32_t)seqDone, __ATOMIC_RELEASE);
++}
++
++void
++VivaGPUVM::free(void)
++{
++	if (gpu != NULL) {
++		gpu->vmDestroyed(this);
++	}
++	if (fPool != NULL) {
++		gpu->chargeMemory(this, -(int64_t)(fPool->getCount() * page_size));
++	}
++	OSSafeReleaseNULL(fPool);
++	if (fRanges != NULL) {
++		IODeleteData(fRanges, Range, fRangeCap);
++	}
++	if (inv != NULL) {
++		IODelete(inv, VivaGPUBO *, invCap);
++	}
++	OSSafeReleaseNULL(completionMD);
++	OSObject::free();
++}
++
++void
++VivaGPUVM::invAdd(VivaGPUBO *bo)
++{
++	if (bo->invPending) {
++		return;
++	}
++	if (invCount == invCap) {
++		uint32_t cap = invCap ? invCap * 2 : 64;
++		VivaGPUBO **bigger = IONew(VivaGPUBO *, cap);
++		if (bigger == NULL) {
++			return;
++		}
++		if (inv != NULL) {
++			bcopy(inv, bigger, invCount * sizeof(*inv));
++			IODelete(inv, VivaGPUBO *, invCap);
++		}
++		inv = bigger;
++		invCap = cap;
++	}
++	inv[invCount++] = bo;
++	bo->invPending = true;
++}
++
++void
++VivaGPUVM::invRemove(VivaGPUBO *bo)
++{
++	for (uint32_t i = 0; i < invCount; i++) {
++		if (inv[i] == bo) {
++			inv[i] = inv[--invCount];
++			break;
++		}
++	}
++	bo->invPending = false;
++}
++
++uint64_t
++VivaGPUVM::newTable(void)
++{
++	if (fFreeLeft == 0) {
++		IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut, page_size, 0x000000fffffff000ull & ~(uint64_t)(page_size - 1));
++		if (page == NULL) {
++			return 0;
++		}
++		IOByteCount len = 0;
++		uint64_t pa = page->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len < page_size) {
++			page->release();
++			return 0;
++		}
++		if (fPoolCount == kPoolMax || !gpu->chargeMemory(this, page_size)) {
++			page->release();
++			return 0;
++		}
++		bzero(page->getBytesNoCopy(), page_size);
++		cleanVA(page->getBytesNoCopy(), page_size);
++		fPoolPA[fPoolCount] = pa;
++		fPoolKVA[fPoolCount] = (uint8_t *)page->getBytesNoCopy();
++		fPoolCount++;
++		fPool->setObject(page);
++		page->release();
++		fFreePA = pa;
++		fFreeLeft = (uint32_t)(page_size / GPU_PAGE);
++	}
++	uint64_t pa = fFreePA;
++	fFreePA += GPU_PAGE;
++	fFreeLeft--;
++	return pa;
++}
++
++uint64_t *
++VivaGPUVM::tableKVA(uint64_t pa)
++{
++	uint64_t base = pa & ~(uint64_t)(page_size - 1);
++	for (uint32_t i = 0; i < fPoolCount; i++) {
++		if (fPoolPA[i] == base) {
++			return (uint64_t *)(fPoolKVA[i] + (pa - base));
++		}
++	}
++	panic("VIVA GPU: page table 0x%llx not in the pool", pa);
++}
++
++uint64_t *
++VivaGPUVM::tableFor(uint64_t va, bool create)
++{
++	uint64_t pa = rootPA;
++	for (int level = 0; level < 3; level++) {
++		uint64_t *t = tableKVA(pa);
++		uint32_t idx = (uint32_t)(va >> (39 - 9 * level)) & 511;
++		uint64_t e = t[idx];
++		if ((e & 3) != PTE_TABLE) {
++			if (!create) {
++				return NULL;
++			}
++			uint64_t next = newTable();
++			if (next == 0) {
++				return NULL;
++			}
++			t[idx] = next | PTE_TABLE;
++			cleanVA(&t[idx], 8);
++			e = t[idx];
++		}
++		pa = e & PTE_ADDR;
++	}
++	return tableKVA(pa);
++}
++
++bool
++VivaGPUVM::map(uint64_t va, IOMemoryDescriptor *md, uint64_t offset, uint64_t size, uint64_t pte)
++{
++	uint64_t done = 0;
++	uint32_t paBits = gpu->paBits();
++	uint64_t paLimit = (paBits > 0 && paBits < 48) ? (1ull << paBits) : (1ull << 48);
++	while (done < size) {
++		IOByteCount seg = 0;
++		addr64_t pa = md->getPhysicalSegment(offset + done, &seg, kIOMemoryMapperNone);
++		if (pa == 0 || (pa & (GPU_PAGE - 1)) || pa >= paLimit) {
++			unmap(va, done);
++			return false;
++		}
++
++		seg = (MIN((uint64_t)seg, size - done) + GPU_PAGE - 1) & ~(GPU_PAGE - 1);
++		for (uint64_t off = 0; off < seg;) {
++			uint64_t cur = va + done + off;
++			uint64_t *l3 = tableFor(cur, true);
++			if (l3 == NULL) {
++				unmap(va, done + off);
++				return false;
++			}
++			uint32_t first = (uint32_t)(cur >> 12) & 511, n = 0;
++			while (off < seg && first + n < 512) {
++				l3[first + n] = ((pa + off) & PTE_ADDR) | pte | PTE_PAGE;
++				n++;
++				off += GPU_PAGE;
++			}
++			cleanVA(&l3[first], n * sizeof(uint64_t));
++		}
++		done += seg;
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	gpu->vmFlush(this, va, size);
++	return true;
++}
++
++void
++VivaGPUVM::unmap(uint64_t va, uint64_t size)
++{
++	for (uint64_t off = 0; off < size; off += GPU_PAGE) {
++		uint64_t *l3 = tableFor(va + off, false);
++		if (l3 == NULL) {
++			continue;
++		}
++		uint64_t *e = &l3[(uint32_t)((va + off) >> 12) & 511];
++		*e = 0;
++		cleanVA(e, sizeof(*e));
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	if (size > 0) {
++		gpu->vmFlush(this, va, size);
++	}
++}
++
++uint64_t
++VivaGPUVM::leafAttrs(bool exec)
++{
++	return PTE_AP_UNPRIV | PTE_SH_IS | PTE_AF | PTE_NG | (exec ? 0 : PTE_XN);
++}
++
++uint64_t
++VivaGPUVM::allocVA(uint64_t size, uint64_t align)
++{
++	if (size == 0 || size > VGPU_VA_END - VGPU_VA_START) {
++		return 0;
++	}
++	if (fRangeCount == fRangeCap) {
++		Range *bigger = IONewZeroData(Range, fRangeCap * 2);
++		if (bigger == NULL) {
++			return 0;
++		}
++		bcopy(fRanges, bigger, fRangeCount * sizeof(Range));
++		IODeleteData(fRanges, Range, fRangeCap);
++		fRanges = bigger;
++		fRangeCap *= 2;
++	}
++	uint64_t cursor = VGPU_VA_START;
++	uint32_t i;
++	for (i = 0; i <= fRangeCount; i++) {
++		uint64_t start = (cursor + align - 1) & ~(align - 1);
++		uint64_t limit = i < fRangeCount ? fRanges[i].start : VGPU_VA_END;
++		if (start + size <= limit && start + size > start) {
++			bcopy(&fRanges[i], &fRanges[i + 1], (fRangeCount - i) * sizeof(Range));
++			fRanges[i].start = start;
++			fRanges[i].end = start + size;
++			fRangeCount++;
++			return start;
++		}
++		if (i < fRangeCount) {
++			cursor = fRanges[i].end;
++		}
++	}
++	return 0;
++}
++
++void
++VivaGPUVM::freeVA(uint64_t va)
++{
++	for (uint32_t i = 0; i < fRangeCount; i++) {
++		if (fRanges[i].start == va) {
++			Freed *f = &fFreed[fFreedNext++ % kFreedMax];
++			f->start = fRanges[i].start;
++			f->end = fRanges[i].end;
++			f->ms = nowMs();
++			bcopy(&fRanges[i + 1], &fRanges[i], (fRangeCount - i - 1) * sizeof(Range));
++			fRangeCount--;
++			return;
++		}
++	}
++}
++
++void
++VivaGPUVM::describe(uint64_t addr, char *buf, size_t len)
++{
++	for (uint32_t i = 0; i < fRangeCount; i++) {
++		if (addr >= fRanges[i].start && addr < fRanges[i].end) {
++			uint64_t *l3 = tableFor(addr, false);
++			snprintf(buf, len, "inside live VA [0x%llx, 0x%llx), PTE 0x%llx", fRanges[i].start, fRanges[i].end,
++			    l3 != NULL ? l3[(uint32_t)(addr >> 12) & 511] : 0);
++			return;
++		}
++	}
++	uint64_t now = nowMs();
++	for (uint32_t n = 0; n < kFreedMax && n < fFreedNext; n++) {
++		const Freed *f = &fFreed[(fFreedNext - 1 - n) % kFreedMax];
++		if (addr >= f->start && addr < f->end) {
++			snprintf(buf, len, "in VA [0x%llx, 0x%llx) freed %llu ms ago", f->start, f->end, now - f->ms);
++			return;
++		}
++	}
++	if (addr < VGPU_VA_START || addr >= VGPU_VA_END) {
++		snprintf(buf, len, "outside the VA range (bad pointer)");
++	} else {
++		snprintf(buf, len, "not allocated (none of the last %u frees)", MIN(fFreedNext, (uint32_t)kFreedMax));
++	}
++}
++
++OSDefineMetaClassAndStructors(VivaGPUBO, OSObject);
++
++void
++VivaGPUBO::free(void)
++{
++	if (vm != NULL && va != 0) {
++		vm->unmap(va, vaSize);
++		vm->freeVA(va);
++	}
++	if (kind == kVivaBOHeap && vm != NULL) {
++		vm->gpu->heapRemove(this);
++	}
++	if (invPending && vm != NULL) {
++		vm->invRemove(this);
++	}
++	if (chunks != NULL) {
++		for (uint32_t i = 0; i < chunkCount; i++) {
++			if (chunks[i] != NULL) {
++				chunks[i]->release();
++				vm->gpu->chargeMemory(vm, -(int64_t)HEAP_CHUNK);
++			}
++		}
++		IODelete(chunks, IOBufferMemoryDescriptor *, chunkCount);
++	}
++	if (memory != NULL) {
++		if (prepared) {
++			memory->complete();
++		}
++		if (kind == kVivaBONormal && vm != NULL) {
++			vm->gpu->chargeMemory(vm, -(int64_t)vaSize);
++		}
++		if ((kind == kVivaBOSurface || kind == kVivaBOUser) && vm != NULL) {
++			vm->imported -= (int64_t)vaSize;
++		}
++		memory->release();
++	}
++	OSSafeReleaseNULL(kmap);
++	OSSafeReleaseNULL(surface);
++	OSSafeReleaseNULL(busy);
++	if (vm != NULL) {
++		vm->bos--;
++	}
++	OSSafeReleaseNULL(vm);
++	OSObject::free();
++}
++
++bool
++VivaGPUBO::growHeap(uint64_t addr)
++{
++	if (kind != kVivaBOHeap || addr < va || addr >= va + vaSize) {
++		return false;
++	}
++	uint32_t idx = (uint32_t)((addr - va) / HEAP_CHUNK);
++	if (idx >= chunkCount) {
++		return false;
++	}
++	if (chunks[idx] != NULL) {
++		return true;
++	}
++	if (!vm->gpu->chargeMemory(vm, HEAP_CHUNK)) {
++		return false;
++	}
++	uint64_t len = MIN(HEAP_CHUNK, vaSize - (uint64_t)idx * HEAP_CHUNK);
++	IOBufferMemoryDescriptor *c = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut, len, page_size);
++	if (c == NULL) {
++		vm->gpu->chargeMemory(vm, -(int64_t)HEAP_CHUNK);
++		return false;
++	}
++	cacheBuffer(c, 0, len, kVivaCacheFlush);
++	if (!vm->map(va + (uint64_t)idx * HEAP_CHUNK, c, 0, len, PTE_AP_UNPRIV | PTE_SH_IS | PTE_AF | PTE_NG | PTE_XN)) {
++		c->release();
++		vm->gpu->chargeMemory(vm, -(int64_t)HEAP_CHUNK);
++		return false;
++	}
++	chunks[idx] = c;
++	return true;
++}
++
++uint64_t
++VivaGPUBO::cacheOp(uint64_t offset, uint64_t len, int op)
++{
++	if (memory == NULL) {
++		return 0;
++	}
++	if (len == 0 || offset + len > size) {
++		len = offset < size ? size - offset : 0;
++	}
++	IOBufferMemoryDescriptor *buf = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++	if (buf != NULL) {
++		cacheBuffer(buf, memOffset + offset, len, op);
++		return len;
++	}
++	if (kmap == NULL && (kmap = memory->map()) == NULL) {
++		return 0;
++	}
++	cacheVA((const uint8_t *)kmap->getVirtualAddress() + memOffset + offset, len, op);
++	return len;
++}
++
++OSDefineMetaClassAndStructors(VivaGPUAccelerator, IOAcceleratorES);
++
++IOWorkLoop *
++VivaGPUAccelerator::getWorkLoop(void) const
++{
++	return fWorkLoop;
++}
++
++bool
++VivaGPUAccelerator::start(IOService *provider)
++{
++	int mode = 0;
++	if (!PE_parse_boot_argn("vivagpu", &mode, sizeof(mode)) || mode <= 0) {
++		IOLog("VIVA GPU: off (boot-arg vivagpu=1 for bring-up, 2 to power at boot and publish)\n");
++		return false;
++	}
++	fMode = mode;
++	uint32_t mhz = 390;
++	PE_parse_boot_argn("vivagpufreq", &mhz, sizeof(mhz));
++	fOpp = fClockOpp = oppForMHz(mhz);
++	fMarginMv = 0;
++	PE_parse_boot_argn("vivagpumv", &fMarginMv, sizeof(fMarginMv));
++	fMarginMv = MIN(MAX(fMarginMv, 0), 100);
++	fCacheMode = 1;
++	PE_parse_boot_argn("vivagpucache", &fCacheMode, sizeof(fCacheMode));
++	int flag = 1;
++	PE_parse_boot_argn("vivagpulazy", &flag, sizeof(flag));
++	fLazy = flag != 0 && fCacheMode != 0;
++	flag = 1;
++	PE_parse_boot_argn("vivagpuwc", &flag, sizeof(flag));
++	fWC = flag != 0 && fCacheMode != 0;
++	flag = 1;
++	PE_parse_boot_argn("vivagpuflushid", &flag, sizeof(flag));
++	fFlushReduce = flag != 0;
++	flag = 1;
++	PE_parse_boot_argn("vivagpudvfs", &flag, sizeof(flag));
++	fDvfs = flag != 0;
++	flag = 1;
++	PE_parse_boot_argn("vivagpuboost", &flag, sizeof(flag));
++	fDvfsBoost = flag != 0;
++	flag = 1;
++	PE_parse_boot_argn("vivagpufastkick", &flag, sizeof(flag));
++	fFastKick = flag != 0;
++	uint32_t maxMhz = 1003;
++	PE_parse_boot_argn("vivagpufreqmax", &maxMhz, sizeof(maxMhz));
++	fDvfsFast = oppForMHz(maxMhz);
++	if (fDvfsFast > fOpp) {
++		fDvfsFast = fOpp;
++	}
++	int64_t mib = GPU_MEMORY_LIMIT >> 20;
++	PE_parse_boot_argn("vivagpumemtotal", &mib, sizeof(mib));
++	fMemLimit = mib << 20;
++	mib = GPU_PROCESS_LIMIT >> 20;
++	PE_parse_boot_argn("vivagpumem", &mib, sizeof(mib));
++	fProcLimit = mib << 20;
++	fProbeMode = 1;
++	PE_parse_boot_argn("vivagpuprobe", &fProbeMode, sizeof(fProbeMode));
++	fProbeLock = IOLockAlloc();
++	fFastLock = IOSimpleLockAlloc();
++	fCallLock = IOSimpleLockAlloc();
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fWorkLoop == NULL || fProbeLock == NULL || fFastLock == NULL || fCallLock == NULL ||
++	    !IOAcceleratorES::start(provider)) {
++		return false;
++	}
++	for (int i = 0; i < 6; i++) {
++		fMaps[i] = provider->mapDeviceMemoryWithIndex(i);
++		if (fMaps[i] == NULL) {
++			IOLog("VIVA GPU: cannot map register range %d\n", i);
++			return false;
++		}
++	}
++	fMali = (vm_offset_t)fMaps[kMapMali]->getVirtualAddress();
++	fMfgcfg = (vm_offset_t)fMaps[kMapMfgcfg]->getVirtualAddress();
++	fSpm = (vm_offset_t)fMaps[kMapSpm]->getVirtualAddress();
++	fTopck = (vm_offset_t)fMaps[kMapTopck]->getVirtualAddress();
++	fApmixed = (vm_offset_t)fMaps[kMapApmixed]->getVirtualAddress();
++	fInfra = (vm_offset_t)fMaps[kMapInfra]->getVirtualAddress();
++
++	fPwrapLock = IOLockAlloc();
++	if (fPwrapLock == NULL) {
++		return false;
++	}
++	if (false) {
++		IOMemoryDescriptor *pwrapMd = IOMemoryDescriptor::withPhysicalAddress(
++		    PWRAP_MT6789_PA, PWRAP_MT6789_SIZE, kIODirectionInOut);
++		if (pwrapMd != NULL) {
++			fPwrapMap = pwrapMd->map(kIOMapInhibitCache);
++			pwrapMd->release();
++		}
++		if (fPwrapMap == NULL) {
++			IOLog("VIVA GPU: cannot map MT6789 PWRAP at 0x%llx\n", PWRAP_MT6789_PA);
++			return false;
++		}
++		fPwrap = (vm_offset_t)fPwrapMap->getVirtualAddress();
++	}
++	fGate = IOCommandGate::commandGate(this);
++	fTimer = IOTimerEventSource::timerEventSource(this, &VivaGPUAccelerator::jobTimer);
++	fDvfsTimer = IOTimerEventSource::timerEventSource(this, &VivaGPUAccelerator::dvfsTimer);
++	fBootTimer = IOTimerEventSource::timerEventSource(this, &VivaGPUAccelerator::bootTimer);
++	IOInterruptEventSource::Action actions[3] = {
++		&VivaGPUAccelerator::gpuInterrupt, &VivaGPUAccelerator::mmuInterrupt, &VivaGPUAccelerator::jobInterrupt,
++	};
++	if (fGate == NULL || fTimer == NULL || fDvfsTimer == NULL || fBootTimer == NULL ||
++	    fWorkLoop->addEventSource(fGate) != kIOReturnSuccess ||
++	    fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess ||
++	    fWorkLoop->addEventSource(fDvfsTimer) != kIOReturnSuccess ||
++	    fWorkLoop->addEventSource(fBootTimer) != kIOReturnSuccess) {
++		return false;
++	}
++	for (int i = 0; i < 3; i++) {
++
++		if (i == 2) {
++			fIrq[i] = IOFilterInterruptEventSource::filterInterruptEventSource(this, actions[i],
++			    &VivaGPUAccelerator::jobFilter, provider, i);
++		} else {
++			fIrq[i] = IOInterruptEventSource::interruptEventSource(this, actions[i], provider, i);
++		}
++		if (fIrq[i] == NULL || fWorkLoop->addEventSource(fIrq[i]) != kIOReturnSuccess) {
++			IOLog("VIVA GPU: no interrupt %d\n", i);
++			return false;
++		}
++	}
++	setProperty("MetalPluginName", "VivaMTLDriver");
++	setProperty("MetalPluginClassName", "VMDevice");
++	gVivaGPU = this;
++	IOLog("VIVA GPU: driver started (vivagpu=%d)\n", fMode);
++
++	if (fMode >= 2) {
++		uint32_t probe = 0;
++		if (viva_pwrap_read_pmic(PMIC_VGPU_EN, &probe) == kIOReturnSuccess) {
++			bootPowerAndPublish();
++		} else {
++			fBootTries = 0;
++			fBootTimer->setTimeoutMS(20);
++			IOLog("VIVA GPU: waiting for VivaPwrap before power-on\n");
++		}
++	}
++	return true;
++}
++
++void
++VivaGPUAccelerator::bootPowerAndPublish(void)
++{
++	char buf[1024];
++	__block char *p = buf;
++	char *end = buf + sizeof(buf);
++	buf[0] = 0;
++	IOReturn ret = fGate->runActionBlock(^IOReturn {
++		return powerOn(&p, end);
++	});
++	IOLog("%s", buf);
++	if (ret == kIOReturnSuccess) {
++		fPublished = true;
++		registerService();
++		IOLog("VIVA GPU: accelerator published (MetalPluginName VivaMTLDriver)\n");
++	}
++}
++
++void
++VivaGPUAccelerator::bootTimer(OSObject *owner, IOTimerEventSource *src)
++{
++	VivaGPUAccelerator *self = OSDynamicCast(VivaGPUAccelerator, owner);
++	if (self == NULL || self->fPublished) {
++		return;
++	}
++	uint32_t probe = 0;
++	if (viva_pwrap_read_pmic(PMIC_VGPU_EN, &probe) != kIOReturnSuccess && ++self->fBootTries < 250) {
++		src->setTimeoutMS(20);
++		return;
++	}
++	self->bootPowerAndPublish();
++}
++
++void
++VivaGPUAccelerator::free(void)
++{
++	for (int i = 0; i < 3; i++) {
++		if (fIrq[i] != NULL) {
++			fIrq[i]->disable();
++			fWorkLoop->removeEventSource(fIrq[i]);
++			fIrq[i]->release();
++		}
++	}
++	if (fTimer != NULL) {
++		fTimer->cancelTimeout();
++		fWorkLoop->removeEventSource(fTimer);
++		fTimer->release();
++	}
++	if (fDvfsTimer != NULL) {
++		fDvfsTimer->cancelTimeout();
++		fWorkLoop->removeEventSource(fDvfsTimer);
++		fDvfsTimer->release();
++	}
++	if (fBootTimer != NULL) {
++		fBootTimer->cancelTimeout();
++		fWorkLoop->removeEventSource(fBootTimer);
++		fBootTimer->release();
++	}
++	if (fGate != NULL) {
++		fWorkLoop->removeEventSource(fGate);
++		fGate->release();
++	}
++	for (int i = 0; i < 6; i++) {
++		OSSafeReleaseNULL(fMaps[i]);
++	}
++	OSSafeReleaseNULL(fPwrapMap);
++	if (fPwrapLock != NULL) {
++		IOLockFree(fPwrapLock);
++		fPwrapLock = NULL;
++	}
++	if (fHeapList != NULL) {
++		IODelete(fHeapList, VivaGPUBO *, fHeapCap);
++	}
++	if (fFastLock != NULL) {
++		IOSimpleLockFree(fFastLock);
++		fFastLock = NULL;
++	}
++	if (fCallLock != NULL) {
++		IOSimpleLockFree(fCallLock);
++		fCallLock = NULL;
++	}
++	OSSafeReleaseNULL(fPromises);
++	if (fK0jStack != NULL) {
++		IODelete(fK0jStack, K0jFrame, kVivaK0jDepth);
++	}
++	if (fProbeLock != NULL) {
++		IOLockFree(fProbeLock);
++	}
++	OSSafeReleaseNULL(fWorkLoop);
++	IOAcceleratorES::free();
++}
++
++IOReturn
++VivaGPUAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	if (type != VGPU_CLIENT_TYPE) {
++		char proc[20];
++		proc_selfname(proc, sizeof(proc));
++		probeNote(proc, type, ~0u, 0, 0);
++		IOLog("VIVA GPU: %s[%d] opens user client type 0x%x (not vgpu): %s\n", proc, proc_selfpid(), type,
++		    fProbeMode ? "probe client" : "refused");
++		if (!fProbeMode) {
++			return kIOReturnUnsupported;
++		}
++		VivaGPUProbeClient *probe = new VivaGPUProbeClient;
++		if (probe == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (!probe->initWithTask(owningTask, securityID, type) || !probe->attach(this)) {
++			probe->release();
++			return kIOReturnError;
++		}
++		if (!probe->start(this)) {
++			probe->detach(this);
++			probe->release();
++			return kIOReturnError;
++		}
++		*handler = probe;
++		return kIOReturnSuccess;
++	}
++	if (!fPowered) {
++		return kIOReturnNotReady;
++	}
++	VivaGPUUserClient *client = new VivaGPUUserClient;
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type) || !client->attach(this)) {
++		client->release();
++		return kIOReturnError;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnError;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++void
++VivaGPUAccelerator::vmLink(VivaGPUVM *vm)
++{
++	vm->nextVM = fVMs;
++	fVMs = vm;
++}
++
++bool
++VivaGPUAccelerator::chargeMemory(VivaGPUVM *vm, int64_t bytes)
++{
++	if (bytes > 0) {
++		int64_t proc = 0;
++		for (VivaGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
++			if (v->pid == vm->pid) {
++				proc += v->bytes;
++			}
++		}
++		if (fMemory + bytes > fMemLimit || proc + bytes > fProcLimit) {
++			if (fMemRefused++ < 16) {
++				IOLog("VIVA GPU: %s[%d] out of GPU memory: +%lld KiB refused (process %lld/%lld MiB, all %lld/%lld "
++				    "MiB)\n", vm->proc, vm->pid, bytes >> 10, proc >> 20, fProcLimit >> 20, fMemory >> 20,
++				    fMemLimit >> 20);
++			}
++			return false;
++		}
++	}
++	fMemory += bytes;
++	vm->bytes += bytes;
++	if (fMemory > fMemPeak) {
++		fMemPeak = fMemory;
++	}
++	return true;
++}
++
++void
++VivaGPUAccelerator::memoryDump(char **out, char *end)
++{
++	say(out, end, "memory: %lld KiB (peak %lld KiB, limit %lld MiB, %lld MiB per process), %llu refusals\n",
++	    fMemory >> 10, fMemPeak >> 10, fMemLimit >> 20, fProcLimit >> 20, fMemRefused);
++	for (VivaGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
++		bool seen = false;
++		for (VivaGPUVM *w = fVMs; w != v; w = w->nextVM) {
++			seen = seen || w->pid == v->pid;
++		}
++		if (seen) {
++			continue;
++		}
++		int64_t bytes = 0, imported = 0;
++		uint32_t conns = 0, bos = 0, faults = 0;
++		for (VivaGPUVM *w = v; w != NULL; w = w->nextVM) {
++			if (w->pid == v->pid) {
++				bytes += w->bytes;
++				imported += w->imported;
++				bos += w->bos;
++				faults += w->faults;
++				conns++;
++			}
++		}
++		say(out, end, "  %s[%d]: %lld KiB in %u BOs, %lld KiB imported, %u connection%s, %u MMU faults\n", v->proc,
++		    v->pid, bytes >> 10, bos, imported >> 10, conns, conns == 1 ? "" : "s", faults);
++	}
++}
++
++#define PROBE_LOG_MAX   48
++
++#define PROBE_TRAP      0x74720000u
++#define PROBE_MEMORY    0x6d650000u
++#define PROBE_NOTIFY    0x6e6f0000u
++
++void
++VivaGPUAccelerator::probeNote(const char *proc, uint32_t type, uint32_t selector, uint32_t inSize, uint32_t outSize)
++{
++	IOLockLock(fProbeLock);
++	uint32_t i;
++	for (i = 0; i < fProbeCount; i++) {
++		ProbeEntry *e = &fProbe[i];
++		if (e->type == type && e->selector == selector && strncmp(e->proc, proc, sizeof(e->proc)) == 0) {
++			break;
++		}
++	}
++	if (i == fProbeCount) {
++		if (fProbeCount == kProbeMax) {
++			fProbeDropped++;
++			IOLockUnlock(fProbeLock);
++			return;
++		}
++		ProbeEntry *e = &fProbe[fProbeCount++];
++		bzero(e, sizeof(*e));
++		strlcpy(e->proc, proc, sizeof(e->proc));
++		e->type = type;
++		e->selector = selector;
++	}
++	fProbe[i].count++;
++	fProbe[i].inSize = inSize;
++	fProbe[i].outSize = outSize;
++	IOLockUnlock(fProbeLock);
++}
++
++void
++VivaGPUAccelerator::propertyRead(const char *key, bool found)
++{
++	char proc[20];
++	proc_selfname(proc, sizeof(proc));
++	IOLockLock(fProbeLock);
++	uint32_t i;
++	for (i = 0; i < fPropCount; i++) {
++		if (strncmp(fProps[i].key, key, sizeof(fProps[i].key) - 1) == 0 &&
++		    strncmp(fProps[i].proc, proc, sizeof(fProps[i].proc)) == 0) {
++			break;
++		}
++	}
++	bool first = i == fPropCount;
++	if (first) {
++		if (fPropCount == kPropMax) {
++			fPropDropped++;
++			IOLockUnlock(fProbeLock);
++			return;
++		}
++		bzero(&fProps[i], sizeof(fProps[i]));
++		strlcpy(fProps[i].proc, proc, sizeof(fProps[i].proc));
++		strlcpy(fProps[i].key, key, sizeof(fProps[i].key));
++		fPropCount++;
++	}
++	fProps[i].count++;
++	fProps[i].found = found;
++	IOLockUnlock(fProbeLock);
++	if (first) {
++		IOLog("VIVA GPU: %s[%d] reads property \"%s\": %s\n", proc, proc_selfpid(), key, found ? "found" : "MISSING");
++	}
++}
++
++void
++VivaGPUAccelerator::probeDump(char **out, char *end)
++{
++	IOLockLock(fProbeLock);
++	say(out, end, "unknown user clients (%u calls dropped, vivagpuprobe=%d):\n", fProbeDropped, fProbeMode);
++	for (uint32_t i = 0; i < fProbeCount; i++) {
++		ProbeEntry *e = &fProbe[i];
++		uint32_t tag = e->selector >> 16, n = e->selector & 0xffff;
++		if (e->selector == ~0u) {
++			say(out, end, "  %s type 0x%x: opened %u times\n", e->proc, e->type, e->count);
++		} else if (tag == (PROBE_NOTIFY >> 16) && n >= 0xfffe) {
++			say(out, end, "  %s type 0x%x %s: %u calls\n", e->proc, e->type, n == 0xffff ? "setProperties" :
++			    "connectClient", e->count);
++		} else {
++			say(out, end, "  %s type 0x%x %s %u: %u calls, last in %u out %u bytes\n", e->proc, e->type,
++			    tag == (PROBE_TRAP >> 16) ? "trap" : tag == (PROBE_MEMORY >> 16) ? "memory type" :
++			    tag == (PROBE_NOTIFY >> 16) ? "notification port type" : "sel", n, e->count, e->inSize,
++			    e->outSize);
++		}
++	}
++	say(out, end, "property reads (%u dropped):\n", fPropDropped);
++	for (uint32_t i = 0; i < fPropCount; i++) {
++		say(out, end, "  %s \"%s\" %s x%u\n", fProps[i].proc, fProps[i].key, fProps[i].found ? "found" : "MISSING",
++		    fProps[i].count);
++	}
++	IOLockUnlock(fProbeLock);
++}
++
++extern "C" void
++viva_gpu_property_read(IORegistryEntry *entry, const char *key, bool found)
++{
++	VivaGPUAccelerator *gpu = gVivaGPU;
++	if (gpu != NULL && entry == gpu) {
++		gpu->propertyRead(key, found);
++	}
++}
++
++OSDefineMetaClassAndStructors(VivaGPUProbeClient, IOUserClient);
++
++bool
++VivaGPUProbeClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fType = type;
++	fPid = proc_selfpid();
++	proc_selfname(fProc, sizeof(fProc));
++	return true;
++}
++
++bool
++VivaGPUProbeClient::start(IOService *provider)
++{
++	fGPU = OSDynamicCast(VivaGPUAccelerator, provider);
++	return fGPU != NULL && IOUserClient::start(provider);
++}
++
++void
++VivaGPUProbeClient::note(const char *what, uint32_t selector, uint32_t inSize, uint32_t outSize, const char *detail)
++{
++	fGPU->probeNote(fProc, fType, selector, inSize, outSize);
++	if (fLogged < PROBE_LOG_MAX) {
++		fLogged++;
++		IOLog("VIVA GPU: probe %s[%d] type 0x%x %s %u%s -> unsupported\n", fProc, fPid, fType, what,
++		    selector & 0xffff, detail);
++	}
++}
++
++IOReturn
++VivaGPUProbeClient::clientClose(void)
++{
++	if (fLogged < PROBE_LOG_MAX) {
++		IOLog("VIVA GPU: probe %s[%d] type 0x%x closed\n", fProc, fPid, fType);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++VivaGPUProbeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	char detail[160];
++	char *p = detail, *end = detail + sizeof(detail);
++	uint32_t inSize = args->structureInputDescriptor ? (uint32_t)args->structureInputDescriptor->getLength() :
++	    args->structureInputSize;
++	uint32_t outSize = args->structureOutputDescriptor ? (uint32_t)args->structureOutputDescriptor->getLength() :
++	    args->structureOutputSize;
++	detail[0] = 0;
++	say(&p, end, ": scalars in %u", args->scalarInputCount);
++	for (uint32_t i = 0; i < args->scalarInputCount && i < 4; i++) {
++		say(&p, end, "%s0x%llx", i ? " " : " (", args->scalarInput[i]);
++	}
++	if (args->scalarInputCount) {
++		say(&p, end, "%s)", args->scalarInputCount > 4 ? " .." : "");
++	}
++	say(&p, end, ", struct in %u%s", inSize, args->structureInputDescriptor ? " (ool)" : "");
++	if (args->structureInput != NULL && args->structureInputSize > 0) {
++		say(&p, end, " [");
++		for (uint32_t i = 0; i < args->structureInputSize && i < 16; i++) {
++			say(&p, end, "%02x", ((const uint8_t *)args->structureInput)[i]);
++		}
++		say(&p, end, "%s]", args->structureInputSize > 16 ? ".." : "");
++	}
++	say(&p, end, ", out scalars %u struct %u%s", args->scalarOutputCount, outSize,
++	    args->asyncWakePort != MACH_PORT_NULL ? ", async" : "");
++	note("sel", selector, inSize, outSize, detail);
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++VivaGPUProbeClient::clientMemoryForType(UInt32 type, __unused IOOptionBits *options, __unused IOMemoryDescriptor **memory)
++{
++	note("memory type", PROBE_MEMORY | (type & 0xffff), 0, 0, "");
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++VivaGPUProbeClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
++{
++	note("notification port type", PROBE_NOTIFY | (type & 0xffff), 0, 0, "");
++	return IOUserClient::registerNotificationPort(port, type, refCon);
++}
++
++IOExternalTrap *
++VivaGPUProbeClient::getTargetAndTrapForIndex(__unused IOService **targetP, UInt32 index)
++{
++	note("trap", PROBE_TRAP | (index & 0xffff), 0, 0, "");
++	return NULL;
++}
++
++IOReturn
++VivaGPUProbeClient::setProperties(OSObject *properties)
++{
++	char detail[200];
++	OSSerialize *s = OSSerialize::withCapacity(256);
++	snprintf(detail, sizeof(detail), ": %.180s", (s != NULL && properties != NULL && properties->serialize(s)) ?
++	    s->text() : "?");
++	OSSafeReleaseNULL(s);
++	note("setProperties", PROBE_NOTIFY | 0xffff, 0, 0, detail);
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++VivaGPUProbeClient::connectClient(IOUserClient *client)
++{
++	char detail[64];
++	snprintf(detail, sizeof(detail), ": %s", client ? client->getMetaClass()->getClassName() : "?");
++	note("connectClient", PROBE_NOTIFY | 0xfffe, 0, 0, detail);
++	return kIOReturnUnsupported;
++}
++
++static const struct { uint32_t set, clr, sta, mask; } gMfgProt[4] = {
++	{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x00200000u },
++	{ INFRA_PROT2_SET, INFRA_PROT2_CLR, INFRA_PROT2_STA1, 0x00000060u },
++	{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x00600000u },
++	{ INFRA_PROT2_SET, INFRA_PROT2_CLR, INFRA_PROT2_STA1, 0x00000080u },
++};
++
++static const struct {
++	uint16_t addr, mask, max;
++} gGpuRegulatorRegs[] = {
++	{ PMIC_VGPU_EN, 0x0001u, 0x01u },
++	{ PMIC_VGPU_VOSEL, 0x007fu, 0x40u },
++	{ PMIC_VSRAM_EN, 0x0001u, 0x01u },
++	{ PMIC_VSRAM_VOSEL, 0x007fu, 0x50u },
++};
++
++IOReturn
++VivaGPUAccelerator::pmicRead(uint32_t addr, uint32_t *value)
++{
++	return viva_pwrap_read_pmic(addr, value);
++	if (fPwrap == 0 || value == NULL) {
++		return kIOReturnNotReady;
++	}
++	IOLockLock(fPwrapLock);
++	if (PWRAP_SWINF_2_FSM(rd32(fPwrap, PWRAP_SWINF_2_STA)) == PWRAP_FSM_WFVLDCLR) {
++		wr32(fPwrap, PWRAP_SWINF_2_VLDCLR, 1u);
++	}
++	IOReturn ret = kIOReturnTimeout;
++	if (pollUs(10000, [&]{ return PWRAP_SWINF_2_FSM(rd32(fPwrap, PWRAP_SWINF_2_STA)) == PWRAP_FSM_IDLE; })) {
++		wr32(fPwrap, PWRAP_SWINF_2_ACC, addr & 0xffffu);
++		if (pollUs(10000, [&]{ return PWRAP_SWINF_2_FSM(rd32(fPwrap, PWRAP_SWINF_2_STA)) == PWRAP_FSM_WFVLDCLR; })) {
++			*value = rd32(fPwrap, PWRAP_SWINF_2_RDATA) & 0xffffu;
++			wr32(fPwrap, PWRAP_SWINF_2_VLDCLR, 1u);
++			ret = kIOReturnSuccess;
++		}
++	}
++	IOLockUnlock(fPwrapLock);
++	return ret;
++}
++
++IOReturn
++VivaGPUAccelerator::pmicWriteRegulator(uint32_t addr, uint32_t mask, uint32_t value)
++{
++	return viva_pwrap_write_regulator(addr, mask, value);
++	if (fPwrap == 0) {
++		return kIOReturnNotReady;
++	}
++	unsigned int i;
++	for (i = 0; i < sizeof(gGpuRegulatorRegs) / sizeof(gGpuRegulatorRegs[0]); i++) {
++		if (gGpuRegulatorRegs[i].addr == addr) {
++			break;
++		}
++	}
++	if (i == sizeof(gGpuRegulatorRegs) / sizeof(gGpuRegulatorRegs[0]) || mask == 0 ||
++	    (mask & ~gGpuRegulatorRegs[i].mask) || (value & ~mask) ||
++	    value / (mask & -mask) > gGpuRegulatorRegs[i].max) {
++		IOLog("VIVA GPU: refused regulator write 0x%04x mask 0x%x <- 0x%x\n", addr, mask, value);
++		return kIOReturnNotPermitted;
++	}
++	uint32_t old = 0, now = 0;
++	IOReturn ret = pmicRead(addr, &old);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint32_t v = (old & ~mask) | value;
++	IOLockLock(fPwrapLock);
++	if (PWRAP_SWINF_2_FSM(rd32(fPwrap, PWRAP_SWINF_2_STA)) == PWRAP_FSM_WFVLDCLR) {
++		wr32(fPwrap, PWRAP_SWINF_2_VLDCLR, 1u);
++	}
++	ret = kIOReturnTimeout;
++	if (pollUs(10000, [&]{ return PWRAP_SWINF_2_FSM(rd32(fPwrap, PWRAP_SWINF_2_STA)) == PWRAP_FSM_IDLE; })) {
++		wr32(fPwrap, PWRAP_SWINF_2_WDATA, v & 0xffffu);
++		wr32(fPwrap, PWRAP_SWINF_2_ACC, PWRAP_SWINF_WRITE_BIT | (addr & 0xffffu));
++		ret = pollUs(10000, [&]{ return PWRAP_SWINF_2_FSM(rd32(fPwrap, PWRAP_SWINF_2_STA)) == PWRAP_FSM_IDLE; })
++		    ? kIOReturnSuccess : kIOReturnTimeout;
++	}
++	IOLockUnlock(fPwrapLock);
++	if (ret == kIOReturnSuccess && (pmicRead(addr, &now) != kIOReturnSuccess || (now & mask) != value)) {
++		ret = kIOReturnIOError;
++	}
++	return ret;
++}
++
++void
++VivaGPUAccelerator::protRelease(int from)
++{
++	for (int i = from; i >= 0; i--) {
++		wr32(fInfra, gMfgProt[i].clr, gMfgProt[i].mask);
++	}
++}
++
++bool
++VivaGPUAccelerator::mtcmosOn(uint32_t n, char **out, char *end)
++{
++	uint32_t con = SPM_MFG_PWR_CON(n), bit = MFG_STATUS_BIT(n);
++	if ((rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit)) {
++		if (n == 1) {
++			protRelease();
++		}
++		say(out, end, "  MFG%u already on (pwr_con 0x%08x)\n", n, rd32(fSpm, con));
++		return true;
++	}
++	set32(fSpm, con, PWR_ON);
++	set32(fSpm, con, PWR_ON_2ND);
++	if (!pollUs(1000, [&]{ return (rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {
++		say(out, end, "  MFG%u: no power ack (pwr_con 0x%08x status 0x%08x/0x%08x)\n", n, rd32(fSpm, con),
++		    rd32(fSpm, SPM_PWR_STATUS), rd32(fSpm, SPM_PWR_STATUS_2ND));
++		return false;
++	}
++	IODelay(100);
++	clr32(fSpm, con, PWR_CLK_DIS);
++	clr32(fSpm, con, PWR_ISO);
++	set32(fSpm, con, PWR_RST_B);
++	clr32(fSpm, con, PWR_SRAM_PDN);
++	if (!pollUs(1000, [&]{ return !(rd32(fSpm, con) & PWR_SRAM_PDN_ACK); })) {
++		say(out, end, "  MFG%u: no SRAM ack (pwr_con 0x%08x)\n", n, rd32(fSpm, con));
++		return false;
++	}
++	if (n == 1) {
++		protRelease();
++	}
++	say(out, end, "  MFG%u on (pwr_con 0x%08x)\n", n, rd32(fSpm, con));
++	return true;
++}
++
++bool
++VivaGPUAccelerator::mtcmosOff(uint32_t n, char **out, char *end)
++{
++	uint32_t con = SPM_MFG_PWR_CON(n), bit = MFG_STATUS_BIT(n);
++	if (!(rd32(fSpm, SPM_PWR_STATUS) & bit) && !(rd32(fSpm, SPM_PWR_STATUS_2ND) & bit)) {
++		return true;
++	}
++	if (n == 1) {
++		for (int i = 0; i < 4; i++) {
++			wr32(fInfra, gMfgProt[i].set, gMfgProt[i].mask);
++			if (!pollUs(1000, [&]{ return (rd32(fInfra, gMfgProt[i].sta) & gMfgProt[i].mask) == gMfgProt[i].mask; })) {
++				say(out, end, "  MFG1: bus protection step %d not acknowledged (sta 0x%08x), left on\n", i + 1,
++				    rd32(fInfra, gMfgProt[i].sta));
++				protRelease(i);
++				return false;
++			}
++		}
++	}
++	set32(fSpm, con, PWR_SRAM_PDN);
++	if (!pollUs(1000, [&]{ return (rd32(fSpm, con) & PWR_SRAM_PDN_ACK) != 0; })) {
++		say(out, end, "  MFG%u: no SRAM power-down ack\n", n);
++	}
++	set32(fSpm, con, PWR_ISO);
++	set32(fSpm, con, PWR_CLK_DIS);
++	clr32(fSpm, con, PWR_RST_B);
++	clr32(fSpm, con, PWR_ON);
++	clr32(fSpm, con, PWR_ON_2ND);
++	if (!pollUs(1000, [&]{ return !(rd32(fSpm, SPM_PWR_STATUS) & bit) && !(rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {
++		say(out, end, "  MFG%u: still on after power off\n", n);
++	}
++	return true;
++}
++
++bool
++VivaGPUAccelerator::regulatorSet(uint32_t enAddr, uint32_t voselAddr, uint32_t sel)
++{
++	if (pmicWriteRegulator(voselAddr, 0x7f, sel) != kIOReturnSuccess) {
++		return false;
++	}
++	return pmicWriteRegulator(enAddr, 0x1, 1) == kIOReturnSuccess;
++}
++
++static const struct { uint32_t khz, vgpu, vsram; } gVivaOpp[] = {
++	{ 1100000, 90000, 90000 }, { 1086000, 89375, 89375 }, { 1072000, 88750, 88750 }, { 1058000, 88125, 88125 },
++	{ 1045000, 87500, 87500 }, { 1031000, 86875, 86875 }, { 1017000, 86250, 86250 }, { 1003000, 85625, 85625 },
++	{  990000, 85000, 85000 }, {  976000, 84375, 84375 }, {  962000, 83125, 83125 }, {  948000, 82500, 82500 },
++	{  935000, 81875, 81875 }, {  921000, 81250, 81250 }, {  907000, 80625, 80625 }, {  893000, 80000, 80000 },
++	{  880000, 79375, 79375 }, {  868000, 78750, 78750 }, {  857000, 78125, 78125 }, {  846000, 77500, 77500 },
++	{  835000, 76875, 76875 }, {  823000, 76250, 76250 }, {  812000, 75625, 75625 }, {  801000, 75625, 75625 },
++	{  790000, 75000, 75000 }, {  778000, 74375, 75000 }, {  767000, 73750, 75000 }, {  756000, 73125, 75000 },
++	{  745000, 72500, 75000 }, {  733000, 71875, 75000 }, {  722000, 71250, 75000 }, {  711000, 70625, 75000 },
++	{  700000, 70000, 75000 }, {  674000, 70000, 75000 }, {  648000, 70000, 75000 }, {  622000, 69375, 75000 },
++	{  596000, 69375, 75000 }, {  570000, 69375, 75000 }, {  545000, 68750, 75000 }, {  519000, 68750, 75000 },
++	{  493000, 68750, 75000 }, {  467000, 68125, 75000 }, {  441000, 68125, 75000 }, {  415000, 68125, 75000 },
++	{  390000, 67500, 75000 },
++};
++#define OPP_COUNT       (sizeof(gVivaOpp) / sizeof(gVivaOpp[0]))
++#define SEL_OF(uv)      (((uv) - 500000u + 6249u) / 6250u)
++#define VGPU_SEL_MAX    0x40
++#define VSRAM_SEL_MAX   0x40
++#define VSRAM_SEL_MIN   0x28
++#define BUCK_DIFF_MIN   0u
++#define BUCK_DIFF_MAX   32u
++
++static uint32_t
++oppForMHz(uint32_t mhz)
++{
++	for (uint32_t i = 0; i < OPP_COUNT; i++) {
++		if (gVivaOpp[i].khz <= mhz * 1000) {
++			return i;
++		}
++	}
++	return OPP_COUNT - 1;
++}
++
++void
++VivaGPUAccelerator::oppSels(uint32_t opp, uint32_t *vg, uint32_t *vs)
++{
++	uint32_t g = SEL_OF(gVivaOpp[opp].vgpu * 10 + (uint32_t)fMarginMv * 1000);
++	uint32_t v = SEL_OF(gVivaOpp[opp].vsram * 10);
++	g = MIN(g, (uint32_t)VGPU_SEL_MAX);
++	v = MIN(MAX(MAX(v, g + BUCK_DIFF_MIN), (uint32_t)VSRAM_SEL_MIN), (uint32_t)VSRAM_SEL_MAX);
++	*vg = g;
++	*vs = v;
++}
++
++static uint32_t
++mfgpllCon1(uint32_t khz)
++{
++	uint32_t posdiv = khz > 950000u ? 1u : (khz < 375000u ? 3u : 2u);
++	uint32_t dds = (uint32_t)(((((uint64_t)(khz / 100) << posdiv) << 14) / 26 + 5) / 10);
++	return 0x80000000u | (posdiv << 24) | dds;
++}
++
++void
++VivaGPUAccelerator::mfgRefClock(bool on)
++{
++	if (on) {
++		wr32(fTopck, CK_CFG_4_CLR, CK_MFG_REF_SEL_MASK | CK_MFG_REF_PDN);
++		wr32(fTopck, CK_CFG_4_SET, CK_MFG_REF_MAINPLL_D5D2 << CK_MFG_REF_SEL_SHIFT);
++		wr32(fTopck, CK_CFG_UPDATE, CK_CFG_UPDATE_MFG_REF);
++		IODelay(10);
++		fRefClkOn = true;
++	} else {
++		wr32(fTopck, CK_CFG_4_SET, CK_MFG_REF_PDN);
++		wr32(fTopck, CK_CFG_UPDATE, CK_CFG_UPDATE_MFG_REF);
++		fRefClkOn = false;
++	}
++}
++
++bool
++VivaGPUAccelerator::mfgSelectPll(bool pll)
++{
++	if (!pll) {
++		wr32(fTopck, CK_CFG_4_CLR, CK_MFG_PLL_SEL_BIT);
++		IODelay(10);
++		return (rd32(fTopck, CK_CFG_4) & CK_MFG_PLL_SEL_BIT) == 0;
++	}
++	for (int retry = 0; retry < 5; retry++) {
++		wr32(fTopck, CK_CFG_4_SET, CK_MFG_PLL_SEL_BIT);
++		IODelay(10);
++		if ((rd32(fTopck, CK_CFG_4) & CK_MFG_PLL_SEL_BIT) != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++VivaGPUAccelerator::mfgClock(uint32_t opp, char **out, char *end)
++{
++	uint32_t cfg = rd32(fTopck, CK_CFG_4);
++	if (!fRefClkOn || (cfg & CK_MFG_REF_PDN)) {
++		mfgRefClock(true);
++	}
++	if (rd32(fApmixed, PLL_MFG_CON0) & 1u) {
++		mfgSelectPll(false);
++		IODelay(10);
++	}
++	if (!(rd32(fApmixed, PLL_MFG_PWR_CON0) & 1u)) {
++		set32(fApmixed, PLL_MFG_PWR_CON0, 1u << 0);
++		IODelay(1);
++	}
++	clr32(fApmixed, PLL_MFG_PWR_CON0, 1u << 1);
++	IODelay(1);
++	wr32(fApmixed, PLL_MFG_CON1, mfgpllCon1(gVivaOpp[opp].khz));
++	set32(fApmixed, PLL_MFG_CON0, 1u << 0);
++	IODelay(20);
++	bool muxOk = mfgSelectPll(true);
++	IODelay(10);
++	fClockOpp = opp;
++	say(out, end, "clock: %u MHz, mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_4 0x%08x (was 0x%08x)%s\n",
++	    gVivaOpp[opp].khz / 1000, rd32(fApmixed, PLL_MFG_CON0), rd32(fApmixed, PLL_MFG_CON1),
++	    rd32(fApmixed, PLL_MFG_PWR_CON0), rd32(fTopck, CK_CFG_4), cfg, muxOk ? "" : " (pll_sel retry failed)");
++}
++
++void
++VivaGPUAccelerator::railsRead(uint32_t *vgEn, uint32_t *vg, uint32_t *vsEn, uint32_t *vs)
++{
++	*vgEn = *vg = *vsEn = *vs = 0;
++	pmicRead(PMIC_VGPU_DA_EN, vgEn);
++	pmicRead(PMIC_VGPU_DA_VOSEL, vg);
++	pmicRead(PMIC_VSRAM_DA_EN, vsEn);
++	pmicRead(PMIC_VSRAM_DA_VOSEL, vs);
++	*vgEn &= 1u;
++	*vsEn &= 1u;
++	*vg &= 0x7fu;
++	*vs = (*vs >> 8) & 0x7fu;
++}
++
++bool
++VivaGPUAccelerator::railsTo(uint32_t tvg, uint32_t tvs)
++{
++	uint32_t vgEn, vg, vsEn, vs;
++	railsRead(&vgEn, &vg, &vsEn, &vs);
++	bool ok = true;
++	if (!vgEn) {
++		ok = regulatorSet(PMIC_VGPU_EN, PMIC_VGPU_VOSEL, tvg);
++		IODelay(300);
++		vg = tvg;
++	}
++	if (ok && !vsEn) {
++		ok = regulatorSet(PMIC_VSRAM_EN, PMIC_VSRAM_VOSEL, tvs);
++		IODelay(300);
++		vs = tvs;
++	}
++	for (int guard = 0; ok && guard < 64 && (vg != tvg || vs != tvs); guard++) {
++		if (vg < tvg) {
++			uint32_t nvg = MIN(tvg, vg + 8u);
++			if (vs < nvg + BUCK_DIFF_MIN) {
++				uint32_t nvs = MIN(MIN(MAX(tvs, nvg + BUCK_DIFF_MIN), vg + BUCK_DIFF_MAX), (uint32_t)VSRAM_SEL_MAX);
++				ok = pmicWriteRegulator(PMIC_VSRAM_VOSEL, 0x7fu, nvs) == kIOReturnSuccess;
++				vs = nvs;
++				IODelay(100);
++				if (vs < nvg + BUCK_DIFF_MIN) {
++					nvg = vs > BUCK_DIFF_MIN ? MAX(vs - BUCK_DIFF_MIN, vg) : vg;
++				}
++			}
++			ok = ok && pmicWriteRegulator(PMIC_VGPU_VOSEL, 0x7fu, nvg) == kIOReturnSuccess;
++			vg = nvg;
++		} else if (vg > tvg) {
++			uint32_t nvg = vg - MIN(vg - tvg, 8u);
++			ok = pmicWriteRegulator(PMIC_VGPU_VOSEL, 0x7fu, nvg) == kIOReturnSuccess;
++			vg = nvg;
++			uint32_t nvs = MAX(MAX(tvs, nvg + BUCK_DIFF_MIN), (uint32_t)VSRAM_SEL_MIN);
++			if (ok && nvs < vs) {
++				IODelay(100);
++				ok = pmicWriteRegulator(PMIC_VSRAM_VOSEL, 0x7fu, nvs) == kIOReturnSuccess;
++				vs = nvs;
++			}
++		} else {
++			ok = pmicWriteRegulator(PMIC_VSRAM_VOSEL, 0x7fu, tvs) == kIOReturnSuccess;
++			vs = tvs;
++		}
++		IODelay(100);
++	}
++	return ok && vg == tvg && vs == tvs;
++}
++
++IOReturn
++VivaGPUAccelerator::setOpp(uint32_t opp, char **out, char *end)
++{
++	if (opp >= OPP_COUNT) {
++		return kIOReturnBadArgument;
++	}
++	fOpp = opp;
++	if (!fPowered) {
++		say(out, end, "OPP %u MHz from the next power on\n", gVivaOpp[opp].khz / 1000);
++		return kIOReturnSuccess;
++	}
++	uint32_t tvg, tvs, vgEn, vg, vsEn, vs;
++	oppSels(opp, &tvg, &tvs);
++	bool up = gVivaOpp[opp].khz > gVivaOpp[fClockOpp].khz;
++	if (!up) {
++		mfgClock(opp, out, end);
++	}
++	bool ok = railsTo(tvg, tvs);
++	if (up) {
++		if (ok) {
++			mfgClock(opp, out, end);
++		} else {
++			say(out, end, "rails did not reach the OPP: clock left at %u MHz\n", gVivaOpp[fClockOpp].khz / 1000);
++		}
++	}
++	railsRead(&vgEn, &vg, &vsEn, &vs);
++	say(out, end, "OPP %u MHz: vgpu %u uV, vsram_gpu %u uV%s\n", gVivaOpp[fClockOpp].khz / 1000, UV(vg), UV(vs),
++	    ok ? "" : " (PMIC write refused or failed)");
++	return ok ? kIOReturnSuccess : kIOReturnError;
++}
++
++bool
++VivaGPUAccelerator::mfgOn(char **out, char *end)
++{
++	uint32_t vgEn, vgSel, vsEn, vsSel, tvg, tvs;
++	railsRead(&vgEn, &vgSel, &vsEn, &vsSel);
++	say(out, end, "rails before: vgpu %s %u uV, vsram_gpu %s %u uV\n", vgEn ? "on" : "off", UV(vgSel),
++	    vsEn ? "on" : "off", UV(vsSel));
++
++	oppSels(fOpp, &tvg, &tvs);
++	bool lowering = vgEn && vgSel > tvg;
++	if (lowering) {
++		mfgClock(fOpp, out, end);
++	}
++	bool ok = railsTo(tvg, tvs);
++	railsRead(&vgEn, &vgSel, &vsEn, &vsSel);
++	say(out, end, "rails: vgpu %s %u uV, vsram_gpu %s %u uV (OPP %u MHz, margin %d mV)%s\n", vgEn ? "on" : "off",
++	    UV(vgSel), vsEn ? "on" : "off", UV(vsSel), gVivaOpp[fOpp].khz / 1000, fMarginMv,
++	    ok ? "" : " (PMIC write refused or failed)");
++	if (!ok || !vgEn || !vsEn) {
++		return false;
++	}
++
++	if (!lowering) {
++		mfgClock(fOpp, out, end);
++	}
++
++	wr32(fSpm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_KEY);
++	if (!mtcmosOn(0, out, end) || !mtcmosOn(1, out, end)) {
++		return false;
++	}
++	mfgRefClock(true);
++	if (!mtcmosOn(2, out, end) || !mtcmosOn(3, out, end)) {
++		return false;
++	}
++
++	wr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
++	set32(fMfgcfg, MFG_ASYNC_CON, (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25));
++	clr32(fMfgcfg, MFG_GLOBAL_CON, (1u << 10) | (1u << 9));
++	set32(fMfgcfg, MFG_QCHANNEL_CON, 1u << 4);
++	wr32(fMfgcfg, MFG_GLOBAL_CON, (rd32(fMfgcfg, MFG_GLOBAL_CON) | (1u << 19)) & ~(1u << 8));
++	set32(fMfgcfg, MFG_ASYNC_CON_1, 1u << 0);
++	set32(fMfgcfg, MFG_I2M_PROTECTOR, 1u << 0);
++	wr32(fMfgcfg, MFG_TIMESTAMP, 3u);
++	if (!fAcpDone) {
++		set32(fInfra, INFRA_ACP_CON, 1u << 9);
++		fAcpDone = true;
++	}
++	say(out, end, "mfgcfg: cg 0x%08x async 0x%08x/0x%08x global 0x%08x qchannel 0x%08x\n",
++	    rd32(fMfgcfg, MFG_CG_CON), rd32(fMfgcfg, MFG_ASYNC_CON), rd32(fMfgcfg, MFG_ASYNC_CON_1),
++	    rd32(fMfgcfg, MFG_GLOBAL_CON), rd32(fMfgcfg, MFG_QCHANNEL_CON));
++	return (rd32(fMfgcfg, MFG_CG_CON) & MFG_CG_BG3D) == 0;
++}
++
++void
++VivaGPUAccelerator::mfgOff(char **out, char *end)
++{
++	wr32(fSpm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_KEY);
++	uint32_t st = rd32(fSpm, SPM_PWR_STATUS) & rd32(fSpm, SPM_PWR_STATUS_2ND);
++	if ((st & MFG_STATUS_BIT(0)) && (st & MFG_STATUS_BIT(1))) {
++		wr32(fMfgcfg, MFG_QCHANNEL_CON, 1u);
++		wr32(fMfgcfg, MFG_BUS_IDLE_CON, 3u);
++		if (!pollUs(10000, [&]{ return (rd32(fMfgcfg, MFG_BUS_IDLE_STA) & (1u << 2)) != 0; })) {
++			say(out, end, "  bus not idle (0x%08x)\n", rd32(fMfgcfg, MFG_BUS_IDLE_STA));
++		}
++		wr32(fMfgcfg, MFG_CG_SET, MFG_CG_BG3D);
++	}
++	if (!mtcmosOff(3, out, end) || !mtcmosOff(2, out, end)) {
++		wr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
++		say(out, end, "MFG off aborted: MFG2/MFG3 failed\n");
++		return;
++	}
++	mfgSelectPll(false);
++	mfgRefClock(false);
++	if (!mtcmosOff(1, out, end) || !mtcmosOff(0, out, end)) {
++		mfgRefClock(true);
++		wr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
++		say(out, end, "MFG off aborted: MFG0/MFG1, clock and rails left on\n");
++		return;
++	}
++	st = rd32(fSpm, SPM_PWR_STATUS) & rd32(fSpm, SPM_PWR_STATUS_2ND);
++	if (!(st & MFG_STATUS_BIT(0))) {
++		clr32(fApmixed, PLL_MFG_CON0, 1u << 0);
++		set32(fApmixed, PLL_MFG_PWR_CON0, 1u << 1);
++		clr32(fApmixed, PLL_MFG_PWR_CON0, 1u << 0);
++		pmicWriteRegulator(PMIC_VSRAM_EN, 0x1u, 0u);
++		IODelay(50);
++		pmicWriteRegulator(PMIC_VGPU_EN, 0x1u, 0u);
++	}
++	say(out, end, "MFG off: status 0x%08x/0x%08x, mfgpll con0 0x%08x\n", rd32(fSpm, SPM_PWR_STATUS),
++	    rd32(fSpm, SPM_PWR_STATUS_2ND), rd32(fApmixed, PLL_MFG_CON0));
++}
++
++void
++VivaGPUAccelerator::mfgDump(char **out, char *end)
++{
++	uint32_t v[8] = { 0 };
++	pmicRead(PMIC_VGPU_EN, &v[0]);
++	pmicRead(PMIC_VGPU_VOSEL, &v[1]);
++	pmicRead(PMIC_VGPU_DA_EN, &v[2]);
++	pmicRead(PMIC_VGPU_DA_VOSEL, &v[3]);
++	pmicRead(PMIC_VSRAM_EN, &v[4]);
++	pmicRead(PMIC_VSRAM_VOSEL, &v[5]);
++	pmicRead(PMIC_VSRAM_DA_EN, &v[6]);
++	pmicRead(PMIC_VSRAM_DA_VOSEL, &v[7]);
++	say(out, end, "vgpu: en 0x%04x vosel 0x%04x | da_en 0x%04x da_vosel 0x%04x (%s, %u uV)\n", v[0], v[1], v[2],
++	    v[3], (v[2] & 1) ? "on" : "off", UV(v[3] & 0x7f));
++	say(out, end, "vsram_gpu: en 0x%04x vosel 0x%04x | da_en 0x%04x da_vosel 0x%04x (%s, %u uV)\n", v[4], v[5],
++	    v[6], v[7], (v[6] & 1) ? "on" : "off", UV((v[7] >> 8) & 0x7f));
++	uint32_t s1 = rd32(fSpm, SPM_PWR_STATUS), s2 = rd32(fSpm, SPM_PWR_STATUS_2ND);
++	say(out, end, "spm: status 0x%08x 2nd 0x%08x | mfg0 0x%08x mfg1 0x%08x mfg2 0x%08x mfg3 0x%08x\n", s1, s2,
++	    rd32(fSpm, SPM_MFG_PWR_CON(0)), rd32(fSpm, SPM_MFG_PWR_CON(1)), rd32(fSpm, SPM_MFG_PWR_CON(2)),
++	    rd32(fSpm, SPM_MFG_PWR_CON(3)));
++	uint32_t cfg = rd32(fTopck, CK_CFG_4);
++	say(out, end, "clk_cfg_4 0x%08x (ref_sel %u pll_sel %u%s) | mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x\n", cfg,
++	    (cfg & CK_MFG_REF_SEL_MASK) >> CK_MFG_REF_SEL_SHIFT, (cfg & CK_MFG_PLL_SEL_BIT) ? 1u : 0u,
++	    (cfg & CK_MFG_REF_PDN) ? ", pdn" : "", rd32(fApmixed, PLL_MFG_CON0),
++	    rd32(fApmixed, PLL_MFG_CON1), rd32(fApmixed, PLL_MFG_PWR_CON0));
++	say(out, end, "infra: prot sta1 0x%08x sta1_1 0x%08x sta1_2 0x%08x acp 0x%08x\n", rd32(fInfra, INFRA_PROT_STA1),
++	    rd32(fInfra, INFRA_PROT1_STA1), rd32(fInfra, INFRA_PROT2_STA1), rd32(fInfra, INFRA_ACP_CON));
++	if ((s1 & s2 & MFG_STATUS_BIT(0)) && (s1 & s2 & MFG_STATUS_BIT(1))) {
++		say(out, end, "mfgcfg: cg 0x%08x async 0x%08x global 0x%08x qchannel 0x%08x\n", rd32(fMfgcfg, MFG_CG_CON),
++		    rd32(fMfgcfg, MFG_ASYNC_CON), rd32(fMfgcfg, MFG_GLOBAL_CON), rd32(fMfgcfg, MFG_QCHANNEL_CON));
++	} else {
++		say(out, end, "mfgcfg: MFG0/MFG1 off, not read\n");
++	}
++}
++
++bool
++VivaGPUAccelerator::softReset(void)
++{
++	wr(GPU_IRQ_MASK, 0);
++	wr(GPU_IRQ_CLEAR, 0xffffffff);
++	wr(GPU_COMMAND, GPU_CMD_SOFT_RESET);
++	bool ok = pollUs(100000, [&]{ return (rd(GPU_IRQ_RAWSTAT) & GPU_IRQ_RESET_COMPLETED) != 0; });
++	if (!ok) {
++		IOLog("VIVA GPU: soft reset timed out, hard reset\n");
++		wr(GPU_COMMAND, GPU_CMD_HARD_RESET);
++		ok = pollUs(100000, [&]{ return (rd(GPU_IRQ_RAWSTAT) & GPU_IRQ_RESET_COMPLETED) != 0; });
++	}
++	wr(GPU_IRQ_CLEAR, 0xffffffff);
++	return ok;
++}
++
++void
++VivaGPUAccelerator::readFeatures(void)
++{
++	fGpuId = rd(GPU_ID);
++	fL2Features = rd(GPU_L2_FEATURES);
++	fCoreFeatures = rd(GPU_CORE_FEATURES);
++	fTilerFeatures = rd(GPU_TILER_FEATURES);
++	fMemFeatures = rd(GPU_MEM_FEATURES);
++	fMmuFeatures = rd(GPU_MMU_FEATURES);
++	fAsPresent = rd(GPU_AS_PRESENT);
++	fJsPresent = rd(GPU_JS_PRESENT);
++	fThreadMaxThreads = rd(GPU_THREAD_MAX_THREADS);
++	fThreadMaxWg = rd(GPU_THREAD_MAX_WG);
++	fThreadMaxBarrier = rd(GPU_THREAD_MAX_BARRIER);
++	fThreadFeatures = rd(GPU_THREAD_FEATURES);
++	fThreadTlsAlloc = rd(GPU_THREAD_TLS_ALLOC);
++	fCoherencyFeatures = rd(GPU_COHERENCY_FEATURES);
++	fAfbcFeatures = rd(GPU_AFBC_FEATURES);
++	for (int i = 0; i < 4; i++) {
++		fTextureFeatures[i] = rd(GPU_TEXTURE_FEATURES(i));
++	}
++	for (int i = 0; i < 16; i++) {
++		fJsFeatures[i] = (fJsPresent & (1u << i)) ? rd(GPU_JS_FEATURES(i)) : 0;
++	}
++	fShaderPresent = rd(GPU_SHADER_PRESENT_LO) | (uint64_t)rd(GPU_SHADER_PRESENT_HI) << 32;
++	fTilerPresent = rd(GPU_TILER_PRESENT_LO);
++	fL2Present = rd(GPU_L2_PRESENT_LO);
++	fStackPresent = rd(GPU_STACK_PRESENT_LO);
++	fPaBits = (fMmuFeatures >> 8) & 0xffu;
++	fTilerConfig = rd(GPU_TILER_CONFIG);
++	fASCount = 0;
++	while (fASCount < 16 && (fAsPresent & (1u << fASCount))) {
++		fASCount++;
++	}
++}
++
++void
++VivaGPUAccelerator::applyHwQuirks(void)
++{
++	wr(GPU_SHADER_CONFIG, rd(GPU_SHADER_CONFIG) | SC_VAR_ALGORITHM);
++	wr(GPU_TILER_CONFIG, fTilerConfig);
++	wr(GPU_L2_MMU_CONFIG, rd(GPU_L2_MMU_CONFIG) & ~L2_MMU_TNAX_LIMIT_MASK);
++	wr(GPU_JM_CONFIG, (rd(GPU_JM_CONFIG) & ~JM_IDVS_GROUP_MASK) | JM_IDVS_GROUP_SIZE(0xf));
++	wr(GPU_COHERENCY_ENABLE, COHERENCY_NONE);
++}
++
++void
++VivaGPUAccelerator::cleanInvCaches(void)
++{
++	wr(GPU_IRQ_CLEAR, GPU_IRQ_CLEAN_CACHES);
++	wr(GPU_COMMAND, GPU_CMD_CLEAN_INV_CACHE);
++	pollUs(50000, [&]{ return (rd(GPU_IRQ_RAWSTAT) & GPU_IRQ_CLEAN_CACHES) != 0; });
++	wr(GPU_IRQ_CLEAR, GPU_IRQ_CLEAN_CACHES);
++}
++
++bool
++VivaGPUAccelerator::powerCores(void)
++{
++	uint32_t l2 = (uint32_t)fL2Present, sh = (uint32_t)fShaderPresent, st = (uint32_t)fStackPresent;
++	wr(GPU_L2_PWRON_LO, l2);
++	if (!pollUs(20000, [&]{ return (rd(GPU_L2_READY_LO) & l2) == l2; })) {
++		IOLog("VIVA GPU: L2 not ready (0x%x)\n", rd(GPU_L2_READY_LO));
++		return false;
++	}
++	if (st != 0) {
++		wr(GPU_STACK_PWRON_LO, st);
++		pollUs(20000, [&]{ return (rd(GPU_STACK_READY_LO) & st) == st; });
++	}
++	wr(GPU_TILER_PWRON_LO, (uint32_t)fTilerPresent);
++	wr(GPU_SHADER_PWRON_LO, sh);
++	if (fShaderPresent >> 32) {
++		wr(GPU_SHADER_PWRON_HI, (uint32_t)(fShaderPresent >> 32));
++	}
++	if (!pollUs(20000, [&]{ return (rd(GPU_SHADER_READY_LO) & sh) == sh; })) {
++		IOLog("VIVA GPU: shader cores not ready (0x%x of 0x%x)\n", rd(GPU_SHADER_READY_LO), sh);
++		return false;
++	}
++	pollUs(20000, [&]{ return (rd(GPU_TILER_READY_LO) & (uint32_t)fTilerPresent) == (uint32_t)fTilerPresent; });
++	return true;
++}
++
++bool
++VivaGPUAccelerator::maliInit(char **out, char *end)
++{
++	uint32_t id = rd(GPU_ID);
++	if (id == 0 || id == 0xffffffff) {
++		say(out, end, "GPU_ID 0x%08x: the GPU does not answer\n", id);
++		return false;
++	}
++	if (!softReset()) {
++		say(out, end, "GPU_ID 0x%08x: reset did not complete\n", id);
++		return false;
++	}
++	readFeatures();
++	applyHwQuirks();
++	if (!powerCores()) {
++		say(out, end, "GPU_ID 0x%08x: cores did not power up (l2 ready 0x%x shader ready 0x%x)\n", fGpuId,
++		    rd(GPU_L2_READY_LO), rd(GPU_SHADER_READY_LO));
++		return false;
++	}
++	for (uint32_t as = 0; as < fASCount; as++) {
++		asDisable((int)as);
++		fAS[as] = NULL;
++	}
++	uint32_t jobMask = 0, mmuMask = 0;
++	for (uint32_t js = 0; js < 3; js++) {
++		if (fJsPresent & (1u << js)) {
++			jobMask |= (1u << js) | (1u << (16 + js));
++		}
++	}
++	for (uint32_t as = 0; as < fASCount; as++) {
++		mmuMask |= (1u << as) | (1u << (16 + as));
++	}
++	wr(GPU_IRQ_CLEAR, 0xffffffff);
++	wr(JOB_INT_CLEAR, 0xffffffff);
++	wr(MMU_INT_CLEAR, 0xffffffff);
++	wr(GPU_IRQ_MASK, GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT);
++	wr(JOB_INT_MASK, jobMask);
++	wr(MMU_INT_MASK, mmuMask);
++	if ((fMmuFeatures & 0xff) != 48) {
++		say(out, end, "warning: MMU reports %u VA bits, page tables assume 48\n", fMmuFeatures & 0xff);
++	}
++	if (fPaBits < 34) {
++		say(out, end, "warning: MMU reports %u PA bits, Rank 1 RAM requires >= 34\n", fPaBits);
++	}
++	uint32_t cores = (uint32_t)__builtin_popcountll(fShaderPresent);
++	say(out, end, "VIVA GPU: id 0x%08x (product 0x%04x r%up%u) cores %u (0x%llx) l2 on (0x%llx), "
++	    "as 0x%x js 0x%x mmu 0x%08x coherency 0x%x\n", fGpuId, fGpuId >> 16, (fGpuId >> 12) & 0xf,
++	    (fGpuId >> 4) & 0xff, cores, fShaderPresent, fL2Present, fAsPresent, fJsPresent, fMmuFeatures,
++	    fCoherencyFeatures);
++	return true;
++}
++
++IOReturn
++VivaGPUAccelerator::powerOn(char **out, char *end)
++{
++	if (fPowered) {
++		say(out, end, "already on\n");
++		return kIOReturnSuccess;
++	}
++	if (!mfgOn(out, end)) {
++		say(out, end, "MFG power-up failed: powering off again\n");
++		mfgOff(out, end);
++		return kIOReturnNotResponding;
++	}
++	if (!maliInit(out, end)) {
++		mfgOff(out, end);
++		return kIOReturnNotResponding;
++	}
++	IOLog("VIVA GPU: id 0x%08x cores 0x%llx l2 on\n", fGpuId, fShaderPresent);
++	fPowered = true;
++	fastLive(true);
++	for (int i = 0; i < 3; i++) {
++		fIrq[i]->enable();
++	}
++	return kIOReturnSuccess;
++}
++
++void
++VivaGPUAccelerator::powerOff(char **out, char *end)
++{
++	if (!fPowered) {
++		mfgOff(out, end);
++		return;
++	}
++	fastSync();
++	fastLive(false);
++	for (int i = 0; i < 3; i++) {
++		fIrq[i]->disable();
++	}
++	wr(GPU_IRQ_MASK, 0);
++	wr(JOB_INT_MASK, 0);
++	wr(MMU_INT_MASK, 0);
++	softReset();
++	failAll(kIOReturnOffline);
++	for (uint32_t as = 0; as < fASCount; as++) {
++		if (fAS[as] != NULL) {
++			fAS[as]->asSlot = -1;
++			fAS[as] = NULL;
++		}
++	}
++	wr(GPU_SHADER_PWROFF_LO, (uint32_t)fShaderPresent);
++	if (fStackPresent) {
++		wr(GPU_STACK_PWROFF_LO, (uint32_t)fStackPresent);
++	}
++	wr(GPU_TILER_PWROFF_LO, (uint32_t)fTilerPresent);
++	pollUs(20000, [&]{ return rd(GPU_SHADER_READY_LO) == 0; });
++	cleanInvCaches();
++	wr(GPU_L2_PWROFF_LO, (uint32_t)fL2Present);
++	pollUs(20000, [&]{ return rd(GPU_L2_READY_LO) == 0; });
++	fPowered = false;
++	mfgOff(out, end);
++}
++
++bool
++VivaGPUAccelerator::asWait(int as)
++{
++	bool ok = pollUs(100000, [&]{ return !(rd(AS_BASE(as) + AS_STATUS) & AS_STATUS_ACTIVE); });
++	if (!ok) {
++		IOLog("VIVA GPU: AS%d stuck active\n", as);
++	}
++	return ok;
++}
++
++void
++VivaGPUAccelerator::asCommand(int as, uint32_t cmd)
++{
++	asWait(as);
++	wr(AS_BASE(as) + AS_COMMAND, cmd);
++}
++
++void
++VivaGPUAccelerator::asLock(int as, uint64_t va, uint64_t size)
++{
++	uint64_t region;
++	if (size == 0 || size >= (1ull << 48)) {
++		region = 47;
++	} else {
++		uint64_t diff = va ^ (va + size - 1);
++		uint32_t width = diff ? 64 - (uint32_t)__builtin_clzll(diff) : 0;
++		if (width < 15) {
++			width = 15;
++		}
++		width -= 1;
++		region = (va & ~((1ull << width) - 1)) | width;
++	}
++	wr(AS_BASE(as) + AS_LOCKADDR_LO, (uint32_t)region);
++	wr(AS_BASE(as) + AS_LOCKADDR_HI, (uint32_t)(region >> 32));
++	asCommand(as, AS_CMD_LOCK);
++}
++
++void
++VivaGPUAccelerator::asProgram(int as, VivaGPUVM *vm)
++{
++
++	asLock(as, 0, 0);
++	asCommand(as, AS_CMD_FLUSH_MEM);
++	asWait(as);
++	wr(AS_BASE(as) + AS_TRANSTAB_LO, (uint32_t)vm->rootPA);
++	wr(AS_BASE(as) + AS_TRANSTAB_HI, (uint32_t)(vm->rootPA >> 32));
++	wr(AS_BASE(as) + AS_MEMATTR_LO, MEMATTR_LO);
++	wr(AS_BASE(as) + AS_MEMATTR_HI, MEMATTR_HI);
++	wr(AS_BASE(as) + AS_TRANSCFG_LO, TRANSCFG_ADRMODE_AARCH64_4K | TRANSCFG_INA_BITS(55 - 48) |
++	    TRANSCFG_PTW_MEMATTR_WB | TRANSCFG_PTW_RA);
++	wr(AS_BASE(as) + AS_TRANSCFG_HI, 0);
++	asCommand(as, AS_CMD_UPDATE);
++	asWait(as);
++}
++
++void
++VivaGPUAccelerator::asDisable(int as)
++{
++	asLock(as, 0, 0);
++	asCommand(as, AS_CMD_FLUSH_MEM);
++	asWait(as);
++	wr(AS_BASE(as) + AS_TRANSTAB_LO, 0);
++	wr(AS_BASE(as) + AS_TRANSTAB_HI, 0);
++	wr(AS_BASE(as) + AS_MEMATTR_LO, 0);
++	wr(AS_BASE(as) + AS_MEMATTR_HI, 0);
++	wr(AS_BASE(as) + AS_TRANSCFG_LO, TRANSCFG_ADRMODE_UNMAPPED);
++	wr(AS_BASE(as) + AS_TRANSCFG_HI, 0);
++	asCommand(as, AS_CMD_UPDATE);
++	asWait(as);
++}
++
++bool
++VivaGPUAccelerator::asBind(VivaGPUVM *vm)
++{
++	vm->lastUse = ++fLRU;
++	if (vm->asSlot >= 0) {
++		if (vm->asFaulted && vm->running == 0) {
++			asProgram(vm->asSlot, vm);
++			wr(MMU_INT_CLEAR, (1u << vm->asSlot) | (1u << (16 + vm->asSlot)));
++			wr(MMU_INT_MASK, rd(MMU_INT_MASK) | (1u << vm->asSlot) | (1u << (16 + vm->asSlot)));
++			vm->asFaulted = false;
++		}
++		return !vm->asFaulted;
++	}
++	int pick = -1;
++	for (uint32_t i = 0; i < fASCount; i++) {
++		if (fAS[i] == NULL) {
++			pick = (int)i;
++			break;
++		}
++		if (fAS[i]->running == 0 && (pick < 0 || fAS[i]->lastUse < fAS[pick]->lastUse)) {
++			pick = (int)i;
++		}
++	}
++	if (pick < 0) {
++		return false;
++	}
++	if (fAS[pick] != NULL) {
++		fAS[pick]->asSlot = -1;
++		fAS[pick]->asFaulted = false;
++	}
++	asProgram(pick, vm);
++	wr(MMU_INT_CLEAR, (1u << pick) | (1u << (16 + pick)));
++	wr(MMU_INT_MASK, rd(MMU_INT_MASK) | (1u << pick) | (1u << (16 + pick)));
++	fAS[pick] = vm;
++	vm->asSlot = pick;
++	return true;
++}
++
++void
++VivaGPUAccelerator::vmFlush(VivaGPUVM *vm, uint64_t va, uint64_t size)
++{
++	if (!fPowered || vm->asSlot < 0) {
++		return;
++	}
++	asLock(vm->asSlot, va, size);
++	asCommand(vm->asSlot, AS_CMD_FLUSH_PT);
++	asWait(vm->asSlot);
++}
++
++void
++VivaGPUAccelerator::vmDestroyed(VivaGPUVM *vm)
++{
++	fGate->runActionBlock(^IOReturn {
++		if (vm->asSlot >= 0) {
++			if (fPowered) {
++				asDisable(vm->asSlot);
++			}
++			fAS[vm->asSlot] = NULL;
++			vm->asSlot = -1;
++		}
++		if (fSelfVM == vm) {
++			fSelfVM = NULL;
++		}
++		for (VivaGPUVM **pp = &fVMs; *pp != NULL; pp = &(*pp)->nextVM) {
++			if (*pp == vm) {
++				*pp = vm->nextVM;
++				break;
++			}
++		}
++		return kIOReturnSuccess;
++	});
++}
++
++void
++VivaGPUAccelerator::heapAdd(VivaGPUBO *bo)
++{
++	if (fHeapCount == fHeapCap) {
++		uint32_t cap = fHeapCap ? fHeapCap * 2 : 16;
++		VivaGPUBO **list = IONew(VivaGPUBO *, cap);
++		if (list == NULL) {
++			return;
++		}
++		if (fHeapList != NULL) {
++			bcopy(fHeapList, list, fHeapCount * sizeof(*list));
++			IODelete(fHeapList, VivaGPUBO *, fHeapCap);
++		}
++		fHeapList = list;
++		fHeapCap = cap;
++	}
++	fHeapList[fHeapCount++] = bo;
++}
++
++void
++VivaGPUAccelerator::heapRemove(VivaGPUBO *bo)
++{
++	for (uint32_t i = 0; i < fHeapCount; i++) {
++		if (fHeapList[i] == bo) {
++			fHeapList[i] = fHeapList[--fHeapCount];
++			return;
++		}
++	}
++}
++
++VivaGPUBO *
++VivaGPUAccelerator::findHeapBO(VivaGPUVM *vm, uint64_t va)
++{
++	for (uint32_t i = 0; i < fHeapCount; i++) {
++		VivaGPUBO *bo = fHeapList[i];
++		if (bo->vm == vm && va >= bo->va && va < bo->va + bo->vaSize) {
++			return bo;
++		}
++	}
++	return NULL;
++}
++
++IOReturn
++VivaGPUAccelerator::submit(VivaGPUVM *vm, uint64_t jc, uint32_t requirements, OSArray *deps, OSArray *bos,
++    VivaGPUFence *fence, uint64_t *seqOut)
++{
++	if (!fPowered) {
++		return kIOReturnNotReady;
++	}
++	uint64_t t0 = mach_absolute_time(), cacheNs = 0, cacheBytes = 0;
++	OSArray *ownDeps = NULL;
++	if (deps == NULL && bos != NULL && bos->getCount() != 0) {
++		deps = ownDeps = OSArray::withCapacity(4);
++		if (deps == NULL) {
++			return kIOReturnNoMemory;
++		}
++	}
++	VivaGPUJob *job = IOMallocType(VivaGPUJob);
++	job->vm = vm;
++	vm->retain();
++	job->jc = jc;
++	job->requirements = requirements;
++	job->flushId = rd(GPU_LATEST_FLUSH);
++	job->deps = deps;
++	if (deps != NULL) {
++		deps->retain();
++	}
++	job->bos = bos;
++	if (bos != NULL) {
++		bos->retain();
++		for (unsigned int i = 0; i < bos->getCount(); i++) {
++			VivaGPUBO *bo = (VivaGPUBO *)bos->getObject(i);
++
++			addImplicitDepFor(deps, bo->busy, fence, vm);
++			fence->retain();
++			OSSafeReleaseNULL(bo->busy);
++			bo->busy = fence;
++			if (bo->kind == kVivaBOSurface && bo->surface != NULL) {
++				SweetSurface *s = bo->surface;
++				VivaGPUFence *last = OSDynamicCast(VivaGPUFence, s->gpuFence);
++				uint32_t budget = 128;
++				if (last != NULL && last->promise && !last->signalled) {
++
++					addImplicitDepFor(deps, last->owner == vm ? OSDynamicCast(VivaGPUFence, s->gpuPrev) : last,
++					    fence, vm);
++					s->gpuJobs++;
++				} else if (last != NULL && !last->signalled && vmHasPromise(vm) &&
++				    dependsOnPromiseOf(last, vm, &budget)) {
++
++					fPromiseBypass++;
++					addImplicitDepFor(deps, last, fence, vm);
++					s->gpuJobs++;
++				} else {
++					addImplicitDep(deps, last, fence);
++					if (s->gpuFence != fence) {
++						fence->retain();
++						OSSafeReleaseNULL(s->gpuFence);
++						OSSafeReleaseNULL(s->gpuPrev);
++						s->gpuFence = fence;
++						s->gpuJobs++;
++					}
++				}
++			}
++			uint64_t c0 = mach_absolute_time(), bytes = 0;
++			if (bo->cacheMaint) {
++				bytes = bo->cacheOp(0, 0, kVivaCacheFlush);
++				if (bo->invPending) {
++					bo->vm->invRemove(bo);
++				}
++			} else if (bo->lazySurface) {
++				bytes = sweet_surface_before_device_read(bo->surface);
++			}
++			if (bytes != 0) {
++				cacheBytes += bytes;
++				cacheNs += mach_absolute_time() - c0;
++			}
++		}
++	}
++	job->fence = fence;
++	fence->retain();
++	if (deps != NULL && fence->deps != deps) {
++		deps->retain();
++		OSSafeReleaseNULL(fence->deps);
++		fence->deps = deps;
++	}
++	job->submitAt = mach_absolute_time();
++
++	job->seq = ++vm->seqNext;
++	job->vmPrev = vm->jobTail;
++	if (vm->jobTail != NULL) {
++		vm->jobTail->vmNext = job;
++	} else {
++		vm->jobHead = job;
++	}
++	vm->jobTail = job;
++	vm->seqUpdate();
++	if (seqOut != NULL) {
++		*seqOut = job->seq;
++	}
++	uint32_t slot = (requirements & VGPU_JD_REQ_FS) ? 0 : 1;
++	if (fQueueTail[slot] != NULL) {
++		fQueueTail[slot]->next = job;
++	} else {
++		fQueue[slot] = job;
++	}
++	fQueueTail[slot] = job;
++	stateUpdate(job->submitAt);
++	kick();
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	fSubmits++;
++	fSubmitNs += ns;
++	absolutetime_to_nanoseconds(cacheNs, &ns);
++	fSubmitCacheNs += ns;
++	fSubmitCacheBytes += cacheBytes;
++	OSSafeReleaseNULL(ownDeps);
++	return kIOReturnSuccess;
++}
++
++void
++VivaGPUAccelerator::addImplicitDep(OSArray *deps, VivaGPUFence *f, VivaGPUFence *self)
++{
++	if (f == NULL || f == self || f->signalled || deps == NULL ||
++	    deps->getNextIndexOfObject(f, 0) != (unsigned int)-1) {
++		return;
++	}
++	if (deps->setObject(f)) {
++		fImplicitDeps++;
++	}
++}
++
++VivaGPUFence *
++VivaGPUAccelerator::boBusyFence(VivaGPUBO *bo)
++{
++	if (bo->busy != NULL && !bo->busy->signalled) {
++		return bo->busy;
++	}
++	if (bo->kind != kVivaBOSurface || bo->surface == NULL) {
++		return NULL;
++	}
++	VivaGPUFence *f = OSDynamicCast(VivaGPUFence, bo->surface->gpuFence);
++	if (f != NULL && f->promise && !f->signalled && f->owner == bo->vm) {
++		f = OSDynamicCast(VivaGPUFence, bo->surface->gpuPrev);
++	}
++	return (f != NULL && !f->signalled) ? f : NULL;
++}
++
++bool
++VivaGPUAccelerator::boIdle(VivaGPUBO *bo)
++{
++	return boBusyFence(bo) == NULL;
++}
++
++bool
++VivaGPUAccelerator::surfaceIdle(SweetSurface *s, uint64_t *jobs)
++{
++	VivaGPUFence *f = OSDynamicCast(VivaGPUFence, s->gpuFence);
++	if (jobs != NULL) {
++		*jobs = s->gpuJobs;
++	}
++	return f == NULL || f->signalled;
++}
++
++void
++VivaGPUAccelerator::invalidatePending(VivaGPUVM *vm, VivaGPUBO *only)
++{
++	if (vm == NULL || vm->invCount == 0 || (only != NULL && !only->invPending)) {
++		return;
++	}
++	uint64_t c0 = mach_absolute_time(), bytes = 0;
++	for (uint32_t i = 0; i < vm->invCount;) {
++		VivaGPUBO *bo = vm->inv[i];
++		if ((only != NULL && bo != only) || !boIdle(bo)) {
++			i++;
++			continue;
++		}
++
++		bytes += bo->cacheOp(0, 0, kVivaCacheFlush);
++		bo->invPending = false;
++		vm->inv[i] = vm->inv[--vm->invCount];
++	}
++	if (bytes != 0) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - c0, &ns);
++		fLazyWaits++;
++		fLazyNs += ns;
++		fLazyBytes += bytes;
++	}
++}
++
++void
++VivaGPUAccelerator::boMapped(VivaGPUBO *bo)
++{
++	if (bo->cacheMaint || !bo->cacheable) {
++		return;
++	}
++
++	bo->cacheOp(0, 0, kVivaCacheFlush);
++	bo->cacheMaint = true;
++	bo->lazySurface = false;
++}
++
++void
++VivaGPUAccelerator::cacheStats(char **out, char *end)
++{
++	uint64_t n = fSubmits ? fSubmits : 1, jobs = fJobs ? fJobs : 1;
++	say(out, end, "cache (vivagpucache=%d, vivagpuwc=%d, vivagpulazy=%d): submit avg %llu us (maintenance %llu us, "
++	    "%llu KiB), completion maintenance avg %llu us (%llu KiB) over %llu submits\n", fCacheMode, fWC, fLazy,
++	    fSubmitNs / n / 1000, fSubmitCacheNs / n / 1000, fSubmitCacheBytes / n >> 10, fDoneCacheNs / jobs / 1000,
++	    fDoneCacheBytes / jobs >> 10, fSubmits);
++	uint64_t w = fLazyWaits ? fLazyWaits : 1;
++	say(out, end, "lazy invalidation: %llu BOs listed after jobs, %llu waits invalidated %llu KiB (avg %llu us, "
++	    "%llu KiB), %llu list overflows; implicit dependencies %llu\n", fLazyListed, fLazyWaits, fLazyBytes >> 10,
++	    fLazyNs / w / 1000, fLazyBytes / w >> 10, fLazyOverflows, fImplicitDeps);
++}
++
++void
++VivaGPUAccelerator::kick(void)
++{
++	if (!fPowered) {
++		return;
++	}
++	fastSync();
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		if (fRunning[slot] != NULL || fQueue[slot] == NULL) {
++			continue;
++		}
++		VivaGPUJob *job = nextStartable(slot, false);
++		if (job != NULL) {
++			startJob(slot, job);
++		}
++	}
++	fastArm();
++}
++
++static bool
++vmListed(VivaGPUVM *const *list, uint32_t n, VivaGPUVM *vm)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		if (list[i] == vm) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++VivaGPUAccelerator::unlinkQueued(uint32_t slot, VivaGPUJob *job, VivaGPUJob *prev)
++{
++	if (prev != NULL) {
++		prev->next = job->next;
++	} else {
++		fQueue[slot] = job->next;
++	}
++	if (fQueueTail[slot] == job) {
++		fQueueTail[slot] = prev;
++	}
++	job->next = NULL;
++}
++
++VivaGPUJob *
++VivaGPUAccelerator::nextStartable(uint32_t slot, bool forArm)
++{
++	VivaGPUVM *blocked[16];
++	uint32_t n = 0;
++	VivaGPUJob *prev = NULL;
++	for (VivaGPUJob *job = fQueue[slot]; job != NULL; prev = job, job = job->next) {
++		if (vmListed(blocked, n, job->vm)) {
++			continue;
++		}
++		bool ok = true;
++		uint32_t wait = (forArm && fRunning[slot] != NULL) ? 1u << slot : 0;
++		for (unsigned int i = 0; ok && job->deps != NULL && i < job->deps->getCount(); i++) {
++			VivaGPUFence *f = (VivaGPUFence *)job->deps->getObject(i);
++			if (f->signalled) {
++				continue;
++			}
++			if (forArm && fRunning[0] != NULL && f == fRunning[0]->fence) {
++				wait |= 1;
++			} else if (forArm && fRunning[1] != NULL && f == fRunning[1]->fence) {
++				wait |= 2;
++			} else {
++				ok = false;
++			}
++		}
++		if (ok && forArm && wait == 0) {
++			ok = false;
++		}
++		if (ok && asBind(job->vm)) {
++			if (prev != NULL) {
++				fQueueBypass++;
++			}
++			if (forArm) {
++				fArmWait = wait;
++			} else {
++				unlinkQueued(slot, job, prev);
++			}
++			return job;
++		}
++		if (n == sizeof(blocked) / sizeof(blocked[0])) {
++			break;
++		}
++		blocked[n++] = job->vm;
++	}
++	return NULL;
++}
++
++uint32_t
++VivaGPUAccelerator::jsConfig(VivaGPUJob *job)
++{
++	return (uint32_t)job->vm->asSlot | JS_CFG_THREAD_PRI(8) | JS_CFG_START_FLUSH_CLEAN_INV | JS_CFG_END_FLUSH_CLEAN_INV;
++}
++
++void
++VivaGPUAccelerator::jsWrite(uint32_t slot, VivaGPUJob *job, uint32_t config)
++{
++	uint32_t js = JS_BASE(slot);
++	wr(js + JS_HEAD_NEXT_LO, (uint32_t)job->jc);
++	wr(js + JS_HEAD_NEXT_HI, (uint32_t)(job->jc >> 32));
++	wr(js + JS_AFFINITY_NEXT_LO, (uint32_t)fShaderPresent);
++	wr(js + JS_AFFINITY_NEXT_HI, (uint32_t)(fShaderPresent >> 32));
++	wr(js + JS_CONFIG_NEXT, config);
++
++	if (fFlushReduce) {
++		wr(js + JS_FLUSH_ID_NEXT, job->flushId);
++	}
++	wr(js + JS_COMMAND_NEXT, JS_CMD_START);
++}
++
++void
++VivaGPUAccelerator::startJob(uint32_t slot, VivaGPUJob *job)
++{
++	job->vm->running++;
++	jsWrite(slot, job, jsConfig(job));
++	jobStarted(slot, job, mach_absolute_time(), false);
++}
++
++void
++VivaGPUAccelerator::jobStarted(uint32_t slot, VivaGPUJob *job, uint64_t at, bool fromFilter)
++{
++	if (fRunning[0] == NULL && fRunning[1] == NULL) {
++		fBusyStart = at;
++	}
++	fRunning[slot] = job;
++	fStopDeadline[slot] = 0;
++	job->startMs = nowMs();
++	job->startAt = at;
++	fJobs++;
++
++	uint64_t ready = job->submitAt;
++	for (unsigned int i = 0; job->deps != NULL && i < job->deps->getCount(); i++) {
++		ready = MAX(ready, ((VivaGPUFence *)job->deps->getObject(i))->signalAt);
++	}
++	uint32_t kind = ready == job->submitAt ? 0 : fromFilter ? 2 : 1;
++	uint64_t lat = at > ready ? at - ready : 0;
++	fLatN[kind]++;
++	fLatSum[kind] += lat;
++	fLatMax[kind] = MAX(fLatMax[kind], lat);
++	stateUpdate(at);
++	if (!fTimerArmed) {
++		fTimerArmed = true;
++		fTimer->setTimeoutMS(TIMER_MS);
++	}
++	if (fDvfs && !fDvfsArmed) {
++		fDvfsArmed = true;
++		fWindowStart = mach_absolute_time();
++		fBusyNs = 0;
++		fDvfsTimer->setTimeoutMS(DVFS_WINDOW_MS);
++	}
++}
++
++void
++VivaGPUAccelerator::completeJob(uint32_t slot, IOReturn error, uint32_t status, uint64_t at)
++{
++	VivaGPUJob *job = fRunning[slot];
++	if (job == NULL) {
++		return;
++	}
++	if (at == 0) {
++		at = mach_absolute_time();
++	}
++	fRunning[slot] = NULL;
++	fStopDeadline[slot] = 0;
++	job->vm->running--;
++	if (fRunning[0] == NULL && fRunning[1] == NULL && fBusyStart != 0) {
++		fBusyNs += at > fBusyStart ? at - fBusyStart : 0;
++		fBusyTotal += at > fBusyStart ? at - fBusyStart : 0;
++		if (at > fBusyStart) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(at - fBusyStart, &ns);
++			viva_energy_gpu(ns, gVivaOpp[fClockOpp].khz / 1000, gVivaOpp[fClockOpp].vgpu * 10);
++		}
++		fBusyStart = 0;
++	}
++	if (error == kIOReturnSuccess && at > job->startAt) {
++		fExecN++;
++		fExecSum += at - job->startAt;
++	}
++	stateUpdate(at);
++	if (error != kIOReturnSuccess) {
++		fJobFaults++;
++		if (fJobFaults <= 32) {
++			IOLog("VIVA GPU: job on slot %u failed: status 0x%02x (%s), chain 0x%llx, AS%d, after %llu ms\n",
++			    slot, status, jsStatusName(status), job->jc, job->vm->asSlot, nowMs() - job->startMs);
++		}
++	}
++	uint64_t c0 = mach_absolute_time(), bytes = 0;
++	bool surfaces = false;
++	for (unsigned int i = 0; job->bos != NULL && i < job->bos->getCount(); i++) {
++		VivaGPUBO *bo = (VivaGPUBO *)job->bos->getObject(i);
++		surfaces |= bo->kind == kVivaBOSurface;
++		if (bo->cacheMaint) {
++			if (bo->kind == kVivaBONormal && !(bo->flags & VGPU_BO_NOEXEC) && fLazy) {
++				continue;
++			}
++
++			if (fLazy && bo->vm != NULL) {
++				if (!bo->invPending) {
++					bo->vm->invAdd(bo);
++					fLazyListed++;
++				}
++				if (bo->invPending) {
++					continue;
++				}
++				fLazyOverflows++;
++			}
++
++			bytes += bo->cacheOp(0, 0, kVivaCacheFlush);
++		} else if (bo->lazySurface) {
++			sweet_surface_device_wrote(bo->surface);
++		}
++	}
++	if (bytes != 0) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - c0, &ns);
++		fDoneCacheNs += ns;
++		fDoneCacheBytes += bytes;
++	}
++	VivaGPUVM *vm = job->vm;
++	if (job->vmPrev != NULL) {
++		job->vmPrev->vmNext = job->vmNext;
++	} else if (vm->jobHead == job) {
++		vm->jobHead = job->vmNext;
++	}
++	if (job->vmNext != NULL) {
++		job->vmNext->vmPrev = job->vmPrev;
++	} else if (vm->jobTail == job) {
++		vm->jobTail = job->vmPrev;
++	}
++	vm->seqUpdate();
++	signalFence(job->fence, error, at);
++	OSSafeReleaseNULL(job->deps);
++	OSSafeReleaseNULL(job->bos);
++	OSSafeReleaseNULL(job->fence);
++	OSSafeReleaseNULL(job->vm);
++	IOFreeType(job, VivaGPUJob);
++	if (surfaces) {
++		sweet_fb_gpu_done();
++	}
++}
++
++void
++VivaGPUAccelerator::failAll(IOReturn error)
++{
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		completeJob(slot, error, 0x04);
++	}
++	if (error == kIOReturnOffline) {
++		for (uint32_t slot = 0; slot < 2; slot++) {
++			while (fQueue[slot] != NULL) {
++				VivaGPUJob *job = fQueue[slot];
++				fQueue[slot] = job->next;
++				job->next = NULL;
++				fRunning[slot] = job;
++				job->vm->running++;
++				completeJob(slot, error, 0x04);
++			}
++			fQueueTail[slot] = NULL;
++		}
++	}
++}
++
++void
++VivaGPUAccelerator::resetGPU(const char *why)
++{
++	fResets++;
++	fWatchFragment = false;
++	IOLog("VIVA GPU: reset (%s)\n", why);
++	fastSync();
++	fastLive(false);
++	wr(JOB_INT_MASK, 0);
++	wr(MMU_INT_MASK, 0);
++	softReset();
++	failAll(kIOReturnAborted);
++	for (uint32_t as = 0; as < fASCount; as++) {
++		if (fAS[as] != NULL) {
++			fAS[as]->asSlot = -1;
++			fAS[as] = NULL;
++		}
++	}
++	char buf[256], *p = buf;
++	if (!maliInit(&p, buf + sizeof(buf))) {
++		IOLog("VIVA GPU: reset failed, GPU unusable until gpu off/on: %s", buf);
++		for (int i = 0; i < 3; i++) {
++			fIrq[i]->disable();
++		}
++		failAll(kIOReturnOffline);
++		fPowered = false;
++		return;
++	}
++	fastLive(true);
++	kick();
++}
++
++void
++VivaGPUAccelerator::gpuInterrupt(OSObject *owner, IOInterruptEventSource *src __unused, int count __unused)
++{
++	VivaGPUAccelerator *self = OSDynamicCast(VivaGPUAccelerator, owner);
++	if (self == NULL || !self->fPowered) {
++		return;
++	}
++	uint32_t stat = self->rd(GPU_IRQ_STATUS);
++	if (stat & (GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT)) {
++		self->fGpuFaults++;
++		if (self->fGpuFaults <= 16) {
++			IOLog("VIVA GPU: GPU fault: status 0x%08x address 0x%08x%08x\n", self->rd(GPU_FAULT_STATUS),
++			    self->rd(GPU_FAULT_ADDRESS_HI), self->rd(GPU_FAULT_ADDRESS_LO));
++		}
++	}
++	self->wr(GPU_IRQ_CLEAR, stat);
++}
++
++void
++VivaGPUAccelerator::mmuInterrupt(OSObject *owner, IOInterruptEventSource *src __unused, int count __unused)
++{
++	VivaGPUAccelerator *self = OSDynamicCast(VivaGPUAccelerator, owner);
++	if (self == NULL || !self->fPowered) {
++		return;
++	}
++	self->fastSync();
++	uint32_t stat = self->rd(MMU_INT_STAT);
++	for (uint32_t as = 0; as < self->fASCount; as++) {
++		uint32_t bits = stat & ((1u << as) | (1u << (16 + as)));
++		if (bits == 0) {
++			continue;
++		}
++		uint32_t fs = self->rd(AS_BASE(as) + AS_FAULTSTATUS);
++		uint64_t addr = self->rd(AS_BASE(as) + AS_FAULTADDRESS_LO) |
++		    (uint64_t)self->rd(AS_BASE(as) + AS_FAULTADDRESS_HI) << 32;
++		self->wr(MMU_INT_CLEAR, bits);
++		VivaGPUVM *vm = self->fAS[as];
++		bool handled = false;
++		if (vm != NULL && (bits & (1u << as)) && (fs & 0xf8) == 0xc0) {
++			VivaGPUBO *heap = self->findHeapBO(vm, addr);
++			if (heap != NULL && heap->growHeap(addr)) {
++				self->fHeapGrows++;
++				handled = true;
++			}
++		}
++		if (!handled) {
++			self->fMmuFaults++;
++			if (vm != NULL) {
++				vm->faults++;
++			}
++			if (self->fMmuFaults <= 32) {
++				char what[96] = "no VM";
++				if (vm != NULL) {
++					vm->describe(addr, what, sizeof(what));
++				}
++				IOLog("VIVA GPU: MMU %s on AS%u at 0x%llx: status 0x%08x (%s, %s access, source 0x%04x), %s%s%s\n",
++				    (bits & (1u << as)) ? "fault" : "bus error", as, addr, fs, jsStatusName(fs & 0xff),
++				    ((fs >> 8) & 3) == 1 ? "execute" : ((fs >> 8) & 3) == 2 ? "read" :
++				    ((fs >> 8) & 3) == 3 ? "write" : "atomic", fs >> 16, what, vm != NULL ? ", " : "",
++				    vm != NULL ? vm->proc : "");
++			}
++
++			self->asDisable((int)as);
++			self->wr(MMU_INT_MASK, self->rd(MMU_INT_MASK) & ~((1u << as) | (1u << (16 + as))));
++			if (vm != NULL) {
++				vm->asFaulted = true;
++			}
++		}
++	}
++}
++
++void
++VivaGPUAccelerator::jobInterrupt(OSObject *owner, IOInterruptEventSource *src __unused, int count __unused)
++{
++	VivaGPUAccelerator *self = OSDynamicCast(VivaGPUAccelerator, owner);
++	if (self == NULL || !self->fPowered) {
++		return;
++	}
++	self->fastSync();
++	uint32_t stat = self->rd(JOB_INT_STAT);
++	for (uint32_t slot = 0; slot < 3; slot++) {
++		uint32_t done = 1u << slot, fail = 1u << (16 + slot);
++		if (!(stat & (done | fail))) {
++			continue;
++		}
++		if (stat & fail) {
++			uint32_t js = JS_BASE(slot);
++			uint32_t status = self->rd(js + JS_STATUS);
++			self->wr(js + JS_COMMAND_NEXT, JS_CMD_NOP);
++
++			bool asKilled = slot < 2 && self->fRunning[slot] != NULL && self->fRunning[slot]->vm->asFaulted;
++			if (slot < 2) {
++				self->completeJob(slot, kIOReturnIOError, status);
++			}
++			if ((status & 0xff) == 0x48) {
++				if (asKilled) {
++					self->fFaultsNoReset++;
++					self->fWatchFragment = true;
++				} else {
++					self->wr(JOB_INT_CLEAR, stat & (done | fail));
++					self->resetGPU("job bus fault (TTRX_3076: later fragment jobs may hang)");
++					return;
++				}
++			}
++		} else if (slot < 2) {
++			if (slot == 0) {
++				self->fWatchFragment = false;
++			}
++			self->completeJob(slot, kIOReturnSuccess, 0x01);
++		}
++		self->wr(JOB_INT_CLEAR, stat & (done | fail));
++	}
++	self->kick();
++}
++
++bool
++VivaGPUAccelerator::jobFilter(OSObject *owner, IOFilterInterruptEventSource *src __unused)
++{
++	return ((VivaGPUAccelerator *)owner)->jobFilterRun();
++}
++
++bool
++VivaGPUAccelerator::jobFilterRun(void)
++{
++	IOSimpleLockLock(fFastLock);
++	if (!fFastOn) {
++		IOSimpleLockUnlock(fFastLock);
++		return true;
++	}
++	uint32_t stat = rd(JOB_INT_STAT);
++	if (stat == 0) {
++		IOSimpleLockUnlock(fFastLock);
++		return false;
++	}
++	uint64_t now = mach_absolute_time();
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		if (stat & (0x10001u << slot)) {
++			fIrqAt[slot] = now;
++		}
++	}
++	uint32_t done = stat & 3u & ~(stat >> 16);
++	if (done != 0) {
++		wr(JOB_INT_CLEAR, done);
++		fIrqDone |= done;
++	}
++	for (uint32_t slot = 0; slot < 2 && fFastKick; slot++) {
++		FastArm *a = &fArm[slot];
++		if (a->job != NULL && !a->started && (a->wait & ~fIrqDone) == 0) {
++			jsWrite(slot, a->job, a->config);
++			a->started = true;
++			a->startAt = mach_absolute_time();
++		}
++	}
++	IOSimpleLockUnlock(fFastLock);
++	return true;
++}
++
++void
++VivaGPUAccelerator::fastLive(bool live)
++{
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fFastLock);
++	fFastOn = live;
++	fIrqDone = 0;
++	bzero(fArm, sizeof(fArm));
++	IOSimpleLockUnlockEnableInterrupt(fFastLock, is);
++}
++
++void
++VivaGPUAccelerator::fastSync(void)
++{
++	FastArm arm[2];
++	uint64_t at[2];
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fFastLock);
++	uint32_t done = fIrqDone;
++	fIrqDone = 0;
++	at[0] = fIrqAt[0];
++	at[1] = fIrqAt[1];
++	memcpy(arm, fArm, sizeof(arm));
++	bzero(fArm, sizeof(fArm));
++	IOSimpleLockUnlockEnableInterrupt(fFastLock, is);
++
++	if (done != 0) {
++		uint64_t now = mach_absolute_time(), first = (done & 1) ? at[0] : at[1];
++		if ((done & 3) == 3) {
++			first = MIN(at[0], at[1]);
++		}
++		uint64_t d = now > first ? now - first : 0;
++		fIrqN++;
++		fIrqSum += d;
++		fIrqMax = MAX(fIrqMax, d);
++	}
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		if (done & (1u << slot)) {
++			if (slot == 0) {
++				fWatchFragment = false;
++			}
++			completeJob(slot, kIOReturnSuccess, 0x01, at[slot]);
++		}
++	}
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		VivaGPUJob *job = arm[slot].job;
++		if (job == NULL) {
++			continue;
++		}
++		if (!arm[slot].started) {
++			job->vm->running--;
++			continue;
++		}
++
++		VivaGPUJob *prev = NULL;
++		for (VivaGPUJob *q = fQueue[slot]; q != NULL && q != job; q = q->next) {
++			prev = q;
++		}
++		unlinkQueued(slot, job, prev);
++		fFastStarts++;
++		jobStarted(slot, job, arm[slot].startAt, true);
++	}
++}
++
++void
++VivaGPUAccelerator::fastArm(void)
++{
++	if (!fFastKick || !fFastOn) {
++		return;
++	}
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		if (fQueue[slot] == NULL) {
++			continue;
++		}
++
++		VivaGPUJob *job = nextStartable(slot, true);
++		if (job == NULL) {
++			continue;
++		}
++		uint32_t wait = fArmWait;
++		job->vm->running++;
++		IOInterruptState is = IOSimpleLockLockDisableInterrupt(fFastLock);
++		fArm[slot].job = job;
++		fArm[slot].wait = wait;
++		fArm[slot].config = jsConfig(job);
++		fArm[slot].started = false;
++		fArm[slot].startAt = 0;
++		IOSimpleLockUnlockEnableInterrupt(fFastLock, is);
++		fFastArmed++;
++	}
++}
++
++void
++VivaGPUAccelerator::stateUpdate(uint64_t at)
++{
++	if (fStatSince == 0) {
++		fStatSince = fStateSince = at;
++	}
++	if (at > fStateSince) {
++		fStateNs[fState] += at - fStateSince;
++		fStateSince = at;
++	}
++	fState = (fRunning[0] != NULL || fRunning[1] != NULL) ? kStateBusy :
++	    (fQueue[0] != NULL || fQueue[1] != NULL) ? kStateWaiting : kStateIdle;
++}
++
++void
++VivaGPUAccelerator::latencyReset(void)
++{
++	fStatSince = fStateSince = mach_absolute_time();
++	bzero(fStateNs, sizeof(fStateNs));
++	bzero(fLatN, sizeof(fLatN));
++	bzero(fLatSum, sizeof(fLatSum));
++	bzero(fLatMax, sizeof(fLatMax));
++	fExecN = fExecSum = fIrqN = fIrqSum = fIrqMax = fFastStarts = fFastArmed = 0;
++}
++
++static uint64_t
++absUs(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / 1000;
++}
++
++void
++VivaGPUAccelerator::latencyStats(char **out, char *end)
++{
++	stateUpdate(mach_absolute_time());
++	uint64_t total = fStateNs[kStateBusy] + fStateNs[kStateWaiting] + fStateNs[kStateIdle];
++	uint64_t t = total ? total : 1;
++	say(out, end, "timing over %llu ms: GPU busy %llu%%, waiting with jobs queued %llu%%, idle (nothing queued) "
++	    "%llu%%; job on the hardware avg %llu us (%llu jobs)\n", absUs(total) / 1000, fStateNs[kStateBusy] * 100 / t,
++	    fStateNs[kStateWaiting] * 100 / t, fStateNs[kStateIdle] * 100 / t,
++	    fExecN ? absUs(fExecSum / fExecN) : 0, fExecN);
++	static const char *const kind[3] = { "ready at submit", "after a dependency, work loop", "after a dependency, IRQ filter" };
++	say(out, end, "start latency (ready -> running):");
++	for (int i = 0; i < 3; i++) {
++		say(out, end, " %s avg %llu us max %llu (%llu)%s", kind[i], fLatN[i] ? absUs(fLatSum[i] / fLatN[i]) : 0,
++		    absUs(fLatMax[i]), fLatN[i], i < 2 ? ";" : "\n");
++	}
++	say(out, end, "IRQ -> handler avg %llu us max %llu (%llu); fast kick %s: %llu armed, %llu started by the filter "
++	    "(vivagpufastkick, gpu fastkick on|off; gpu lat reset)\n", fIrqN ? absUs(fIrqSum / fIrqN) : 0, absUs(fIrqMax),
++	    fIrqN, fFastKick ? "on" : "off", fFastArmed, fFastStarts);
++}
++
++void
++VivaGPUAccelerator::callDone(uint32_t selector, uint64_t abs, bool trap)
++{
++	if (selector >= VGPU_SEL_COUNT) {
++		return;
++	}
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCallLock);
++	CallStat *c = &fCalls[selector];
++	c->n++;
++	c->trapN += trap;
++	c->sum += abs;
++	c->max = MAX(c->max, abs);
++	IOSimpleLockUnlockEnableInterrupt(fCallLock, is);
++}
++
++void
++VivaGPUAccelerator::gateWaited(uint32_t selector, uint64_t abs)
++{
++	if (selector >= VGPU_SEL_COUNT) {
++		return;
++	}
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCallLock);
++	CallStat *c = &fCalls[selector];
++	c->gateN++;
++	c->gateSum += abs;
++	c->gateMax = MAX(c->gateMax, abs);
++	IOSimpleLockUnlockEnableInterrupt(fCallLock, is);
++}
++
++void
++VivaGPUAccelerator::callReset(void)
++{
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCallLock);
++	bzero(fCalls, sizeof(fCalls));
++	IOSimpleLockUnlockEnableInterrupt(fCallLock, is);
++	fWakeFence = fWakeGeneric = fSleeps = fSleepsSpurious = 0;
++}
++
++void
++VivaGPUAccelerator::callStats(char **out, char *end)
++{
++	static const char *const names[VGPU_SEL_COUNT] = {
++		"version", "param", "create_bo", "mmap_bo", "bo_offset", "gem_close", "submit", "wait_bo", "madvise",
++		"sync_create", "sync_destroy", "sync_wait", "sync_reset", "sync_signal", "import_surf", "sync_bo",
++		"bo_info", "ctx_create", "ctx_destroy", "sync_xfer", "import_user", "submit_batch", "surf_promise",
++	};
++	CallStat c[VGPU_SEL_COUNT];
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCallLock);
++	memcpy(c, fCalls, sizeof(c));
++	IOSimpleLockUnlockEnableInterrupt(fCallLock, is);
++	say(out, end, "calls (entry -> return, us; gate = waiting for the gate; gpu calls reset):");
++	bool any = false;
++	for (uint32_t s = 0; s < VGPU_SEL_COUNT; s++) {
++		if (c[s].n == 0) {
++			continue;
++		}
++		any = true;
++		say(out, end, "\n  %-12s %8llu (%llu trap) avg %llu max %llu, gate avg %llu max %llu", names[s], c[s].n, c[s].trapN,
++		    absUs(c[s].sum / c[s].n), absUs(c[s].max), c[s].gateN ? absUs(c[s].gateSum / c[s].gateN) : 0,
++		    absUs(c[s].gateMax));
++	}
++	say(out, end, "%s\nwaits: %llu sleeps (%llu woke with nothing done), %llu fence wakeups, %llu generic wakeups, %u generic "
++	    "waiters now\n", any ? "" : " none yet", fSleeps, fSleepsSpurious, fWakeFence, fWakeGeneric, fGenericWaiters);
++	say(out, end, "surface promises (K0i): %llu made, %u pending, %llu timed out; K0j: %llu waits past an own "
++	    "promise, %llu jobs started ahead of another connection's, %llu queued jobs dropped at close, dependency walk "
++	    "%llu nodes + %llu cached in %llu walks (%llu cut short)\n", fPromisesMade,
++	    fPromises != NULL ? fPromises->getCount() : 0, fPromisesTimedOut, fPromiseBypass, fQueueBypass, fJobsDiscarded,
++	    fK0jVisits, fK0jCached, fK0jWalk, fK0jCut);
++}
++
++#define PLL_AP_CON3             0x00c
++#define PLL_AP_CON4             0x010
++#define PLL_ARM_LL_CON0         0x208
++#define PLL_ARM_BL0_CON0        0x218
++#define PLL_CCI_CON0            0x258
++
++static uint32_t
++pllMHz(uint32_t con1)
++{
++	uint64_t pcw = con1 & 0x3fffff;
++	uint32_t posdiv = (con1 >> 24) & 7;
++	return (uint32_t)(((26ull * pcw) >> 14) >> posdiv);
++}
++
++void
++VivaGPUAccelerator::clocksDump(char **out, char *end)
++{
++	static const struct { const char *name; uint32_t con0; } plls[] = {
++		{ "armpll_ll (A55)", PLL_ARM_LL_CON0 }, { "armpll_bl0 (A76)", PLL_ARM_BL0_CON0 },
++		{ "ccipll", PLL_CCI_CON0 }, { "mfgpll", PLL_MFG_CON0 },
++	};
++	for (uint32_t i = 0; i < sizeof(plls) / sizeof(plls[0]); i++) {
++		uint32_t con0 = rd32(fApmixed, plls[i].con0), con1 = rd32(fApmixed, plls[i].con0 + 4);
++		say(out, end, "%-16s %s %4u MHz (con0 0x%08x con1 0x%08x)\n", plls[i].name, (con0 & 1) ? "on " : "off",
++		    pllMHz(con1), con0, con1);
++	}
++	say(out, end, "ap_pll_con3 0x%08x con4 0x%08x (CPU PLL hardware-control select bits)\n", rd32(fApmixed, PLL_AP_CON3),
++	    rd32(fApmixed, PLL_AP_CON4));
++
++	uint64_t mono = viva_gpu_monotonic_ns(), cont;
++	absolutetime_to_nanoseconds(mach_continuous_time(), &cont);
++	say(out, end, "clocks: CLOCK_MONOTONIC (calendar - boottime) %llu ms, mach_continuous_time %llu ms, difference %lld ms\n",
++	    mono / NSEC_PER_MSEC, cont / NSEC_PER_MSEC, ((int64_t)cont - (int64_t)mono) / (int64_t)NSEC_PER_MSEC);
++}
++
++void
++VivaGPUAccelerator::jobTimer(OSObject *owner, IOTimerEventSource *src __unused)
++{
++	VivaGPUAccelerator *self = OSDynamicCast(VivaGPUAccelerator, owner);
++	if (self == NULL) {
++		return;
++	}
++	self->fTimerArmed = false;
++	self->promiseTimeouts();
++	bool promises = self->fPromises != NULL && self->fPromises->getCount() != 0;
++	if (!self->fPowered) {
++		if (promises) {
++			self->fTimerArmed = true;
++			self->fTimer->setTimeoutMS(TIMER_MS);
++		}
++		return;
++	}
++	self->fastSync();
++	uint64_t now = nowMs();
++	bool busy = promises;
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		VivaGPUJob *job = self->fRunning[slot];
++		if (job == NULL) {
++			continue;
++		}
++		busy = true;
++		if (self->fStopDeadline[slot] != 0 && now >= self->fStopDeadline[slot]) {
++			self->resetGPU("a job ignored its hard stop");
++			if (self->fPowered && (self->fRunning[0] || self->fRunning[1])) {
++				self->fTimerArmed = true;
++				self->fTimer->setTimeoutMS(TIMER_MS);
++			}
++			return;
++		}
++		uint64_t limit = (slot == 0 && self->fWatchFragment) ? JOB_TIMEOUT_AFTER_FAULT_MS : JOB_TIMEOUT_MS;
++		if (self->fStopDeadline[slot] == 0 && now - job->startMs > limit) {
++			self->fTimeouts++;
++			IOLog("VIVA GPU: job on slot %u timed out after %llu ms (chain 0x%llx head 0x%08x%08x), hard stop\n",
++			    slot, now - job->startMs, job->jc, self->rd(JS_BASE(slot) + JS_HEAD_HI),
++			    self->rd(JS_BASE(slot) + JS_HEAD_LO));
++			self->wr(JS_BASE(slot) + JS_COMMAND, JS_CMD_HARD_STOP);
++			self->fStopDeadline[slot] = now + JOB_STOP_GRACE_MS;
++		}
++	}
++	if (busy) {
++		self->fTimerArmed = true;
++		self->fTimer->setTimeoutMS(TIMER_MS);
++	}
++}
++
++void
++VivaGPUAccelerator::dvfsTimer(OSObject *owner, IOTimerEventSource *src __unused)
++{
++	VivaGPUAccelerator *self = OSDynamicCast(VivaGPUAccelerator, owner);
++	if (self == NULL) {
++		return;
++	}
++	self->dvfsSample();
++}
++
++void
++VivaGPUAccelerator::dvfsSample(void)
++{
++	fDvfsArmed = false;
++	if (!fPowered || !fDvfs) {
++		return;
++	}
++	uint64_t now = mach_absolute_time(), busy = fBusyNs, window = now - fWindowStart;
++	if (fBusyStart != 0) {
++		busy += now - fBusyStart;
++		fBusyTotal += now - fBusyStart;
++		fBusyStart = now;
++	}
++	fBusyNs = 0;
++	fWindowStart = now;
++	uint32_t pct = window ? (uint32_t)MIN(busy * 100 / window, 100ull) : 0;
++	fLoadPct = pct;
++
++	uint32_t fast = MIN(fDvfsFast, fOpp), cur = fClockOpp, want = cur;
++	if (gVivaGPUCapMHz != 0) {
++		fast = MIN(MAX(fast, oppForMHz(gVivaGPUCapMHz)), fOpp);
++	}
++	uint64_t msec = nowMs();
++	uint32_t waits = sweet_fb_gpu_waits;
++	bool boost = fDvfsBoost && waits != fDvfsSeenWaits;
++	fDvfsSeenWaits = waits;
++	if (boost) {
++		want = fast;
++		fDvfsBoosts++;
++	}
++	if (pct >= DVFS_UP_PCT || boost) {
++		want = fast;
++	} else if (msec - fDvfsUpMs >= DVFS_HOLD_MS) {
++		uint32_t khz = (uint32_t)((uint64_t)gVivaOpp[cur].khz * pct / DVFS_TARGET_PCT);
++		while (want + 1 < OPP_COUNT && gVivaOpp[want + 1].khz >= khz) {
++			want++;
++		}
++	}
++	want = MIN(MAX(want, fast), fOpp);
++	if (want != cur) {
++		if (gVivaOpp[want].khz > gVivaOpp[cur].khz) {
++			fDvfsUps++;
++			fDvfsUpMs = msec;
++		} else {
++			fDvfsDowns++;
++		}
++		uint32_t floor = fOpp;
++		setOpp(want, NULL, NULL);
++		fOpp = floor;
++	}
++	if (pct != 0 || fClockOpp != fOpp || fRunning[0] != NULL || fRunning[1] != NULL) {
++		fDvfsArmed = true;
++		fDvfsTimer->setTimeoutMS(DVFS_WINDOW_MS);
++	}
++}
++
++static IOReturn
++sleepResult(int r)
++{
++	return r == THREAD_TIMED_OUT ? kIOReturnTimeout : r == THREAD_INTERRUPTED ? kIOReturnAborted : kIOReturnSuccess;
++}
++
++IOReturn
++VivaGPUAccelerator::sleepOn(VivaGPUFence *fence, uint64_t deadline)
++{
++	if (fence->signalled) {
++		return kIOReturnSuccess;
++	}
++	fence->waiters++;
++	int r = deadline ? fGate->commandSleep(fence, deadline, THREAD_ABORTSAFE) :
++	    fGate->commandSleep(fence, THREAD_ABORTSAFE);
++	fence->waiters--;
++	fSleeps++;
++	if (r == THREAD_AWAKENED && !fence->signalled) {
++		fSleepsSpurious++;
++	}
++	return sleepResult(r);
++}
++
++IOReturn
++VivaGPUAccelerator::sleepUntil(uint64_t deadline)
++{
++	fGenericWaiters++;
++	int r = deadline ? fGate->commandSleep(&fFenceEvent, deadline, THREAD_ABORTSAFE) :
++	    fGate->commandSleep(&fFenceEvent, THREAD_ABORTSAFE);
++	fGenericWaiters--;
++	fSleeps++;
++	return sleepResult(r);
++}
++
++void
++VivaGPUAccelerator::fenceWake(VivaGPUFence *fence)
++{
++	if (fence != NULL && fence->waiters != 0) {
++		fWakeFence++;
++		fGate->commandWakeup(fence, false);
++	}
++	wakeWaiters();
++}
++
++void
++VivaGPUAccelerator::signalFence(VivaGPUFence *fence, IOReturn error, uint64_t at)
++{
++	if (fence == NULL || fence->signalled) {
++		return;
++	}
++	fence->signalled = true;
++	fence->error = error;
++	fence->signalAt = at;
++	OSSafeReleaseNULL(fence->deps);
++	if (fence->promise) {
++		fK0jEpoch++;
++		unsigned int idx = fPromises != NULL ? fPromises->getNextIndexOfObject(fence, 0) : (unsigned int)-1;
++		if (idx != (unsigned int)-1) {
++			fPromises->removeObject(idx);
++		}
++
++		sweet_fb_gpu_done();
++	}
++	fenceWake(fence);
++	OSArray *followers = fence->followers;
++	fence->followers = NULL;
++	for (unsigned int i = 0; followers != NULL && i < followers->getCount(); i++) {
++		signalFence((VivaGPUFence *)followers->getObject(i), error, at);
++	}
++	OSSafeReleaseNULL(followers);
++}
++
++void
++VivaGPUAccelerator::resolvePromise(VivaGPUFence *p, VivaGPUFence *to)
++{
++	if (p == NULL || !p->promise || p->signalled || p == to) {
++		return;
++	}
++	if (to == NULL || to->signalled) {
++		signalFence(p, to != NULL ? to->error : kIOReturnSuccess, mach_absolute_time());
++		kick();
++		return;
++	}
++	if (to->followers == NULL) {
++		to->followers = OSArray::withCapacity(2);
++	}
++	if (to->followers == NULL || !to->followers->setObject(p)) {
++		signalFence(p, kIOReturnSuccess, mach_absolute_time());
++		kick();
++		return;
++	}
++	OSSafeReleaseNULL(p->deps);
++	p->deps = OSArray::withObjects((const OSObject **)&to, 1);
++	fK0jEpoch++;
++}
++
++VivaGPUFence *
++VivaGPUAccelerator::makePromise(VivaGPUVM *vm, uint32_t timeoutMs, SweetSurface **surfaces, uint32_t count)
++{
++	VivaGPUFence *p = VivaGPUFence::create(false);
++	if (p == NULL || (fPromises == NULL && (fPromises = OSArray::withCapacity(8)) == NULL) || !fPromises->setObject(p)) {
++		OSSafeReleaseNULL(p);
++		return NULL;
++	}
++	p->promise = true;
++	p->owner = vm;
++	fK0jEpoch++;
++	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &p->deadline);
++	for (uint32_t i = 0; i < count; i++) {
++		SweetSurface *s = surfaces[i];
++		VivaGPUFence *last = OSDynamicCast(VivaGPUFence, s->gpuFence);
++		if (last != NULL && last->promise && !last->signalled && last->owner == vm) {
++
++			last->retain();
++			OSSafeReleaseNULL(s->gpuPrev);
++			s->gpuPrev = last;
++		} else {
++			OSSafeReleaseNULL(s->gpuPrev);
++			s->gpuPrev = s->gpuFence;
++			s->gpuFence = NULL;
++		}
++		OSSafeReleaseNULL(s->gpuFence);
++		p->retain();
++		s->gpuFence = p;
++		s->gpuJobs++;
++	}
++	fPromisesMade++;
++	if (!fTimerArmed) {
++		fTimerArmed = true;
++		fTimer->setTimeoutMS(TIMER_MS);
++	}
++	return p;
++}
++
++void
++VivaGPUAccelerator::promiseTimeouts(void)
++{
++	uint64_t now = mach_absolute_time();
++	bool kicked = false;
++	for (unsigned int i = 0; fPromises != NULL && i < fPromises->getCount();) {
++		VivaGPUFence *p = (VivaGPUFence *)fPromises->getObject(i);
++		if (p->signalled) {
++			fPromises->removeObject(i);
++			continue;
++		}
++		if (now >= p->deadline) {
++			fPromisesTimedOut++;
++			if (fPromisesTimedOut <= 8) {
++				IOLog("VIVA GPU: surface promise not resolved in time, signalled (readers may see it unfinished)\n");
++			}
++			p->retain();
++			signalFence(p, kIOReturnTimeout, now);
++			p->release();
++			kicked = true;
++			continue;
++		}
++		i++;
++	}
++	if (kicked) {
++		kick();
++	}
++}
++
++bool
++VivaGPUAccelerator::vmHasPromise(VivaGPUVM *vm)
++{
++	for (unsigned int i = 0; vm != NULL && fPromises != NULL && i < fPromises->getCount(); i++) {
++		VivaGPUFence *p = (VivaGPUFence *)fPromises->getObject(i);
++		if (!p->signalled && p->owner == vm) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool
++VivaGPUAccelerator::dependsOnPromiseOf(VivaGPUFence *f, VivaGPUVM *vm, uint32_t *budget)
++{
++	if (f == NULL || f->signalled) {
++		return false;
++	}
++	if (f->promise && f->owner == vm) {
++		return true;
++	}
++	if (f->k0jEpoch == fK0jEpoch && f->k0jVM == vm) {
++		fK0jCached++;
++		return f->k0jDep;
++	}
++	if (*budget == 0) {
++		fK0jCut++;
++		return false;
++	}
++	if (fK0jStack == NULL && (fK0jStack = IONew(K0jFrame, kVivaK0jDepth)) == NULL) {
++		return false;
++	}
++	uint64_t walk = ++fK0jWalk;
++	uint32_t sp = 0;
++	bool dep = false, cut = false;
++	(*budget)--;
++	fK0jVisits++;
++	f->k0jWalk = walk;
++	fK0jStack[0].f = f;
++	fK0jStack[0].next = 0;
++	fK0jStack[0].cond = false;
++	sp = 1;
++	while (sp != 0) {
++		K0jFrame *top = &fK0jStack[sp - 1];
++		VivaGPUFence *n = top->f;
++		if (n->deps == NULL || top->next >= n->deps->getCount()) {
++
++			if (!top->cond) {
++				n->k0jEpoch = fK0jEpoch;
++				n->k0jVM = vm;
++				n->k0jDep = false;
++			}
++			sp--;
++			if (top->cond && sp != 0) {
++				fK0jStack[sp - 1].cond = true;
++			}
++			continue;
++		}
++		VivaGPUFence *d = (VivaGPUFence *)n->deps->getObject(top->next++);
++		if (d == NULL || d->signalled) {
++			continue;
++		}
++		if (d->promise && d->owner == vm) {
++			dep = true;
++			break;
++		}
++		if (d->k0jEpoch == fK0jEpoch && d->k0jVM == vm) {
++			fK0jCached++;
++			if (d->k0jDep) {
++				dep = true;
++				break;
++			}
++			continue;
++		}
++		if (d->k0jWalk == walk) {
++			top->cond = true;
++			continue;
++		}
++		if (*budget == 0 || sp == kVivaK0jDepth) {
++			top->cond = true;
++			cut = true;
++			continue;
++		}
++		(*budget)--;
++		fK0jVisits++;
++		d->k0jWalk = walk;
++		fK0jStack[sp].f = d;
++		fK0jStack[sp].next = 0;
++		fK0jStack[sp].cond = false;
++		sp++;
++	}
++	if (dep) {
++		for (uint32_t i = 0; i < sp; i++) {
++			fK0jStack[i].f->k0jEpoch = fK0jEpoch;
++			fK0jStack[i].f->k0jVM = vm;
++			fK0jStack[i].f->k0jDep = true;
++		}
++	} else if (cut) {
++		fK0jCut++;
++	}
++	return dep;
++}
++
++void
++VivaGPUAccelerator::collectWait(VivaGPUFence *f, VivaGPUVM *vm, OSArray *out, uint32_t depth)
++{
++	if (f == NULL || f->signalled || (f->promise && f->owner == vm)) {
++		return;
++	}
++	if (depth == 0) {
++		fK0jCollect++;
++	} else if (f->k0jCollect == fK0jCollect) {
++		return;
++	}
++	f->k0jCollect = fK0jCollect;
++	uint32_t budget = 512;
++	if (depth >= 16 || !dependsOnPromiseOf(f, vm, &budget)) {
++		if (out->getNextIndexOfObject(f, 0) == (unsigned int)-1) {
++			out->setObject(f);
++		}
++		return;
++	}
++	fPromiseBypass++;
++	for (unsigned int i = 0; f->deps != NULL && i < f->deps->getCount(); i++) {
++		collectWait((VivaGPUFence *)f->deps->getObject(i), vm, out, depth + 1);
++	}
++}
++
++void
++VivaGPUAccelerator::addImplicitDepFor(OSArray *deps, VivaGPUFence *f, VivaGPUFence *self, VivaGPUVM *vm)
++{
++	if (f == NULL || f->signalled) {
++		return;
++	}
++	uint32_t budget = 512;
++	OSArray *list = (vmHasPromise(vm) && dependsOnPromiseOf(f, vm, &budget)) ? OSArray::withCapacity(4) : NULL;
++	if (list == NULL) {
++		addImplicitDep(deps, f, self);
++		return;
++	}
++	collectWait(f, vm, list, 0);
++	for (unsigned int i = 0; i < list->getCount(); i++) {
++		addImplicitDep(deps, (VivaGPUFence *)list->getObject(i), self);
++	}
++	list->release();
++}
++
++VivaGPUFence *
++VivaGPUAccelerator::boWaitFence(VivaGPUBO *bo)
++{
++	VivaGPUFence *first = boBusyFence(bo);
++	if (first == NULL) {
++		return NULL;
++	}
++	if (!vmHasPromise(bo->vm)) {
++		first->retain();
++		return first;
++	}
++	VivaGPUFence *sf0 = NULL;
++	if (bo->kind == kVivaBOSurface && bo->surface != NULL) {
++		sf0 = OSDynamicCast(VivaGPUFence, bo->surface->gpuFence);
++		if (sf0 != NULL && sf0->promise && !sf0->signalled && sf0->owner == bo->vm) {
++			sf0 = OSDynamicCast(VivaGPUFence, bo->surface->gpuPrev);
++		}
++	}
++	uint32_t budget = 512;
++	if (!dependsOnPromiseOf(bo->busy, bo->vm, &budget) && !dependsOnPromiseOf(sf0, bo->vm, &budget)) {
++		first->retain();
++		return first;
++	}
++	OSArray *list = OSArray::withCapacity(4);
++	if (list == NULL) {
++		first->retain();
++		return first;
++	}
++
++	collectWait(bo->busy, bo->vm, list, 0);
++	if (bo->kind == kVivaBOSurface && bo->surface != NULL) {
++		VivaGPUFence *sf = OSDynamicCast(VivaGPUFence, bo->surface->gpuFence);
++		if (sf != NULL && sf->promise && !sf->signalled && sf->owner == bo->vm) {
++			sf = OSDynamicCast(VivaGPUFence, bo->surface->gpuPrev);
++		}
++		collectWait(sf, bo->vm, list, 0);
++	}
++	VivaGPUFence *f = NULL;
++	for (unsigned int i = 0; f == NULL && i < list->getCount(); i++) {
++		VivaGPUFence *c = (VivaGPUFence *)list->getObject(i);
++		if (!c->signalled) {
++			f = c;
++			f->retain();
++		}
++	}
++	list->release();
++	return f;
++}
++
++void
++VivaGPUAccelerator::discardJob(VivaGPUJob *job, IOReturn error)
++{
++	VivaGPUVM *vm = job->vm;
++	if (job->vmPrev != NULL) {
++		job->vmPrev->vmNext = job->vmNext;
++	} else if (vm->jobHead == job) {
++		vm->jobHead = job->vmNext;
++	}
++	if (job->vmNext != NULL) {
++		job->vmNext->vmPrev = job->vmPrev;
++	} else if (vm->jobTail == job) {
++		vm->jobTail = job->vmPrev;
++	}
++	vm->seqUpdate();
++	fK0jEpoch++;
++	signalFence(job->fence, error, mach_absolute_time());
++	OSSafeReleaseNULL(job->deps);
++	OSSafeReleaseNULL(job->bos);
++	OSSafeReleaseNULL(job->fence);
++	OSSafeReleaseNULL(job->vm);
++	IOFreeType(job, VivaGPUJob);
++	fJobsDiscarded++;
++}
++
++void
++VivaGPUAccelerator::abortVM(VivaGPUVM *vm)
++{
++	if (vm == NULL) {
++		return;
++	}
++	fastSync();
++	uint64_t dropped = 0;
++	for (uint32_t slot = 0; slot < 2; slot++) {
++		VivaGPUJob *prev = NULL, *job = fQueue[slot];
++		while (job != NULL) {
++			VivaGPUJob *next = job->next;
++			if (job->vm == vm) {
++				unlinkQueued(slot, job, prev);
++				discardJob(job, kIOReturnAborted);
++				dropped++;
++			} else {
++				prev = job;
++			}
++			job = next;
++		}
++	}
++	if (dropped != 0) {
++		IOLog("VIVA GPU: connection closed with %llu queued jobs: dropped\n", dropped);
++		stateUpdate(mach_absolute_time());
++	}
++	kick();
++	uint64_t deadline;
++	clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++	for (;;) {
++		VivaGPUFence *f = NULL;
++		for (uint32_t slot = 0; slot < 2 && f == NULL; slot++) {
++			if (fRunning[slot] != NULL && fRunning[slot]->vm == vm) {
++				f = fRunning[slot]->fence;
++			}
++		}
++		if (f == NULL) {
++			break;
++		}
++		f->retain();
++		IOReturn r = sleepOn(f, deadline);
++		f->release();
++		if (r != kIOReturnSuccess) {
++			IOLog("VIVA GPU: closed connection's job still running after 1 s (the job timeout handles it)\n");
++			break;
++		}
++		fastSync();
++	}
++}
++
++void
++VivaGPUAccelerator::wakeWaiters(void)
++{
++	if (fGenericWaiters != 0) {
++		fWakeGeneric++;
++		fGate->commandWakeup(&fFenceEvent, false);
++	}
++}
++
++IOReturn
++VivaGPUAccelerator::waitFence(VivaGPUFence *fence, uint64_t deadline)
++{
++	while (!fence->signalled) {
++		IOReturn r = sleepOn(fence, deadline);
++		if (r != kIOReturnSuccess) {
++			return fence->signalled ? kIOReturnSuccess : r;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++VivaGPUAccelerator::getParam(uint32_t param, uint64_t *value)
++{
++	switch (param) {
++	case VGPU_PARAM_GPU_PROD_ID: *value = fGpuId >> 16; break;
++	case VGPU_PARAM_GPU_REVISION: *value = fGpuId & 0xffff; break;
++	case VGPU_PARAM_SHADER_PRESENT: *value = fShaderPresent; break;
++	case VGPU_PARAM_TILER_PRESENT: *value = fTilerPresent; break;
++	case VGPU_PARAM_L2_PRESENT: *value = fL2Present; break;
++	case VGPU_PARAM_STACK_PRESENT: *value = fStackPresent; break;
++	case VGPU_PARAM_AS_PRESENT: *value = fAsPresent; break;
++	case VGPU_PARAM_JS_PRESENT: *value = fJsPresent; break;
++	case VGPU_PARAM_L2_FEATURES: *value = fL2Features; break;
++	case VGPU_PARAM_CORE_FEATURES: *value = fCoreFeatures; break;
++	case VGPU_PARAM_TILER_FEATURES: *value = fTilerFeatures; break;
++	case VGPU_PARAM_MEM_FEATURES: *value = fMemFeatures; break;
++	case VGPU_PARAM_MMU_FEATURES: *value = fMmuFeatures; break;
++	case VGPU_PARAM_THREAD_FEATURES: *value = fThreadFeatures; break;
++	case VGPU_PARAM_MAX_THREADS: *value = fThreadMaxThreads; break;
++	case VGPU_PARAM_THREAD_MAX_WORKGROUP_SZ: *value = fThreadMaxWg; break;
++	case VGPU_PARAM_THREAD_MAX_BARRIER_SZ: *value = fThreadMaxBarrier; break;
++	case VGPU_PARAM_COHERENCY_FEATURES: *value = fCoherencyFeatures; break;
++	case VGPU_PARAM_TEXTURE_FEATURES0: case VGPU_PARAM_TEXTURE_FEATURES1:
++	case VGPU_PARAM_TEXTURE_FEATURES2: case VGPU_PARAM_TEXTURE_FEATURES3:
++		*value = fTextureFeatures[param - VGPU_PARAM_TEXTURE_FEATURES0];
++		break;
++	case VGPU_PARAM_NR_CORE_GROUPS: *value = (uint64_t)__builtin_popcountll(fL2Present); break;
++	case VGPU_PARAM_THREAD_TLS_ALLOC: *value = fThreadTlsAlloc; break;
++	case VGPU_PARAM_AFBC_FEATURES: *value = fAfbcFeatures; break;
++	case VGPU_PARAM_SYSTEM_TIMESTAMP:
++		if (fPowered) {
++			uint32_t hi, lo;
++			do {
++				hi = rd(GPU_TIMESTAMP_HI);
++				lo = rd(GPU_TIMESTAMP_LO);
++			} while (hi != rd(GPU_TIMESTAMP_HI));
++			*value = (uint64_t)hi << 32 | lo;
++		} else {
++			*value = mach_absolute_time();
++		}
++		break;
++	case VGPU_PARAM_SYSTEM_TIMESTAMP_FREQUENCY: *value = gPEClockFrequencyInfo.timebase_frequency_hz; break;
++	case VGPU_PARAM_ALLOWED_JM_CTX_PRIORITIES: *value = 1u << 1; break;
++	case VGPU_PARAM_SELECTED_COHERENCY: *value = VGPU_COHERENCY_NONE; break;
++	default:
++		if (param >= VGPU_PARAM_JS_FEATURES0 && param <= VGPU_PARAM_JS_FEATURES15) {
++			*value = fJsFeatures[param - VGPU_PARAM_JS_FEATURES0];
++			break;
++		}
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnSuccess;
++}
++
++void
++VivaGPUAccelerator::getVersion(struct vgpu_version *v)
++{
++	v->major = VGPU_UAPI_MAJOR;
++	v->minor = VGPU_UAPI_MINOR;
++	v->gpu_id = fGpuId;
++	v->page_size = (uint32_t)page_size;
++	snprintf(v->name, sizeof(v->name), "Mali-G57 MC%u", (unsigned)__builtin_popcountll(fShaderPresent));
++}
++
++void
++VivaGPUAccelerator::selftest(bool fault, char **out, char *end)
++{
++	if (!fPowered) {
++		say(out, end, "selftest: GPU off (gpu on first)\n");
++		return;
++	}
++	if (fSelfVM == NULL && (fSelfVM = VivaGPUVM::create(this)) == NULL) {
++		say(out, end, "selftest: no VM\n");
++		return;
++	}
++	VivaGPUBO *bo = new VivaGPUBO;
++	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut, page_size, page_size);
++	if (bo == NULL || !bo->init() || mem == NULL) {
++		OSSafeReleaseNULL(bo);
++		OSSafeReleaseNULL(mem);
++		say(out, end, "selftest: no memory\n");
++		return;
++	}
++	bo->vm = fSelfVM;
++	fSelfVM->retain();
++	fSelfVM->bos++;
++	bo->kind = kVivaBONormal;
++	bo->flags = VGPU_BO_NOEXEC;
++	bo->memory = mem;
++	bo->cacheMaint = bo->cacheable = true;
++	bo->size = bo->vaSize = page_size;
++	if (!chargeMemory(fSelfVM, page_size)) {
++		bo->vaSize = 0;
++		bo->release();
++		say(out, end, "selftest: over the GPU memory limit\n");
++		return;
++	}
++	bo->va = fSelfVM->allocVA(page_size, page_size);
++	if (bo->va == 0 || !fSelfVM->map(bo->va, mem, 0, page_size, PTE_AP_UNPRIV | PTE_SH_IS | PTE_AF | PTE_NG)) {
++		say(out, end, "selftest: cannot map\n");
++		bo->release();
++		return;
++	}
++	volatile uint32_t *w = (volatile uint32_t *)mem->getBytesNoCopy();
++	uint64_t target = fault ? bo->va + (64ull << 20) : bo->va + 0x200;
++	uint32_t value = 0xc0ffee00u | (uint32_t)(fJobs & 0xff);
++	for (int i = 0; i < 256; i++) {
++		w[i] = 0;
++	}
++	w[4] = (2u << 1) | (1u << 16);
++	w[8] = (uint32_t)target;
++	w[9] = (uint32_t)(target >> 32);
++	w[10] = 6;
++	w[12] = value;
++	__asm__ volatile ("dsb sy" : : : "memory");
++
++	VivaGPUFence *fence = VivaGPUFence::create(false);
++	OSArray *bos = OSArray::withObjects((const OSObject **)&bo, 1);
++	uint64_t t0 = nowMs(), mmu0 = fMmuFaults, resets0 = fResets;
++	IOReturn ret = (fence && bos) ? submit(fSelfVM, bo->va, 0, NULL, bos, fence) : kIOReturnNoMemory;
++	if (ret == kIOReturnSuccess) {
++		uint64_t deadline;
++		clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++		ret = waitFence(fence, deadline);
++	}
++	invalidatePending(fSelfVM, bo);
++	uint32_t got = w[0x200 / 4], exc = w[0];
++	say(out, end, "selftest%s: submit/wait 0x%x after %llu ms, fence %s 0x%x, job status 0x%02x (%s), "
++	    "value 0x%08x (expected 0x%08x), MMU faults +%llu\n", fault ? " fault" : "", ret, nowMs() - t0,
++	    fence && fence->signalled ? "signalled" : "pending", fence ? fence->error : 0, exc & 0xff,
++	    jsStatusName(exc & 0xff), got, fault ? 0 : value, fMmuFaults - mmu0);
++	if (fault) {
++		say(out, end, "selftest fault: %s, %s\n", (fence && fence->signalled && fence->error != kIOReturnSuccess &&
++		    fMmuFaults > mmu0) ? "PASS (fault caught, GPU still alive: run gpu selftest)" : "FAIL",
++		    fResets == resets0 ? "no reset" : "GPU was reset");
++	} else {
++		say(out, end, "selftest: %s\n", got == value ? "PASS" : "FAIL");
++	}
++	if (fence != NULL && !fence->signalled) {
++		resetGPU("selftest timed out");
++	}
++	OSSafeReleaseNULL(bos);
++	OSSafeReleaseNULL(fence);
++	bo->release();
++}
++
++void
++VivaGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
++{
++	__block char *p = out;
++	char *end = out + outLen;
++	out[0] = 0;
++	while (*args == ' ') {
++		args++;
++	}
++	fGate->runActionBlock(^IOReturn {
++		char **o = &p;
++		if (strncmp(args, "mfg", 3) == 0) {
++			mfgDump(o, end);
++		} else if (strncmp(args, "on", 2) == 0) {
++			powerOn(o, end);
++		} else if (strncmp(args, "off", 3) == 0) {
++			powerOff(o, end);
++		} else if (strncmp(args, "selftest", 8) == 0) {
++			selftest(strncmp(args, "selftest fault", 14) == 0, o, end);
++		} else if (strncmp(args, "freq", 4) == 0) {
++			const char *a = args + 4;
++			while (*a == ' ') {
++				a++;
++			}
++			if (*a >= '0' && *a <= '9') {
++				setOpp(oppForMHz((uint32_t)strtoul(a, NULL, 10)), o, end);
++			} else {
++				uint32_t tvg, tvs;
++				oppSels(fOpp, &tvg, &tvs);
++				say(o, end, "OPP %u MHz (clock %u MHz), vgpu %u uV vsram_gpu %u uV, margin %d mV; table (MHz):",
++				    gVivaOpp[fOpp].khz / 1000, gVivaOpp[fClockOpp].khz / 1000, UV(tvg), UV(tvs), fMarginMv);
++				for (uint32_t i = 0; i < OPP_COUNT; i++) {
++					say(o, end, " %u", gVivaOpp[i].khz / 1000);
++				}
++				say(o, end, "\n");
++			}
++		} else if (strncmp(args, "dvfs", 4) == 0) {
++			if (strncmp(args, "dvfs on", 7) == 0) {
++				fDvfs = true;
++			} else if (strncmp(args, "dvfs off", 8) == 0) {
++				fDvfs = false;
++			}
++			say(o, end, "dvfs %s: %u..%u MHz (vivagpufreq..vivagpufreqmax), now %u MHz, load %u%%, %llu up %llu down\n",
++			    fDvfs ? "on" : "off", gVivaOpp[fOpp].khz / 1000, gVivaOpp[MIN(fDvfsFast, fOpp)].khz / 1000,
++			    gVivaOpp[fClockOpp].khz / 1000, fLoadPct, fDvfsUps, fDvfsDowns);
++		} else if (strncmp(args, "lat", 3) == 0) {
++			if (strncmp(args, "lat reset", 9) == 0) {
++				latencyReset();
++				say(o, end, "latency counters reset\n");
++			} else {
++				latencyStats(o, end);
++			}
++		} else if (strncmp(args, "calls", 5) == 0) {
++			if (strncmp(args, "calls reset", 11) == 0) {
++				callReset();
++				say(o, end, "call counters reset\n");
++			} else {
++				callStats(o, end);
++			}
++		} else if (strncmp(args, "clocks", 6) == 0) {
++			clocksDump(o, end);
++		} else if (strncmp(args, "kv", 2) == 0) {
++
++			uint32_t cur = fPowered ? fClockOpp : fOpp, tvg, tvs;
++			oppSels(cur, &tvg, &tvs);
++			uint64_t busy = fBusyTotal, bns;
++			if (fBusyStart != 0) {
++				busy += mach_absolute_time() - fBusyStart;
++			}
++			absolutetime_to_nanoseconds(busy, &bns);
++			say(o, end, "powered=%d\nmode=%d\ngpu_id=0x%08x\nmhz=%u\nopp_min_mhz=%u\nopp_max_mhz=%u\ndvfs=%d\n",
++			    fPowered ? 1 : 0, fMode, fGpuId, gVivaOpp[cur].khz / 1000, gVivaOpp[fOpp].khz / 1000,
++			    gVivaOpp[MIN(fDvfsFast, fOpp)].khz / 1000, fDvfs ? 1 : 0);
++			say(o, end, "load_pct=%u\ndvfs_ups=%llu\ndvfs_downs=%llu\ndvfs_boosts=%llu\njobs=%llu\nrunning=%d\n"
++			    "queued=%d\n", fLoadPct, fDvfsUps, fDvfsDowns, fDvfsBoosts, fJobs,
++			    (fRunning[0] != NULL) + (fRunning[1] != NULL), (fQueue[0] != NULL) + (fQueue[1] != NULL));
++			say(o, end, "job_faults=%llu\nmmu_faults=%llu\ngpu_faults=%llu\ntimeouts=%llu\nresets=%llu\nheap_grows=%llu\n",
++			    fJobFaults, fMmuFaults, fGpuFaults, fTimeouts, fResets, fHeapGrows);
++			{
++				int bon = 0;
++				uint64_t bstarts = 0, bms = 0, bsig = 0;
++				viva_cpufreq_boost_stats(&bon, &bstarts, &bms, &bsig);
++				say(o, end, "cpu_boost=%d\ncpu_boosts=%llu\ncpu_boost_ms=%llu\ncpu_boost_signals=%llu\n", bon, bstarts,
++				    bms, bsig);
++			}
++			say(o, end, "mem_kib=%lld\nmem_peak_kib=%lld\nmem_limit_mib=%lld\nmem_proc_mib=%lld\nmem_refusals=%llu\n"
++			    "busy_ns=%llu\nvgpu_mv=%u\nvsram_mv=%u\n", fMemory >> 10, fMemPeak >> 10, fMemLimit >> 20,
++			    fProcLimit >> 20, fMemRefused, bns, UV(tvg) / 1000, UV(tvs) / 1000);
++			for (VivaGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
++				bool seen = false;
++				for (VivaGPUVM *w = fVMs; w != v; w = w->nextVM) {
++					seen = seen || w->pid == v->pid;
++				}
++				if (seen) {
++					continue;
++				}
++				int64_t bytes = 0, imported = 0;
++				uint32_t bos = 0;
++				for (VivaGPUVM *w = v; w != NULL; w = w->nextVM) {
++					if (w->pid == v->pid) {
++						bytes += w->bytes;
++						imported += w->imported;
++						bos += w->bos;
++					}
++				}
++				say(o, end, "proc.%d.name=%s\nproc.%d.kib=%lld\nproc.%d.bos=%u\nproc.%d.imported_kib=%lld\n", v->pid,
++				    v->proc, v->pid, bytes >> 10, v->pid, bos, v->pid, imported >> 10);
++			}
++		} else if (strncmp(args, "fastkick", 8) == 0) {
++			if (strncmp(args, "fastkick on", 11) == 0) {
++				fFastKick = true;
++				kick();
++			} else if (strncmp(args, "fastkick off", 12) == 0) {
++				fFastKick = false;
++				fastSync();
++			}
++			say(o, end, "fast kick %s\n", fFastKick ? "on" : "off");
++		} else if (strncmp(args, "probe", 5) == 0) {
++			probeDump(o, end);
++		} else if (strncmp(args, "publish", 7) == 0) {
++			if (!fPowered) {
++				say(o, end, "GPU off: gpu on first\n");
++			} else if (!fPublished) {
++				fPublished = true;
++				registerService();
++				say(o, end, "accelerator published (IOAcceleratorES, MetalPluginName VivaMTLDriver)\n");
++			} else {
++				say(o, end, "already published\n");
++			}
++		} else if (strncmp(args, "regs", 4) == 0) {
++			if (!fPowered) {
++				say(o, end, "GPU off: registers not readable\n");
++				return kIOReturnSuccess;
++			}
++			say(o, end, "id 0x%08x status 0x%08x irq raw 0x%08x | job raw 0x%08x | mmu raw 0x%08x\n", rd(GPU_ID),
++			    rd(GPU_STATUS), rd(GPU_IRQ_RAWSTAT), rd(JOB_INT_RAWSTAT), rd(MMU_INT_RAWSTAT));
++			say(o, end, "ready: l2 0x%x shader 0x%x tiler 0x%x stack 0x%x | trans: shader 0x%x l2 0x%x\n",
++			    rd(GPU_L2_READY_LO), rd(GPU_SHADER_READY_LO), rd(GPU_TILER_READY_LO), rd(GPU_STACK_READY_LO),
++			    rd(GPU_SHADER_PWRTRANS_LO), rd(GPU_L2_PWRTRANS_LO));
++			say(o, end, "features: l2 0x%08x core 0x%08x tiler 0x%08x mem 0x%08x mmu 0x%08x thread 0x%08x "
++			    "max threads %u tls %u\n", fL2Features, fCoreFeatures, fTilerFeatures, fMemFeatures,
++			    fMmuFeatures, fThreadFeatures, fThreadMaxThreads, fThreadTlsAlloc);
++			for (uint32_t js = 0; js < 3; js++) {
++				say(o, end, "js%u: features 0x%08x status 0x%02x head 0x%08x%08x config 0x%08x\n", js,
++				    fJsFeatures[js], rd(JS_BASE(js) + JS_STATUS), rd(JS_BASE(js) + JS_HEAD_HI),
++				    rd(JS_BASE(js) + JS_HEAD_LO), rd(JS_BASE(js) + JS_CONFIG));
++			}
++			for (uint32_t as = 0; as < fASCount; as++) {
++				if (fAS[as] != NULL || rd(AS_BASE(as) + AS_FAULTSTATUS) != 0) {
++					say(o, end, "as%u: %s transtab 0x%08x%08x transcfg 0x%08x status 0x%x fault 0x%08x at "
++					    "0x%08x%08x\n", as, fAS[as] ? "bound" : "free", rd(AS_BASE(as) + AS_TRANSTAB_HI),
++					    rd(AS_BASE(as) + AS_TRANSTAB_LO), rd(AS_BASE(as) + AS_TRANSCFG_LO),
++					    rd(AS_BASE(as) + AS_STATUS), rd(AS_BASE(as) + AS_FAULTSTATUS),
++					    rd(AS_BASE(as) + AS_FAULTADDRESS_HI), rd(AS_BASE(as) + AS_FAULTADDRESS_LO));
++				}
++			}
++		} else {
++			say(o, end, "gpu: %s, mode %d%s, id 0x%08x, OPP %u MHz\n", fPowered ? "on" : "off", fMode,
++			    fPublished ? ", published" : "", fGpuId, gVivaOpp[fPowered ? fClockOpp : fOpp].khz / 1000);
++			say(o, end, "jobs %llu (running %d/%d, queued %d/%d), job faults %llu, MMU faults %llu (%llu without "
++			    "reset%s), heap grows %llu, GPU faults %llu, timeouts %llu, resets %llu\n", fJobs, fRunning[0] != NULL,
++			    fRunning[1] != NULL, fQueue[0] != NULL, fQueue[1] != NULL, fJobFaults, fMmuFaults, fFaultsNoReset,
++			    fWatchFragment ? ", watching fragment jobs" : "", fHeapGrows, fGpuFaults, fTimeouts, fResets);
++			memoryDump(o, end);
++			cacheStats(o, end);
++			say(o, end, "dvfs %s (%u..%u MHz, load %u%%, %llu up %llu down, %llu display boosts%s), flush reduction "
++			    "%s\n", fDvfs ? "on" : "off", gVivaOpp[fOpp].khz / 1000, gVivaOpp[MIN(fDvfsFast, fOpp)].khz / 1000,
++			    fLoadPct, fDvfsUps, fDvfsDowns, fDvfsBoosts, fDvfsBoost ? "" : ", vivagpuboost=0",
++			    fFlushReduce ? "on" : "off");
++			latencyStats(o, end);
++			say(o, end, "usage: gpu [status|mfg|on|off|regs|freq [MHz]|dvfs [on|off]|lat [reset]|calls [reset]|clocks|"
++			    "fastkick [on|off]|selftest [fault]|probe|publish]\n");
++		}
++		return kIOReturnSuccess;
++	});
++}
++
++bool
++viva_gpu_surface_idle(SweetSurface *surface, uint64_t *jobs)
++{
++	VivaGPUAccelerator *gpu = gVivaGPU;
++	if (gpu == NULL || surface == NULL || gpu->gate() == NULL) {
++		if (jobs != NULL) {
++			*jobs = 0;
++		}
++		return true;
++	}
++	__block bool idle = true;
++	__block uint64_t n = 0;
++	gpu->gate()->runActionBlock(^IOReturn {
++		idle = VivaGPUAccelerator::surfaceIdle(surface, &n);
++		return kIOReturnSuccess;
++	});
++	if (jobs != NULL) {
++		*jobs = n;
++	}
++	return idle;
++}
++
++IOReturn
++viva_gpu_surface_wait(SweetSurface *surface, uint32_t timeoutMs)
++{
++	VivaGPUAccelerator *gpu = gVivaGPU;
++	if (gpu == NULL || surface == NULL || gpu->gate() == NULL) {
++		return kIOReturnSuccess;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
++	return gpu->gate()->runActionBlock(^IOReturn {
++		while (!VivaGPUAccelerator::surfaceIdle(surface, NULL)) {
++			VivaGPUFence *f = OSDynamicCast(VivaGPUFence, surface->gpuFence);
++			f->retain();
++			IOReturn r = gpu->sleepOn(f, deadline);
++			f->release();
++			if (r != kIOReturnSuccess) {
++				return VivaGPUAccelerator::surfaceIdle(surface, NULL) ? kIOReturnSuccess : r;
++			}
++		}
++		return kIOReturnSuccess;
++	});
++}
++
++extern "C" void
++viva_gpu_set_dvfs_cap(uint32_t mhz)
++{
++	gVivaGPUCapMHz = mhz;
++}
++
++extern "C" void
++viva_gpu_link(const char *args, char *out, size_t outLen)
++{
++	if (gVivaGPU == NULL) {
++		while (*args == ' ') {
++			args++;
++		}
++		snprintf(out, outLen, strncmp(args, "kv", 2) == 0 ? "powered=0\nmode=0\n" :
++		    "gpu: driver not running (boot-arg vivagpu=1 or 2)\n");
++		return;
++	}
++	gVivaGPU->linkCommand(args, out, outLen);
++}
++#endif
+diff --git a/iokit/Kernel/arm/VivaGPU.h b/iokit/Kernel/arm/VivaGPU.h
+new file mode 100644
+index 0000000..db6d58d
+--- /dev/null
++++ b/iokit/Kernel/arm/VivaGPU.h
+@@ -0,0 +1,492 @@
++// SPDX-License-Identifier: MIT
++#ifndef _IOKIT_ARM_VIVAGPU_H
++#define _IOKIT_ARM_VIVAGPU_H
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOCommandGate.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include <IOKit/IOFilterInterruptEventSource.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOLocks.h>
++
++#include "viva_gpu_uapi.h"
++
++
++enum { kVivaCacheClean, kVivaCacheFlush };
++enum { kVivaK0jDepth = 512 };
++
++uint64_t viva_gpu_monotonic_ns(void);
++void cacheBuffer(IOBufferMemoryDescriptor *md, uint64_t offset, uint64_t len, int op);
++class VivaGPUAccelerator;
++class VivaGPUBO;
++class VivaGPUVM;
++class SweetSurface;
++
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++class VivaGPUFence : public OSObject {
++	OSDeclareDefaultStructors(VivaGPUFence);
++public:
++	static VivaGPUFence *create(bool signalled);
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	bool     signalled;
++	IOReturn error;
++	uint64_t signalAt;
++	uint32_t waiters;
++
++	bool       promise;
++	VivaGPUVM *owner;
++	uint64_t   deadline;
++	OSArray   *followers;
++
++	OSArray   *deps;
++
++	uint64_t   k0jEpoch;
++	VivaGPUVM *k0jVM;
++	bool       k0jDep;
++	uint64_t   k0jWalk;
++	uint64_t   k0jCollect;
++};
++
++struct VivaGPUJob;
++
++class VivaGPUVM : public OSObject {
++	OSDeclareDefaultStructors(VivaGPUVM);
++public:
++	static VivaGPUVM *create(VivaGPUAccelerator *gpu);
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++
++	uint64_t allocVA(uint64_t size, uint64_t align);
++	void freeVA(uint64_t va);
++
++	bool map(uint64_t va, IOMemoryDescriptor *md, uint64_t offset, uint64_t size, uint64_t pte);
++	void unmap(uint64_t va, uint64_t size);
++
++	static uint64_t leafAttrs(bool exec);
++
++	void describe(uint64_t addr, char *buf, size_t len);
++
++	VivaGPUAccelerator *gpu;
++	uint64_t  rootPA;
++	int       asSlot;
++	uint32_t  running;
++	uint64_t  lastUse;
++	uint32_t  faults;
++	bool      asFaulted;
++
++	int        pid;
++	char       proc[20];
++	int64_t    bytes;
++	int64_t    imported;
++	uint32_t   bos;
++	VivaGPUVM *nextVM;
++
++	uint64_t   seqNext, seqDone;
++	VivaGPUJob *jobHead, *jobTail;
++	IOBufferMemoryDescriptor *completionMD;
++	struct vgpu_completion   *completion;
++	void       seqUpdate(void);
++
++	void invAdd(VivaGPUBO *bo);
++	void invRemove(VivaGPUBO *bo);
++	VivaGPUBO **inv;
++	uint32_t    invCount, invCap;
++
++private:
++	uint64_t *tableFor(uint64_t va, bool create);
++	uint64_t *tableKVA(uint64_t pa);
++	uint64_t  newTable(void);
++	OSArray  *fPool;
++	uint64_t  fFreePA;
++	uint32_t  fFreeLeft;
++	enum { kPoolMax = 640 };
++	uint64_t  fPoolPA[kPoolMax];
++	uint8_t  *fPoolKVA[kPoolMax];
++	uint32_t  fPoolCount;
++	struct Range { uint64_t start, end; };
++	Range    *fRanges;
++	uint32_t  fRangeCount, fRangeCap;
++	struct Freed { uint64_t start, end, ms; };
++	enum { kFreedMax = 64 };
++	Freed     fFreed[kFreedMax];
++	uint32_t  fFreedNext;
++};
++
++enum VivaGPUBOKind { kVivaBONormal, kVivaBOHeap, kVivaBOSurface, kVivaBOUser };
++
++class VivaGPUBO : public OSObject {
++	OSDeclareDefaultStructors(VivaGPUBO);
++public:
++	virtual bool init(void) APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++
++	bool growHeap(uint64_t va);
++
++	uint64_t cacheOp(uint64_t offset, uint64_t len, int op);
++
++	VivaGPUVM          *vm;
++	VivaGPUBOKind       kind;
++	IOMemoryDescriptor *memory;
++	uint64_t            memOffset;
++	uint64_t            gpuOffset;
++	uint64_t            va, vaSize;
++	uint64_t            size;
++	uint32_t            flags, madv;
++	bool                cacheMaint;
++	bool                lazySurface;
++	bool                cacheable;
++	bool                prepared;
++	bool                invPending;
++	VivaGPUFence       *busy;
++	IOBufferMemoryDescriptor **chunks;
++	uint32_t            chunkCount;
++	SweetSurface       *surface;
++	IOMemoryMap        *kmap;
++};
++
++struct VivaGPUJob;
++
++class VivaGPUAccelerator : public IOAcceleratorES {
++	OSDeclareDefaultStructors(VivaGPUAccelerator);
++	friend class VivaGPUVM;
++	friend class VivaGPUBO;
++	friend class VivaGPUUserClient;
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++
++	IOCommandGate *gate(void) { return fGate; }
++
++	void linkCommand(const char *args, char *out, size_t outLen);
++
++	IOReturn submit(VivaGPUVM *vm, uint64_t jc, uint32_t requirements, OSArray *deps, OSArray *bos,
++	    VivaGPUFence *fence, uint64_t *seqOut = NULL);
++
++	void signalFence(VivaGPUFence *fence, IOReturn error, uint64_t at);
++
++	void resolvePromise(VivaGPUFence *p, VivaGPUFence *to);
++	VivaGPUFence *makePromise(VivaGPUVM *vm, uint32_t timeoutMs, SweetSurface **surfaces, uint32_t count);
++
++	IOReturn waitFence(VivaGPUFence *fence, uint64_t deadline);
++
++	static bool boIdle(VivaGPUBO *bo);
++
++	static VivaGPUFence *boBusyFence(VivaGPUBO *bo);
++
++	VivaGPUFence *boWaitFence(VivaGPUBO *bo);
++
++	void abortVM(VivaGPUVM *vm);
++
++	void kickNow(void) { kick(); }
++
++	static bool surfaceIdle(SweetSurface *surface, uint64_t *jobs);
++
++	void invalidatePending(VivaGPUVM *vm, VivaGPUBO *only);
++	bool lazyInvalidate(void) const { return fLazy; }
++	bool writeCombined(void) const { return fWC; }
++	uint32_t paBits(void) const { return fPaBits; }
++
++	IOReturn sleepOn(VivaGPUFence *fence, uint64_t deadline);
++	IOReturn sleepUntil(uint64_t deadline);
++
++	void fenceWake(VivaGPUFence *fence);
++
++	void wakeWaiters(void);
++	bool powered(void) const { return fPowered; }
++	IOReturn getParam(uint32_t param, uint64_t *value);
++	void getVersion(struct vgpu_version *v);
++
++	void probeNote(const char *proc, uint32_t type, uint32_t selector, uint32_t inSize, uint32_t outSize);
++	void propertyRead(const char *key, bool found);
++	void vmFlush(VivaGPUVM *vm, uint64_t va, uint64_t size);
++	void vmDestroyed(VivaGPUVM *vm);
++	VivaGPUBO *findHeapBO(VivaGPUVM *vm, uint64_t va);
++	void heapAdd(VivaGPUBO *bo);
++	void heapRemove(VivaGPUBO *bo);
++
++	bool chargeMemory(VivaGPUVM *vm, int64_t bytes);
++	void vmLink(VivaGPUVM *vm);
++
++	void callDone(uint32_t selector, uint64_t abs, bool trap);
++	void gateWaited(uint32_t selector, uint64_t abs);
++
++private:
++
++	bool mfgOn(char **out, char *end);
++	void mfgOff(char **out, char *end);
++	void mfgDump(char **out, char *end);
++	IOReturn pmicRead(uint32_t addr, uint32_t *value);
++	IOReturn pmicWriteRegulator(uint32_t addr, uint32_t mask, uint32_t value);
++	bool regulatorSet(uint32_t enAddr, uint32_t voselAddr, uint32_t sel);
++	bool mtcmosOn(uint32_t idx, char **out, char *end);
++	bool mtcmosOff(uint32_t idx, char **out, char *end);
++	void mfgRefClock(bool on);
++	bool mfgSelectPll(bool pll);
++	void mfgClock(uint32_t opp, char **out, char *end);
++	void oppSels(uint32_t opp, uint32_t *vgpuSel, uint32_t *vsramSel);
++	void railsRead(uint32_t *vgEn, uint32_t *vg, uint32_t *vsEn, uint32_t *vs);
++	bool railsTo(uint32_t vgpuSel, uint32_t vsramSel);
++	IOReturn setOpp(uint32_t opp, char **out, char *end);
++	void protRelease(int from = 3);
++
++	bool maliInit(char **out, char *end);
++	bool softReset(void);
++	void applyHwQuirks(void);
++	void cleanInvCaches(void);
++	bool powerCores(void);
++	void readFeatures(void);
++	IOReturn powerOn(char **out, char *end);
++	void powerOff(char **out, char *end);
++
++	bool asWait(int as);
++	void asCommand(int as, uint32_t cmd);
++	void asLock(int as, uint64_t va, uint64_t size);
++	void asProgram(int as, VivaGPUVM *vm);
++	void asDisable(int as);
++	bool asBind(VivaGPUVM *vm);
++
++	void addImplicitDep(OSArray *deps, VivaGPUFence *f, VivaGPUFence *self);
++
++	bool vmHasPromise(VivaGPUVM *vm);
++	bool dependsOnPromiseOf(VivaGPUFence *f, VivaGPUVM *vm, uint32_t *budget);
++	void collectWait(VivaGPUFence *f, VivaGPUVM *vm, OSArray *out, uint32_t depth);
++	void addImplicitDepFor(OSArray *deps, VivaGPUFence *f, VivaGPUFence *self, VivaGPUVM *vm);
++	void discardJob(VivaGPUJob *job, IOReturn error);
++	void unlinkQueued(uint32_t slot, VivaGPUJob *job, VivaGPUJob *prev);
++	VivaGPUJob *nextStartable(uint32_t slot, bool forArm);
++	void kick(void);
++	void startJob(uint32_t slot, VivaGPUJob *job);
++	void jsWrite(uint32_t slot, VivaGPUJob *job, uint32_t config);
++	uint32_t jsConfig(VivaGPUJob *job);
++	void jobStarted(uint32_t slot, VivaGPUJob *job, uint64_t at, bool fromFilter);
++	void completeJob(uint32_t slot, IOReturn error, uint32_t status, uint64_t at = 0);
++	void failAll(IOReturn error);
++	void resetGPU(const char *why);
++	static void gpuInterrupt(OSObject *owner, IOInterruptEventSource *src, int count);
++	static void mmuInterrupt(OSObject *owner, IOInterruptEventSource *src, int count);
++	static void jobInterrupt(OSObject *owner, IOInterruptEventSource *src, int count);
++	static bool jobFilter(OSObject *owner, IOFilterInterruptEventSource *src);
++	bool jobFilterRun(void);
++
++	void fastSync(void);
++	void fastArm(void);
++	void fastLive(bool live);
++
++	enum { kStateBusy, kStateWaiting, kStateIdle, kStateCount };
++	void stateUpdate(uint64_t at);
++	void latencyStats(char **out, char *end);
++	void latencyReset(void);
++	static void jobTimer(OSObject *owner, IOTimerEventSource *src);
++	static void dvfsTimer(OSObject *owner, IOTimerEventSource *src);
++	static void bootTimer(OSObject *owner, IOTimerEventSource *src);
++	void bootPowerAndPublish(void);
++	void dvfsSample(void);
++	void selftest(bool fault, char **out, char *end);
++
++	inline uint32_t rd(uint32_t off) { return *(volatile uint32_t *)(fMali + off); }
++	inline void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fMali + off) = v; }
++
++	IOWorkLoop             *fWorkLoop;
++	IOCommandGate          *fGate;
++	IOInterruptEventSource *fIrq[3];
++	IOTimerEventSource     *fTimer;
++	IOTimerEventSource     *fDvfsTimer;
++	IOTimerEventSource     *fBootTimer;
++	uint32_t                fBootTries;
++	IOMemoryMap            *fMaps[6];
++	vm_offset_t             fMali, fMfgcfg, fSpm, fTopck, fApmixed, fInfra;
++	IOMemoryMap            *fPwrapMap;
++	vm_offset_t             fPwrap;
++	IOLock                 *fPwrapLock;
++	bool                    fRefClkOn;
++	uint32_t                fPaBits;
++	int                     fMode;
++	uint32_t                fOpp;
++	uint32_t                fClockOpp;
++	int                     fMarginMv;
++	bool                    fPowered, fPublished, fAcpDone, fTimerArmed;
++	char                    fFenceEvent;
++
++	uint32_t fGpuId, fL2Features, fCoreFeatures, fTilerFeatures, fMemFeatures, fMmuFeatures;
++	uint32_t fTilerConfig;
++	uint32_t fAsPresent, fJsPresent, fThreadMaxThreads, fThreadMaxWg, fThreadMaxBarrier, fThreadFeatures;
++	uint32_t fThreadTlsAlloc, fCoherencyFeatures, fAfbcFeatures, fTextureFeatures[4], fJsFeatures[16];
++	uint64_t fShaderPresent, fTilerPresent, fL2Present, fStackPresent;
++
++	VivaGPUVM *fAS[16];
++	uint32_t   fASCount;
++	uint64_t   fLRU;
++
++	VivaGPUJob *fQueue[2], *fQueueTail[2], *fRunning[2];
++	uint64_t    fStopDeadline[2];
++	VivaGPUBO **fHeapList;
++	uint32_t    fHeapCount, fHeapCap;
++	int64_t     fMemory;
++	int64_t     fMemPeak, fMemLimit, fProcLimit;
++	uint64_t    fMemRefused;
++	VivaGPUVM  *fVMs;
++	void memoryDump(char **out, char *end);
++	VivaGPUVM  *fSelfVM;
++
++	uint64_t fJobs, fJobFaults, fMmuFaults, fGpuFaults, fResets, fTimeouts, fHeapGrows;
++
++	int      fCacheMode;
++	uint64_t fSubmits, fSubmitNs, fSubmitCacheNs, fSubmitCacheBytes, fDoneCacheNs, fDoneCacheBytes;
++
++	bool     fLazy, fWC;
++
++	bool     fFlushReduce;
++
++	bool     fDvfs, fDvfsArmed;
++	uint32_t fDvfsFast, fLoadPct;
++	uint64_t fBusyStart, fBusyNs, fWindowStart, fDvfsUpMs, fDvfsUps, fDvfsDowns;
++	uint64_t fBusyTotal;
++	bool     fDvfsBoost;
++	uint32_t fDvfsSeenWaits;
++	uint64_t fDvfsBoosts;
++	uint64_t fImplicitDeps, fLazyListed, fLazyBytes, fLazyNs, fLazyWaits, fLazyOverflows;
++	void cacheStats(char **out, char *end);
++public:
++	int cacheMode(void) const { return fCacheMode; }
++
++	void boMapped(VivaGPUBO *bo);
++private:
++	uint64_t fFaultsNoReset;
++	bool     fWatchFragment;
++
++	struct FastArm {
++		VivaGPUJob *job;
++		uint32_t    wait;
++		uint32_t    config;
++		bool        started;
++		uint64_t    startAt;
++	};
++	IOSimpleLock *fFastLock;
++	FastArm       fArm[2];
++	uint32_t      fIrqDone;
++	uint64_t      fIrqAt[2];
++	bool          fFastKick, fFastOn;
++
++	uint64_t fStatSince, fStateSince, fStateNs[kStateCount];
++	uint32_t fState;
++	uint64_t fLatN[3], fLatSum[3], fLatMax[3];
++	uint64_t fExecN, fExecSum, fIrqN, fIrqSum, fIrqMax, fFastStarts, fFastArmed;
++
++	OSArray *fPromises;
++	uint64_t fPromisesMade, fPromisesTimedOut;
++	uint64_t fPromiseBypass, fQueueBypass, fJobsDiscarded;
++	uint32_t fArmWait;
++	uint64_t fK0jEpoch;
++	uint64_t fK0jVisits, fK0jCached;
++	uint64_t fK0jWalk, fK0jCut, fK0jCollect;
++	struct K0jFrame {
++		VivaGPUFence *f;
++		uint32_t      next;
++		bool          cond;
++	} *fK0jStack;
++	void promiseTimeouts(void);
++	uint32_t fGenericWaiters;
++	uint64_t fWakeFence, fWakeGeneric, fSleeps, fSleepsSpurious;
++
++	struct CallStat { uint64_t n, trapN, sum, max, gateN, gateSum, gateMax; };
++	CallStat fCalls[VGPU_SEL_COUNT];
++	IOSimpleLock *fCallLock;
++	void callStats(char **out, char *end);
++	void callReset(void);
++
++	void clocksDump(char **out, char *end);
++
++	IOLock *fProbeLock;
++	int     fProbeMode;
++	struct ProbeEntry { char proc[20]; uint32_t type, selector, count, inSize, outSize; };
++	enum { kProbeMax = 64, kPropMax = 64 };
++	ProbeEntry fProbe[kProbeMax];
++	uint32_t   fProbeCount, fProbeDropped;
++	struct PropEntry { char proc[20]; char key[44]; uint32_t count; bool found; };
++	PropEntry  fProps[kPropMax];
++	uint32_t   fPropCount, fPropDropped;
++	void probeDump(char **out, char *end);
++};
++
++class VivaGPUProbeClient : public IOUserClient {
++	OSDeclareDefaultStructors(VivaGPUProbeClient);
++public:
++	virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	virtual IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn connectClient(IOUserClient *client) APPLE_KEXT_OVERRIDE;
++
++private:
++	void note(const char *what, uint32_t selector, uint32_t inSize, uint32_t outSize, const char *detail);
++	VivaGPUAccelerator *fGPU;
++	uint32_t            fType;
++	int                 fPid;
++	char                fProc[20];
++	uint32_t            fLogged;
++};
++
++class VivaGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(VivaGPUUserClient);
++public:
++	virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	virtual IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++
++	IOReturn trapCall(void *selector, void *uaddr, void *, void *, void *, void *);
++
++private:
++	IOReturn dispatch(uint32_t selector, void *arg);
++
++	IOReturn gated(uint32_t selector, IOReturn (^block)(void));
++	IOReturn createBO(struct vgpu_create_bo *a);
++	IOReturn submit(struct vgpu_submit *a);
++	IOReturn submitBatch(struct vgpu_submit_batch *a);
++	IOReturn surfacePromise(struct vgpu_surface_promise *a);
++
++	IOReturn submitGated(struct vgpu_submit *a, const uint32_t *syncs, const uint32_t *handles);
++
++	void syncobjSet(uint32_t handle, VivaGPUFence *f);
++	IOReturn syncobjWait(struct vgpu_syncobj_wait *a);
++	IOReturn importSurface(struct vgpu_import_iosurface *a);
++	IOReturn importUser(struct vgpu_import_userptr *a);
++	IOReturn syncBO(struct vgpu_sync_bo *a);
++	uint32_t addBO(VivaGPUBO *bo);
++	VivaGPUBO *bo(uint32_t handle);
++	bool syncobjValid(uint32_t handle);
++	void closeAll(void);
++
++	VivaGPUAccelerator *fGPU;
++	task_t              fTask;
++	VivaGPUVM          *fVM;
++	VivaGPUBO         **fBOs;
++	uint32_t            fBOCap;
++	struct Syncobj { bool used; VivaGPUFence *fence; };
++	Syncobj            *fSyncobjs;
++	uint32_t            fSyncCap;
++	bool                fClosed;
++};
++
++#endif
+diff --git a/iokit/Kernel/arm/VivaGPUUserClient.cpp b/iokit/Kernel/arm/VivaGPUUserClient.cpp
+new file mode 100644
+index 0000000..56fc4f9
+--- /dev/null
++++ b/iokit/Kernel/arm/VivaGPUUserClient.cpp
+@@ -0,0 +1,990 @@
++// SPDX-License-Identifier: MIT
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOSubMemoryDescriptor.h>
++#include <IOKit/system.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++
++#include "VivaGPU.h"
++#include "SweetSurface.h"
++
++#ifndef MIN
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++#endif
++
++#define MAX_BOS_PER_SUBMIT      8192
++#define MAX_SYNCS               256
++#define MAX_SYNC_OPS            256
++#define MAX_BO_SIZE             (1024ull << 20)
++#define EXEC_MAX                (16ull << 20)
++#define HEAP_ALIGN              (2ull << 20)
++
++OSDefineMetaClassAndStructors(VivaGPUUserClient, IOUserClient);
++
++static uint64_t
++deadlineFor(int64_t timeoutNs, bool *expired)
++{
++	uint64_t now = viva_gpu_monotonic_ns();
++	*expired = false;
++	if (timeoutNs < 0 || (uint64_t)timeoutNs >= now + 365ull * 24 * 3600 * NSEC_PER_SEC) {
++		return 0;
++	}
++	if ((uint64_t)timeoutNs <= now) {
++		*expired = true;
++		return 0;
++	}
++	uint64_t rel;
++	nanoseconds_to_absolutetime((uint64_t)timeoutNs - now, &rel);
++	return mach_absolute_time() + rel;
++}
++
++static IOReturn
++copyinArray(uint64_t uaddr, uint32_t count, uint32_t max, size_t elem, void **out, size_t *outSize)
++{
++	*out = NULL;
++	*outSize = 0;
++	if (count == 0) {
++		return kIOReturnSuccess;
++	}
++	if (count > max || uaddr == 0) {
++		return kIOReturnBadArgument;
++	}
++	size_t size = (size_t)count * elem;
++	void *buf = IOMallocData(size);
++	if (buf == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (copyin((user_addr_t)uaddr, buf, size) != 0) {
++		IOFreeData(buf, size);
++		return kIOReturnBadArgument;
++	}
++	*out = buf;
++	*outSize = size;
++	return kIOReturnSuccess;
++}
++
++bool
++VivaGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fBOCap = 256;
++	fBOs = IONewZero(VivaGPUBO *, fBOCap);
++	fSyncCap = 64;
++	fSyncobjs = IONewZero(Syncobj, fSyncCap);
++	return fBOs != NULL && fSyncobjs != NULL;
++}
++
++bool
++VivaGPUUserClient::start(IOService *provider)
++{
++	fGPU = OSDynamicCast(VivaGPUAccelerator, provider);
++	if (fGPU == NULL || !IOUserClient::start(provider)) {
++		return false;
++	}
++	fGPU->gate()->runActionBlock(^IOReturn {
++		fVM = VivaGPUVM::create(fGPU);
++		return kIOReturnSuccess;
++	});
++	return fVM != NULL;
++}
++
++void
++VivaGPUUserClient::closeAll(void)
++{
++	if (fGPU == NULL) {
++		return;
++	}
++	fGPU->gate()->runActionBlock(^IOReturn {
++		fGPU->abortVM(fVM);
++		for (uint32_t h = 1; h < fBOCap; h++) {
++			OSSafeReleaseNULL(fBOs[h]);
++		}
++		for (uint32_t h = 1; h < fSyncCap; h++) {
++			syncobjSet(h, NULL);
++			fSyncobjs[h].used = false;
++		}
++		OSSafeReleaseNULL(fVM);
++		fGPU->wakeWaiters();
++		return kIOReturnSuccess;
++	});
++}
++
++IOReturn
++VivaGPUUserClient::clientClose(void)
++{
++	if (!fClosed) {
++		fClosed = true;
++		closeAll();
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++VivaGPUUserClient::free(void)
++{
++	if (!fClosed) {
++		fClosed = true;
++		closeAll();
++	}
++	if (fBOs != NULL) {
++		IODelete(fBOs, VivaGPUBO *, fBOCap);
++	}
++	if (fSyncobjs != NULL) {
++		IODelete(fSyncobjs, Syncobj, fSyncCap);
++	}
++	IOUserClient::free();
++}
++
++VivaGPUBO *
++VivaGPUUserClient::bo(uint32_t handle)
++{
++	return (handle > 0 && handle < fBOCap) ? fBOs[handle] : NULL;
++}
++
++uint32_t
++VivaGPUUserClient::addBO(VivaGPUBO *b)
++{
++	uint32_t h;
++	for (h = 1; h < fBOCap && fBOs[h] != NULL; h++) {
++	}
++	if (h == fBOCap) {
++		if (fBOCap >= 65536) {
++			return 0;
++		}
++		VivaGPUBO **bigger = IONewZero(VivaGPUBO *, fBOCap * 2);
++		if (bigger == NULL) {
++			return 0;
++		}
++		bcopy(fBOs, bigger, fBOCap * sizeof(*bigger));
++		IODelete(fBOs, VivaGPUBO *, fBOCap);
++		fBOs = bigger;
++		fBOCap *= 2;
++	}
++	fBOs[h] = b;
++	return h;
++}
++
++bool
++VivaGPUUserClient::syncobjValid(uint32_t handle)
++{
++	return handle > 0 && handle < fSyncCap && fSyncobjs[handle].used;
++}
++
++void
++VivaGPUUserClient::syncobjSet(uint32_t handle, VivaGPUFence *f)
++{
++	VivaGPUFence *old = fSyncobjs[handle].fence;
++	fSyncobjs[handle].fence = f;
++	if (old != NULL && old != f) {
++		fGPU->resolvePromise(old, f);
++		fGPU->fenceWake(old);
++	}
++	fGPU->wakeWaiters();
++	OSSafeReleaseNULL(old);
++}
++
++IOReturn
++VivaGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatchTable, __unused OSObject *target, __unused void *reference)
++{
++	uint64_t buf[16] = { 0 };
++	if (selector >= VGPU_SEL_COUNT || fClosed) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t size = vgpu_selector_size[selector];
++	if (size > sizeof(buf) || args->structureInputSize != size || args->structureInput == NULL) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t t0 = mach_absolute_time();
++	bcopy(args->structureInput, buf, size);
++	IOReturn ret = dispatch(selector, buf);
++	if (args->structureOutput != NULL && args->structureOutputSize >= size) {
++		bcopy(buf, args->structureOutput, size);
++		args->structureOutputSize = size;
++	}
++	fGPU->callDone(selector, mach_absolute_time() - t0, false);
++	return ret;
++}
++
++static IOExternalTrap vgpu_traps[] = {
++	[VGPU_TRAP_CALL] = { NULL, (IOTrap) & VivaGPUUserClient::trapCall },
++};
++
++IOExternalTrap *
++VivaGPUUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++{
++	if (index >= sizeof(vgpu_traps) / sizeof(vgpu_traps[0])) {
++		return NULL;
++	}
++	*targetP = this;
++	return &vgpu_traps[index];
++}
++
++IOReturn
++VivaGPUUserClient::trapCall(void *selectorArg, void *uaddr, void *, void *, void *, void *)
++{
++	uint64_t buf[16] = { 0 };
++	uint32_t selector = (uint32_t)(uintptr_t)selectorArg;
++	if ((uintptr_t)selectorArg >= VGPU_SEL_COUNT || fClosed || uaddr == NULL) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t size = vgpu_selector_size[selector];
++	if (size > sizeof(buf)) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t t0 = mach_absolute_time();
++	if (copyin((user_addr_t)(uintptr_t)uaddr, buf, size) != 0) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = dispatch(selector, buf);
++	if (copyout(buf, (user_addr_t)(uintptr_t)uaddr, size) != 0 && ret == kIOReturnSuccess) {
++		ret = kIOReturnBadArgument;
++	}
++	fGPU->callDone(selector, mach_absolute_time() - t0, true);
++	return ret;
++}
++
++IOReturn
++VivaGPUUserClient::gated(uint32_t selector, IOReturn (^block)(void))
++{
++	uint64_t t0 = mach_absolute_time();
++	return fGPU->gate()->runActionBlock(^IOReturn {
++		fGPU->gateWaited(selector, mach_absolute_time() - t0);
++		return block();
++	});
++}
++
++IOReturn
++VivaGPUUserClient::dispatch(uint32_t selector, void *arg)
++{
++	switch (selector) {
++	case VGPU_SEL_GET_VERSION:
++		fGPU->getVersion((struct vgpu_version *)arg);
++		return kIOReturnSuccess;
++	case VGPU_SEL_GET_PARAM: {
++		struct vgpu_get_param *a = (struct vgpu_get_param *)arg;
++		return fGPU->getParam(a->param, &a->value);
++	}
++	case VGPU_SEL_CREATE_BO:
++		return createBO((struct vgpu_create_bo *)arg);
++	case VGPU_SEL_SUBMIT:
++		return submit((struct vgpu_submit *)arg);
++	case VGPU_SEL_SUBMIT_BATCH:
++		return submitBatch((struct vgpu_submit_batch *)arg);
++	case VGPU_SEL_SURFACE_PROMISE:
++		return surfacePromise((struct vgpu_surface_promise *)arg);
++	case VGPU_SEL_SYNCOBJ_WAIT:
++		return syncobjWait((struct vgpu_syncobj_wait *)arg);
++	case VGPU_SEL_IMPORT_IOSURFACE:
++		return importSurface((struct vgpu_import_iosurface *)arg);
++	case VGPU_SEL_IMPORT_USERPTR:
++		return importUser((struct vgpu_import_userptr *)arg);
++	case VGPU_SEL_SYNC_BO:
++		return syncBO((struct vgpu_sync_bo *)arg);
++	case VGPU_SEL_JM_CTX_CREATE:
++		((struct vgpu_jm_ctx *)arg)->handle = 1;
++		return kIOReturnSuccess;
++	case VGPU_SEL_JM_CTX_DESTROY:
++		return kIOReturnSuccess;
++	case VGPU_SEL_SYNCOBJ_RESET:
++	case VGPU_SEL_SYNCOBJ_SIGNAL: {
++		struct vgpu_syncobj_array *a = (struct vgpu_syncobj_array *)arg;
++		uint32_t *handles = NULL;
++		size_t hsize = 0;
++		IOReturn ret = copyinArray(a->handles, a->count_handles, MAX_SYNCS, sizeof(uint32_t), (void **)&handles,
++		    &hsize);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		bool signal = selector == VGPU_SEL_SYNCOBJ_SIGNAL;
++		ret = gated(selector, ^IOReturn {
++			for (uint32_t i = 0; i < a->count_handles; i++) {
++				if (!syncobjValid(handles[i])) {
++					return kIOReturnBadArgument;
++				}
++			}
++			for (uint32_t i = 0; i < a->count_handles; i++) {
++				syncobjSet(handles[i], signal ? VivaGPUFence::create(true) : NULL);
++			}
++			fGPU->wakeWaiters();
++			return kIOReturnSuccess;
++		});
++		if (handles != NULL) {
++			IOFreeData(handles, hsize);
++		}
++		return ret;
++	}
++	default:
++		break;
++	}
++
++	return gated(selector, ^IOReturn {
++		switch (selector) {
++		case VGPU_SEL_MMAP_BO: {
++			struct vgpu_mmap_bo *a = (struct vgpu_mmap_bo *)arg;
++			VivaGPUBO *b = bo(a->handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			a->offset = a->handle;
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_GET_BO_OFFSET: {
++			struct vgpu_get_bo_offset *a = (struct vgpu_get_bo_offset *)arg;
++			VivaGPUBO *b = bo(a->handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			a->offset = b->va + b->gpuOffset;
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_GEM_CLOSE: {
++			struct vgpu_gem_close *a = (struct vgpu_gem_close *)arg;
++			VivaGPUBO *b = bo(a->handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			fBOs[a->handle] = NULL;
++			b->release();
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_WAIT_BO: {
++			struct vgpu_wait_bo *a = (struct vgpu_wait_bo *)arg;
++			VivaGPUBO *b = bo(a->handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			bool expired;
++			uint64_t deadline = deadlineFor(a->timeout_ns, &expired);
++			b->retain();
++			IOReturn ret = kIOReturnSuccess;
++			VivaGPUFence *f;
++
++			while ((f = fGPU->boWaitFence(b)) != NULL) {
++				if (expired) {
++					f->release();
++					ret = kIOReturnBusy;
++					break;
++				}
++				IOReturn r = fGPU->sleepOn(f, deadline);
++				f->release();
++				if (r == kIOReturnTimeout) {
++					expired = true;
++				} else if (r != kIOReturnSuccess) {
++					ret = r;
++					break;
++				}
++			}
++			if (ret == kIOReturnSuccess) {
++				fGPU->invalidatePending(b->vm, b);
++			}
++			b->release();
++			return ret;
++		}
++		case VGPU_SEL_MADVISE: {
++			struct vgpu_madvise *a = (struct vgpu_madvise *)arg;
++			VivaGPUBO *b = bo(a->handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			if (a->madv > VGPU_MADV_DONTNEED) {
++				return kIOReturnBadArgument;
++			}
++			b->madv = a->madv;
++			a->retained = 1;
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_SYNCOBJ_CREATE: {
++			struct vgpu_syncobj_create *a = (struct vgpu_syncobj_create *)arg;
++			uint32_t h;
++			for (h = 1; h < fSyncCap && fSyncobjs[h].used; h++) {
++			}
++			if (h == fSyncCap) {
++				if (fSyncCap >= 65536) {
++					return kIOReturnNoResources;
++				}
++				Syncobj *bigger = IONewZero(Syncobj, fSyncCap * 2);
++				if (bigger == NULL) {
++					return kIOReturnNoMemory;
++				}
++				bcopy(fSyncobjs, bigger, fSyncCap * sizeof(Syncobj));
++				IODelete(fSyncobjs, Syncobj, fSyncCap);
++				fSyncobjs = bigger;
++				fSyncCap *= 2;
++			}
++			fSyncobjs[h].used = true;
++			fSyncobjs[h].fence = (a->flags & VGPU_SYNCOBJ_CREATE_SIGNALED) ? VivaGPUFence::create(true) : NULL;
++			a->handle = h;
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_SYNCOBJ_DESTROY: {
++			struct vgpu_syncobj_destroy *a = (struct vgpu_syncobj_destroy *)arg;
++			if (!syncobjValid(a->handle)) {
++				return kIOReturnBadArgument;
++			}
++			syncobjSet(a->handle, NULL);
++			fSyncobjs[a->handle].used = false;
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_SYNCOBJ_TRANSFER: {
++			struct vgpu_syncobj_transfer *a = (struct vgpu_syncobj_transfer *)arg;
++			if (!syncobjValid(a->src) || !syncobjValid(a->dst)) {
++				return kIOReturnBadArgument;
++			}
++			VivaGPUFence *f = fSyncobjs[a->src].fence;
++			if (f != NULL) {
++				f->retain();
++			}
++			syncobjSet(a->dst, f);
++			return kIOReturnSuccess;
++		}
++		case VGPU_SEL_QUERY_BO_INFO: {
++			struct vgpu_query_bo_info *a = (struct vgpu_query_bo_info *)arg;
++			VivaGPUBO *b = bo(a->handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			a->create_flags = b->flags;
++			a->extra_flags = (b->kind == kVivaBOSurface || b->kind == kVivaBOUser) ? VGPU_BO_IS_IMPORTED : 0;
++			return kIOReturnSuccess;
++		}
++		default:
++			return kIOReturnBadArgument;
++		}
++	});
++}
++
++IOReturn
++VivaGPUUserClient::createBO(struct vgpu_create_bo *a)
++{
++	uint64_t size = round_page((uint64_t)a->size);
++	uint32_t flags = a->flags;
++	if (size == 0 || size > MAX_BO_SIZE || (flags & ~(VGPU_BO_NOEXEC | VGPU_BO_HEAP | VGPU_BO_WB_MMAP)) ||
++	    ((flags & VGPU_BO_HEAP) && !(flags & VGPU_BO_NOEXEC))) {
++		return kIOReturnBadArgument;
++	}
++	bool exec = !(flags & VGPU_BO_NOEXEC), heap = (flags & VGPU_BO_HEAP) != 0;
++	uint64_t align = page_size;
++	if (exec) {
++		if (size > EXEC_MAX) {
++			return kIOReturnBadArgument;
++		}
++		while (align < size) {
++			align <<= 1;
++		}
++	} else if (size >= HEAP_ALIGN || heap) {
++		align = HEAP_ALIGN;
++	}
++	if (heap) {
++		size = (size + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1);
++	}
++
++	return gated(VGPU_SEL_CREATE_BO, ^IOReturn {
++		if (fVM == NULL) {
++			return kIOReturnNotOpen;
++		}
++		VivaGPUBO *b = new VivaGPUBO;
++		if (b == NULL || !b->init()) {
++			OSSafeReleaseNULL(b);
++			return kIOReturnNoMemory;
++		}
++		b->vm = fVM;
++		fVM->retain();
++		fVM->bos++;
++		b->flags = flags;
++		b->size = b->vaSize = size;
++		if (heap) {
++			b->kind = kVivaBOHeap;
++			b->chunkCount = (uint32_t)(size / HEAP_ALIGN);
++			b->chunks = IONewZero(IOBufferMemoryDescriptor *, b->chunkCount);
++			if (b->chunks == NULL) {
++				b->release();
++				return kIOReturnNoMemory;
++			}
++		} else {
++			b->kind = kVivaBONormal;
++			if (!fGPU->chargeMemory(fVM, (int64_t)size)) {
++				b->vaSize = 0;
++				b->release();
++				return kIOReturnNoMemory;
++			}
++
++			bool wc = fGPU->writeCombined() && !(flags & VGPU_BO_WB_MMAP);
++			IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared | (wc ? kIOMapWriteCombineCache : 0), size, page_size);
++			if (mem == NULL) {
++				fGPU->chargeMemory(fVM, -(int64_t)size);
++				b->vaSize = 0;
++				b->release();
++				return kIOReturnNoMemory;
++			}
++			b->memory = mem;
++			if (!wc) {
++
++				b->cacheable = true;
++				b->cacheMaint = fGPU->cacheMode() == 0;
++				cacheBuffer(mem, 0, size, kVivaCacheFlush);
++			}
++		}
++		b->va = fVM->allocVA(size, align);
++		if (b->va == 0) {
++			b->release();
++			return kIOReturnNoSpace;
++		}
++		if (heap) {
++			fGPU->heapAdd(b);
++		} else if (!fVM->map(b->va, b->memory, 0, size, VivaGPUVM::leafAttrs(exec))) {
++			b->release();
++			return kIOReturnNoMemory;
++		}
++		uint32_t h = addBO(b);
++		if (h == 0) {
++			b->release();
++			return kIOReturnNoResources;
++		}
++		a->handle = h;
++		a->offset = b->va;
++		return kIOReturnSuccess;
++	});
++}
++
++IOReturn
++VivaGPUUserClient::submitGated(struct vgpu_submit *a, const uint32_t *syncs, const uint32_t *handles)
++{
++	if (fVM == NULL) {
++		return kIOReturnNotOpen;
++	}
++	if (a->jc == 0 || a->jc < VGPU_VA_START || a->jc >= VGPU_VA_END) {
++		return kIOReturnBadArgument;
++	}
++	if (a->out_sync != 0 && !syncobjValid(a->out_sync)) {
++		return kIOReturnNotFound;
++	}
++	OSArray *deps = OSArray::withCapacity(a->in_sync_count ? a->in_sync_count : 1);
++	OSArray *bos = OSArray::withCapacity(a->bo_handle_count ? a->bo_handle_count : 1);
++	VivaGPUFence *fence = VivaGPUFence::create(false);
++	IOReturn r = (deps && bos && fence) ? kIOReturnSuccess : kIOReturnNoMemory;
++	for (uint32_t i = 0; r == kIOReturnSuccess && i < a->in_sync_count; i++) {
++		if (!syncobjValid(syncs[i])) {
++			r = kIOReturnNotFound;
++		} else if (fSyncobjs[syncs[i]].fence != NULL && !fSyncobjs[syncs[i]].fence->signalled) {
++			deps->setObject(fSyncobjs[syncs[i]].fence);
++		}
++	}
++	for (uint32_t i = 0; r == kIOReturnSuccess && i < a->bo_handle_count; i++) {
++		VivaGPUBO *b = bo(handles[i]);
++		if (b == NULL) {
++			r = kIOReturnNotFound;
++		} else {
++			bos->setObject(b);
++		}
++	}
++
++	for (uint32_t h = 1; r == kIOReturnSuccess && fGPU->cacheMode() == 2 && h < fBOCap; h++) {
++		VivaGPUBO *b = fBOs[h];
++		if (b != NULL && (b->cacheMaint || b->lazySurface) && bos->getNextIndexOfObject(b, 0) == (unsigned int)-1) {
++			bos->setObject(b);
++		}
++	}
++	uint64_t seq = 0;
++	if (r == kIOReturnSuccess) {
++		r = fGPU->submit(fVM, a->jc, a->requirements, deps, bos, fence, &seq);
++	}
++	if (r == kIOReturnSuccess) {
++		a->seq = (uint32_t)seq;
++		if (a->out_sync != 0) {
++
++			fence->retain();
++			syncobjSet(a->out_sync, fence);
++		}
++	}
++	OSSafeReleaseNULL(deps);
++	OSSafeReleaseNULL(bos);
++	OSSafeReleaseNULL(fence);
++	return r;
++}
++
++IOReturn
++VivaGPUUserClient::submit(struct vgpu_submit *a)
++{
++	uint32_t *syncs = NULL, *handles = NULL;
++	size_t ssize = 0, hsize = 0;
++	IOReturn ret = copyinArray(a->in_syncs, a->in_sync_count, MAX_SYNCS, sizeof(uint32_t), (void **)&syncs, &ssize);
++	if (ret == kIOReturnSuccess) {
++		ret = copyinArray(a->bo_handles, a->bo_handle_count, MAX_BOS_PER_SUBMIT, sizeof(uint32_t),
++		    (void **)&handles, &hsize);
++	}
++	if (ret == kIOReturnSuccess) {
++		ret = gated(VGPU_SEL_SUBMIT, ^IOReturn {
++			return submitGated(a, syncs, handles);
++		});
++	}
++	if (syncs != NULL) {
++		IOFreeData(syncs, ssize);
++	}
++	if (handles != NULL) {
++		IOFreeData(handles, hsize);
++	}
++	return ret;
++}
++
++#define MAX_BATCH 64
++IOReturn
++VivaGPUUserClient::submitBatch(struct vgpu_submit_batch *a)
++{
++	a->done = 0;
++	if (a->count == 0) {
++		return kIOReturnSuccess;
++	}
++	if (a->count > MAX_BATCH || a->stride != sizeof(struct vgpu_submit) || a->submits == 0) {
++		return kIOReturnBadArgument;
++	}
++	struct vgpu_submit *subs = NULL;
++	size_t subSize = 0;
++	IOReturn ret = copyinArray(a->submits, a->count, MAX_BATCH, sizeof(*subs), (void **)&subs, &subSize);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint32_t *syncs[MAX_BATCH] = { NULL }, *handles[MAX_BATCH] = { NULL };
++	size_t ssize[MAX_BATCH] = { 0 }, hsize[MAX_BATCH] = { 0 };
++	for (uint32_t i = 0; ret == kIOReturnSuccess && i < a->count; i++) {
++		ret = copyinArray(subs[i].in_syncs, subs[i].in_sync_count, MAX_SYNCS, sizeof(uint32_t), (void **)&syncs[i],
++		    &ssize[i]);
++		if (ret == kIOReturnSuccess) {
++			ret = copyinArray(subs[i].bo_handles, subs[i].bo_handle_count, MAX_BOS_PER_SUBMIT, sizeof(uint32_t),
++			    (void **)&handles[i], &hsize[i]);
++		}
++	}
++	__block uint32_t done = 0;
++	if (ret == kIOReturnSuccess) {
++		uint32_t *const *s = syncs, *const *h = handles;
++		ret = gated(VGPU_SEL_SUBMIT_BATCH, ^IOReturn {
++			for (uint32_t i = 0; i < a->count; i++) {
++				IOReturn r = submitGated(&subs[i], s[i], h[i]);
++				if (r != kIOReturnSuccess) {
++					return r;
++				}
++				done++;
++			}
++			return kIOReturnSuccess;
++		});
++	}
++	a->done = done;
++	if (done != 0 && copyout(subs, (user_addr_t)a->submits, done * sizeof(*subs)) != 0 && ret == kIOReturnSuccess) {
++		ret = kIOReturnBadArgument;
++	}
++	for (uint32_t i = 0; i < a->count; i++) {
++		if (syncs[i] != NULL) {
++			IOFreeData(syncs[i], ssize[i]);
++		}
++		if (handles[i] != NULL) {
++			IOFreeData(handles[i], hsize[i]);
++		}
++	}
++	IOFreeData(subs, subSize);
++	return ret;
++}
++
++#define MAX_PROMISE_SURFACES 16
++IOReturn
++VivaGPUUserClient::surfacePromise(struct vgpu_surface_promise *a)
++{
++	uint32_t *ids = NULL;
++	size_t isize = 0;
++	if (a->count == 0) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = copyinArray(a->surface_ids, a->count, MAX_PROMISE_SURFACES, sizeof(uint32_t), (void **)&ids, &isize);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	SweetSurface *surfaces[MAX_PROMISE_SURFACES] = { NULL };
++	for (uint32_t i = 0; ret == kIOReturnSuccess && i < a->count; i++) {
++		surfaces[i] = sweet_surface_copy(ids[i]);
++		if (surfaces[i] == NULL) {
++			ret = kIOReturnNotFound;
++		}
++	}
++	uint32_t timeoutMs = a->timeout_ms == 0 ? 1000 : MIN(a->timeout_ms, 5000u);
++	if (ret == kIOReturnSuccess) {
++		SweetSurface **list = surfaces;
++		ret = gated(VGPU_SEL_SURFACE_PROMISE, ^IOReturn {
++			if (fVM == NULL) {
++				return kIOReturnNotOpen;
++			}
++			if (!syncobjValid(a->syncobj)) {
++				return kIOReturnNotFound;
++			}
++			VivaGPUFence *p = fGPU->makePromise(fVM, timeoutMs, list, a->count);
++			if (p == NULL) {
++				return kIOReturnNoMemory;
++			}
++			syncobjSet(a->syncobj, p);
++			return kIOReturnSuccess;
++		});
++	}
++	for (uint32_t i = 0; i < a->count; i++) {
++		OSSafeReleaseNULL(surfaces[i]);
++	}
++	IOFreeData(ids, isize);
++	return ret;
++}
++
++IOReturn
++VivaGPUUserClient::syncobjWait(struct vgpu_syncobj_wait *a)
++{
++	uint32_t *handles = NULL;
++	size_t hsize = 0;
++	if (a->count_handles == 0) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = copyinArray(a->handles, a->count_handles, MAX_SYNCS, sizeof(uint32_t), (void **)&handles, &hsize);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	ret = gated(VGPU_SEL_SYNCOBJ_WAIT, ^IOReturn {
++		bool expired;
++		uint64_t deadline = deadlineFor(a->timeout_nsec, &expired);
++		bool all = (a->flags & VGPU_SYNCOBJ_WAIT_ALL) != 0;
++		for (;;) {
++			uint32_t signalled = 0, first = UINT32_MAX;
++			VivaGPUFence *sleepFence = NULL;
++			bool generic = false;
++			for (uint32_t i = 0; i < a->count_handles; i++) {
++				if (!syncobjValid(handles[i])) {
++					return kIOReturnBadArgument;
++				}
++				VivaGPUFence *f = fSyncobjs[handles[i]].fence;
++				if (f == NULL) {
++					generic = true;
++					continue;
++				}
++				if (f->signalled) {
++					signalled++;
++					first = MIN(first, i);
++				} else if (sleepFence == NULL) {
++					sleepFence = f;
++				}
++			}
++			if (all ? signalled == a->count_handles : signalled > 0) {
++				a->first_signaled = first == UINT32_MAX ? 0 : first;
++				fGPU->invalidatePending(fVM, NULL);
++				return kIOReturnSuccess;
++			}
++			if (expired) {
++				return kIOReturnTimeout;
++			}
++
++			IOReturn r;
++			if (sleepFence != NULL && !generic && (all || a->count_handles == 1)) {
++				sleepFence->retain();
++				r = fGPU->sleepOn(sleepFence, deadline);
++				sleepFence->release();
++			} else {
++				r = fGPU->sleepUntil(deadline);
++			}
++			if (r == kIOReturnTimeout) {
++				expired = true;
++			} else if (r != kIOReturnSuccess) {
++				return r;
++			}
++		}
++	});
++	IOFreeData(handles, hsize);
++	return ret;
++}
++
++IOReturn
++VivaGPUUserClient::importSurface(struct vgpu_import_iosurface *a)
++{
++	SweetSurface *s = sweet_surface_copy(a->surface_id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	uint32_t planes = s->planeCount;
++	if (s->memory == NULL || (planes == 0 ? a->plane != 0 : (a->plane >= planes || planes > SWEET_SURFACE_MAX_PLANES))) {
++		s->release();
++		return kIOReturnBadArgument;
++	}
++	uint64_t planeOff = planes ? s->planes[a->plane].offset : s->offset;
++	uint64_t total = s->memory->getLength();
++	if (planeOff >= total) {
++		s->release();
++		return kIOReturnBadArgument;
++	}
++	uint64_t mapStart = planeOff & ~(uint64_t)(page_size - 1);
++	uint64_t mapSize = round_page(total - mapStart);
++
++	IOReturn ret = gated(VGPU_SEL_IMPORT_IOSURFACE, ^IOReturn {
++		if (fVM == NULL) {
++			return kIOReturnNotOpen;
++		}
++		VivaGPUBO *b = new VivaGPUBO;
++		if (b == NULL || !b->init()) {
++			OSSafeReleaseNULL(b);
++			return kIOReturnNoMemory;
++		}
++		b->vm = fVM;
++		fVM->retain();
++		fVM->bos++;
++		b->kind = kVivaBOSurface;
++		b->surface = s;
++		s->retain();
++		b->memory = s->memory;
++		b->memory->retain();
++		b->prepared = b->memory->prepare() == kIOReturnSuccess;
++		b->memOffset = mapStart;
++		b->size = b->vaSize = mapSize;
++		fVM->imported += (int64_t)mapSize;
++		b->cacheable = OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL &&
++		    s->mapCache != kIOMapWriteCombineCache && s->mapCache != kIOMapInhibitCache;
++		b->cacheMaint = b->cacheable && fGPU->cacheMode() == 0;
++		b->lazySurface = b->cacheable && !b->cacheMaint;
++		b->va = fVM->allocVA(mapSize, mapSize >= HEAP_ALIGN ? HEAP_ALIGN : page_size);
++		b->gpuOffset = planeOff - mapStart;
++		if (!b->prepared || b->va == 0 || !fVM->map(b->va, b->memory, mapStart, mapSize, VivaGPUVM::leafAttrs(false))) {
++			b->release();
++			return kIOReturnNoMemory;
++		}
++		uint32_t h = addBO(b);
++		if (h == 0) {
++			b->release();
++			return kIOReturnNoResources;
++		}
++		a->handle = h;
++		a->offset = b->va + b->gpuOffset;
++		a->size = total - planeOff;
++		a->bytes_per_row = planes ? s->planes[a->plane].bytesPerRow : s->bytesPerRow;
++		a->pixel_format = s->pixelFormat;
++		a->width = planes ? s->planes[a->plane].width : s->width;
++		a->height = planes ? s->planes[a->plane].height : s->height;
++		return kIOReturnSuccess;
++	});
++	s->release();
++	return ret;
++}
++
++IOReturn
++VivaGPUUserClient::importUser(struct vgpu_import_userptr *a)
++{
++	if (a->addr == 0 || a->size == 0 || a->size > MAX_BO_SIZE || (a->addr & (page_size - 1)) ||
++	    (a->size & (page_size - 1))) {
++		return kIOReturnBadArgument;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(a->addr, a->size, kIODirectionInOut, fTask);
++	if (md == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOReturn ret = md->prepare();
++	if (ret != kIOReturnSuccess) {
++		md->release();
++		return ret;
++	}
++	ret = gated(VGPU_SEL_IMPORT_USERPTR, ^IOReturn {
++		if (fVM == NULL) {
++			return kIOReturnNotOpen;
++		}
++		VivaGPUBO *b = new VivaGPUBO;
++		if (b == NULL || !b->init()) {
++			OSSafeReleaseNULL(b);
++			return kIOReturnNoMemory;
++		}
++		b->vm = fVM;
++		fVM->retain();
++		fVM->bos++;
++		b->kind = kVivaBOUser;
++		b->memory = md;
++		md->retain();
++		b->prepared = true;
++		b->cacheable = true;
++		b->size = b->vaSize = a->size;
++		fVM->imported += (int64_t)a->size;
++		b->cacheMaint = true;
++		b->va = fVM->allocVA(a->size, a->size >= HEAP_ALIGN ? HEAP_ALIGN : page_size);
++		uint32_t h = 0;
++		if (b->va == 0 || !fVM->map(b->va, md, 0, a->size, VivaGPUVM::leafAttrs(false)) || (h = addBO(b)) == 0) {
++			b->prepared = false;
++			b->release();
++			return kIOReturnNoMemory;
++		}
++		a->handle = h;
++		a->offset = b->va;
++		return kIOReturnSuccess;
++	});
++	if (ret != kIOReturnSuccess) {
++		md->complete();
++	}
++	md->release();
++	return ret;
++}
++
++IOReturn
++VivaGPUUserClient::syncBO(struct vgpu_sync_bo *a)
++{
++	struct vgpu_bo_sync_op *ops = NULL;
++	size_t osize = 0;
++	IOReturn ret = copyinArray(a->ops, a->op_count, MAX_SYNC_OPS, sizeof(*ops), (void **)&ops, &osize);
++	if (ret != kIOReturnSuccess || ops == NULL) {
++		return ret;
++	}
++	ret = gated(VGPU_SEL_SYNC_BO, ^IOReturn {
++		for (uint32_t i = 0; i < a->op_count; i++) {
++			VivaGPUBO *b = bo(ops[i].handle);
++			if (b == NULL) {
++				return kIOReturnNotFound;
++			}
++			if (ops[i].type > VGPU_SYNC_CPU_CACHE_FLUSH_INVALIDATE) {
++				return kIOReturnBadArgument;
++			}
++			if (b->cacheable) {
++				b->cacheOp(ops[i].offset, ops[i].size,
++				    ops[i].type == VGPU_SYNC_CPU_CACHE_FLUSH_INVALIDATE ? kVivaCacheFlush : kVivaCacheClean);
++			}
++		}
++		return kIOReturnSuccess;
++	});
++	IOFreeData(ops, osize);
++	return ret;
++}
++
++IOReturn
++VivaGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	return fGPU->gate()->runActionBlock(^IOReturn {
++		if (type == VGPU_MAP_COMPLETION) {
++
++			if (fVM == NULL || fVM->completionMD == NULL) {
++				return kIOReturnNotOpen;
++			}
++			fVM->completionMD->retain();
++			*options = kIOMapReadOnly;
++			*memory = fVM->completionMD;
++			return kIOReturnSuccess;
++		}
++		VivaGPUBO *b = bo(type);
++		if (b == NULL || b->memory == NULL || b->kind == kVivaBOHeap) {
++			return kIOReturnBadArgument;
++		}
++		fGPU->boMapped(b);
++		IOMemoryDescriptor *md = b->memory;
++		if (b->memOffset != 0) {
++			md = IOSubMemoryDescriptor::withSubRange(b->memory, b->memOffset, b->vaSize, kIODirectionInOut);
++			if (md == NULL) {
++				return kIOReturnNoMemory;
++			}
++		} else {
++			md->retain();
++		}
++		*options = 0;
++		*memory = md;
++		return kIOReturnSuccess;
++	});
++}
++#endif
+diff --git a/iokit/Kernel/arm/viva_gpu_uapi.h b/iokit/Kernel/arm/viva_gpu_uapi.h
+new file mode 100644
+index 0000000..a059892
+--- /dev/null
++++ b/iokit/Kernel/arm/viva_gpu_uapi.h
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++
++#define VGPU_SERVICE_CLASS   "VivaGPUAccelerator"
++#define VGPU_CLIENT_TYPE     0x76677075u
++#define VGPU_UAPI_MAJOR      1
++#define VGPU_UAPI_MINOR      2
++#define VGPU_TRAP_CALL       0
++#define VGPU_MAP_COMPLETION  0x10000u
++
++#define VGPU_VA_START 0x2000000ull
++#define VGPU_VA_END   (1ull << 32)
++
++enum vgpu_selector {
++    VGPU_SEL_GET_VERSION = 0,
++    VGPU_SEL_GET_PARAM,
++    VGPU_SEL_CREATE_BO,
++    VGPU_SEL_MMAP_BO,
++    VGPU_SEL_GET_BO_OFFSET,
++    VGPU_SEL_GEM_CLOSE,
++    VGPU_SEL_SUBMIT,
++    VGPU_SEL_WAIT_BO,
++    VGPU_SEL_MADVISE,
++    VGPU_SEL_SYNCOBJ_CREATE,
++    VGPU_SEL_SYNCOBJ_DESTROY,
++    VGPU_SEL_SYNCOBJ_WAIT,
++    VGPU_SEL_SYNCOBJ_RESET,
++    VGPU_SEL_SYNCOBJ_SIGNAL,
++    VGPU_SEL_IMPORT_IOSURFACE,
++    VGPU_SEL_SYNC_BO,
++    VGPU_SEL_QUERY_BO_INFO,
++    VGPU_SEL_JM_CTX_CREATE,
++    VGPU_SEL_JM_CTX_DESTROY,
++    VGPU_SEL_SYNCOBJ_TRANSFER,
++
++    VGPU_SEL_IMPORT_USERPTR,
++    VGPU_SEL_SUBMIT_BATCH,
++    VGPU_SEL_SURFACE_PROMISE,
++    VGPU_SEL_COUNT
++};
++
++struct vgpu_version {
++    uint32_t major, minor;
++    uint32_t gpu_id;
++    uint32_t page_size;
++    char name[32];
++};
++
++enum vgpu_param {
++    VGPU_PARAM_GPU_PROD_ID = 0, VGPU_PARAM_GPU_REVISION, VGPU_PARAM_SHADER_PRESENT, VGPU_PARAM_TILER_PRESENT,
++    VGPU_PARAM_L2_PRESENT, VGPU_PARAM_STACK_PRESENT, VGPU_PARAM_AS_PRESENT, VGPU_PARAM_JS_PRESENT,
++    VGPU_PARAM_L2_FEATURES, VGPU_PARAM_CORE_FEATURES, VGPU_PARAM_TILER_FEATURES, VGPU_PARAM_MEM_FEATURES,
++    VGPU_PARAM_MMU_FEATURES, VGPU_PARAM_THREAD_FEATURES, VGPU_PARAM_MAX_THREADS, VGPU_PARAM_THREAD_MAX_WORKGROUP_SZ,
++    VGPU_PARAM_THREAD_MAX_BARRIER_SZ, VGPU_PARAM_COHERENCY_FEATURES,
++    VGPU_PARAM_TEXTURE_FEATURES0, VGPU_PARAM_TEXTURE_FEATURES1, VGPU_PARAM_TEXTURE_FEATURES2,
++    VGPU_PARAM_TEXTURE_FEATURES3,
++    VGPU_PARAM_JS_FEATURES0,  VGPU_PARAM_JS_FEATURES15 = VGPU_PARAM_JS_FEATURES0 + 15,
++    VGPU_PARAM_NR_CORE_GROUPS, VGPU_PARAM_THREAD_TLS_ALLOC, VGPU_PARAM_AFBC_FEATURES,
++    VGPU_PARAM_SYSTEM_TIMESTAMP, VGPU_PARAM_SYSTEM_TIMESTAMP_FREQUENCY,
++    VGPU_PARAM_ALLOWED_JM_CTX_PRIORITIES, VGPU_PARAM_SELECTED_COHERENCY,
++};
++
++#define VGPU_COHERENCY_ACE_LITE 0
++#define VGPU_COHERENCY_ACE      1
++#define VGPU_COHERENCY_NONE     31
++struct vgpu_get_param { uint32_t param, pad; uint64_t value; };
++
++#define VGPU_BO_NOEXEC   (1u << 0)
++#define VGPU_BO_HEAP     (1u << 1)
++#define VGPU_BO_WB_MMAP  (1u << 2)
++struct vgpu_create_bo { uint32_t size, flags, handle, pad; uint64_t offset; };
++struct vgpu_mmap_bo { uint32_t handle, flags; uint64_t offset; };
++struct vgpu_get_bo_offset { uint32_t handle, pad; uint64_t offset; };
++struct vgpu_gem_close { uint32_t handle, pad; };
++
++#define VGPU_JD_REQ_FS          (1u << 0)
++#define VGPU_JD_REQ_CYCLE_COUNT (1u << 1)
++struct vgpu_submit {
++    uint64_t jc;
++    uint64_t in_syncs;
++    uint32_t in_sync_count;
++    uint32_t out_sync;
++    uint64_t bo_handles;
++    uint32_t bo_handle_count;
++    uint32_t requirements;
++    uint32_t jm_ctx_handle;
++    uint32_t seq;
++};
++
++struct vgpu_submit_batch { uint64_t submits; uint32_t count, stride; uint32_t done, pad; };
++
++struct vgpu_completion {
++    uint32_t completed, submitted;
++    uint64_t completed64, submitted64;
++};
++
++struct vgpu_surface_promise { uint64_t surface_ids; uint32_t count, syncobj; uint32_t timeout_ms, pad; };
++struct vgpu_wait_bo { uint32_t handle, pad; int64_t timeout_ns; };
++#define VGPU_MADV_WILLNEED 0
++#define VGPU_MADV_DONTNEED 1
++struct vgpu_madvise { uint32_t handle, madv, retained; };
++
++#define VGPU_SYNCOBJ_CREATE_SIGNALED   (1u << 0)
++#define VGPU_SYNCOBJ_WAIT_ALL          (1u << 0)
++#define VGPU_SYNCOBJ_WAIT_FOR_SUBMIT   (1u << 1)
++struct vgpu_syncobj_create { uint32_t handle, flags; };
++struct vgpu_syncobj_destroy { uint32_t handle, pad; };
++struct vgpu_syncobj_wait {
++    uint64_t handles;
++    int64_t timeout_nsec;
++    uint32_t count_handles, flags;
++    uint32_t first_signaled, pad;
++    uint64_t deadline_nsec;
++};
++struct vgpu_syncobj_array { uint64_t handles; uint32_t count_handles, pad; };
++
++struct vgpu_import_iosurface {
++    uint32_t surface_id, plane;
++    uint32_t handle, pad;
++    uint64_t offset;
++    uint64_t size;
++    uint32_t bytes_per_row;
++    uint32_t pixel_format;
++    uint32_t width, height;
++};
++
++#define VGPU_SYNC_CPU_CACHE_FLUSH            0
++#define VGPU_SYNC_CPU_CACHE_FLUSH_INVALIDATE 1
++struct vgpu_bo_sync_op { uint32_t handle, type, offset, size; };
++struct vgpu_sync_bo { uint64_t ops; uint32_t op_count, pad; };
++#define VGPU_BO_IS_IMPORTED (1u << 0)
++struct vgpu_query_bo_info { uint32_t handle, extra_flags, create_flags, pad; };
++struct vgpu_jm_ctx { uint32_t handle, priority; };
++struct vgpu_syncobj_transfer { uint32_t src, dst; };
++
++struct vgpu_import_userptr { uint64_t addr, size; uint32_t handle, pad; uint64_t offset; };
++
++#ifdef __cplusplus
++
++static const uint32_t vgpu_selector_size[VGPU_SEL_COUNT] = {
++    sizeof(struct vgpu_version), sizeof(struct vgpu_get_param), sizeof(struct vgpu_create_bo),
++    sizeof(struct vgpu_mmap_bo), sizeof(struct vgpu_get_bo_offset), sizeof(struct vgpu_gem_close),
++    sizeof(struct vgpu_submit), sizeof(struct vgpu_wait_bo), sizeof(struct vgpu_madvise),
++    sizeof(struct vgpu_syncobj_create), sizeof(struct vgpu_syncobj_destroy), sizeof(struct vgpu_syncobj_wait),
++    sizeof(struct vgpu_syncobj_array), sizeof(struct vgpu_syncobj_array), sizeof(struct vgpu_import_iosurface),
++    sizeof(struct vgpu_sync_bo), sizeof(struct vgpu_query_bo_info), sizeof(struct vgpu_jm_ctx), sizeof(struct vgpu_jm_ctx),
++    sizeof(struct vgpu_syncobj_transfer), sizeof(struct vgpu_import_userptr), sizeof(struct vgpu_submit_batch),
++    sizeof(struct vgpu_surface_promise),
++};
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 4018b78..2e7bc85 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -119,6 +119,11 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'sweet,display';"
+     "   },"
+     "   {"
++    "     'IOClass'         = VivaGPUAccelerator;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = ('mediatek,mt6789-mali', 'arm,mali-valhall', 'arm,mali-g57');"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetHIDButtons;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDButtons;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index aa435b1..37e4dfd 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -20,6 +20,8 @@ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitc
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/VivaGPU.cpp                                     optional iokitcpp
++iokit/Kernel/arm/VivaGPUUserClient.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/MindOneCST66xx.cpp                          optional iokitcpp

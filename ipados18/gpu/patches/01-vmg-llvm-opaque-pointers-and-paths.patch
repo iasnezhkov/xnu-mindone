@@ -1,0 +1,240 @@
+diff --git a/driver/isa/vi_sel.c b/driver/isa/vi_sel.c
+index 0ba9dd0..9df3aee 100644
+--- a/driver/isa/vi_sel.c
++++ b/driver/isa/vi_sel.c
+@@ -659,7 +659,7 @@ static _Thread_local vi_block *t_exit;
+ static sv *sel_indirect_call(S *t, LLVMValueRef inst)
+ {
+     if (t->inline_depth >= 2) SFAIL(t, "indirect call nested too deeply");
+-    LLVMValueRef callee = ts_LLVMGetCalledValue(inst);
++    LLVMValueRef callee = vmg_called_value(inst);
+     sv *id = sel_ssa(t, callee);
+     if (!id) return NULL;
+     unsigned nargs = ts_LLVMGetNumArgOperands(inst);
+@@ -752,7 +752,7 @@ static sv *sel_indirect_call(S *t, LLVMValueRef inst)
+ 
+ static sv *call(S *t, LLVMValueRef inst)
+ {
+-    LLVMValueRef callee = ts_LLVMGetCalledValue(inst);
++    LLVMValueRef callee = vmg_called_value(inst);
+     char *name = sel_name(callee);
+     if (!name) { USE(t, G4); return sel_indirect_call(t, inst); }
+     sv *r = NULL;
+diff --git a/driver/isa/vi_sel_mem.c b/driver/isa/vi_sel_mem.c
+index a9ea474..046932e 100644
+--- a/driver/isa/vi_sel_mem.c
++++ b/driver/isa/vi_sel_mem.c
+@@ -99,7 +99,7 @@ sv *sel_global(S *t, LLVMValueRef g)
+     if (!placed) {
+         char *name = sel_name(g);
+         LLVMValueRef init = ts_LLVMGetInitializer(g);
+-        LLVMTypeRef ty = ts_LLVMGetElementType(ts_LLVMTypeOf(g));
++        LLVMTypeRef ty = vmg_global_value_type(g);
+         unsigned as = ts_LLVMGetPointerAddressSpace(ts_LLVMTypeOf(g));
+         if (name && !strncmp(name, "__air_sampler_state", 19)) {
+             USE(t, D7);
+diff --git a/driver/vmg_air.c b/driver/vmg_air.c
+index 3f39d2f..de4e32a 100644
+--- a/driver/vmg_air.c
++++ b/driver/vmg_air.c
+@@ -73,13 +73,19 @@ static int g_llvm_loaded;
+ static const char *g_llvm_failure;
+ static void llvm_load_once(void)
+ {
++    const char *env_path = getenv("VMG_LLVM_PATH");
+     const char *paths[] = {
+-        "/usr/lib/libLLVM.dylib",   // iOS 16 (shared cache)
++        env_path,
++        "/usr/lib/libLLVM.dylib",
++        "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32025/Libraries/libLLVM.dylib",
++        "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32024/Libraries/libLLVM.dylib",
+         "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",
++        "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/A/Libraries/libLLVM.dylib",
+         "/System/Library/PrivateFrameworks/GPUCompiler.framework/Libraries/libLLVM.dylib",
+     };
+     void *h = NULL;
+-    for (unsigned i = 0; i < sizeof paths / sizeof paths[0] && !h; i++) h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
++    for (unsigned i = 0; i < sizeof paths / sizeof paths[0] && !h; i++)
++        if (paths[i] && paths[i][0]) h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+     if (!h) { g_llvm_failure = "libLLVM not found"; return; }
+ #define TS_LLVM_RESOLVE(ret, name, args) \
+     if (!(ts_##name = (ret (*) args)dlsym(h, #name))) { g_llvm_failure = "libLLVM lacks " #name; return; }
+@@ -538,7 +544,7 @@ static val *global(T *t, LLVMValueRef g)
+ {
+     char *name = llvm_name(g);
+     LLVMValueRef init = ts_LLVMGetInitializer(g);
+-    LLVMTypeRef ty = ts_LLVMGetElementType(ts_LLVMTypeOf(g));
++    LLVMTypeRef ty = vmg_global_value_type(g);
+     unsigned as = ts_LLVMGetPointerAddressSpace(ts_LLVMTypeOf(g));
+     val *v = NULL;
+     if (name && !strncmp(name, "__air_sampler_state", 19)) {
+@@ -881,10 +887,10 @@ static bool declare_inputs(T *t, LLVMValueRef node)
+         } else if (md_is(rolev, "air.texture")) {
+             long slot = md_int_after(&o, "air.location_index", 0);
+             if (slot < 0 || slot >= VMG_MAX_TEXTURES) FAILB(t, "texture %ld", slot);
+-            LLVMTypeRef el = is_ptr(pt) ? ts_LLVMGetElementType(pt) : NULL;
+-            if (el && ts_LLVMGetTypeKind(el) == LLVMArrayTypeKind) {
+-                // array<texture, N> [[texture(n)]]: passed byval, textures n .. n + N - 1
+-                unsigned count = ts_LLVMGetArrayLength(el);
++            LLVMTypeRef el = (is_ptr(pt) && !vmg_ptr_is_opaque(pt) && ts_LLVMGetElementType) ? ts_LLVMGetElementType(pt) : NULL;
++            long md_arr = md_int_after(&o, "air.array_size", 0);
++            if ((el && ts_LLVMGetTypeKind(el) == LLVMArrayTypeKind) || md_arr > 0) {
++                unsigned count = (el && ts_LLVMGetTypeKind(el) == LLVMArrayTypeKind) ? ts_LLVMGetArrayLength(el) : (unsigned)md_arr;
+                 if (!count || slot + count > VMG_MAX_TEXTURES) FAILB(t, "array of %u textures at %ld", count, slot);
+                 v = vptr(t, SP_TEXARR, NULL, nir_imm_int(b, 0));
+                 v->index = (int)slot;
+@@ -1964,7 +1970,7 @@ static bool is_texture_op(const char *op)
+ 
+ static val *call(T *t, LLVMValueRef inst)
+ {
+-    LLVMValueRef callee = ts_LLVMGetCalledValue(inst);
++    LLVMValueRef callee = vmg_called_value(inst);
+     char *name = llvm_name(callee);
+     if (!name) FAIL(t, "indirect call");
+     val *r = NULL;
+@@ -2461,7 +2467,8 @@ static char *link_visible(LLVMContextRef ctx, LLVMModuleRef mod, const vmg_air_i
+         snprintf(ref, sizeof ref, "%s%s", in->linked_names[i], kVisibleRef);
+         LLVMValueRef decl = ts_LLVMGetNamedFunction(mod, ref), target = ts_LLVMGetNamedFunction(mod, newname);
+         if (decl && target) {
+-            ts_LLVMReplaceAllUsesWith(decl, ts_LLVMConstBitCast(target, ts_LLVMTypeOf(decl)));
++            LLVMValueRef repl = (ts_LLVMTypeOf(target) != ts_LLVMTypeOf(decl) && ts_LLVMConstBitCast) ? ts_LLVMConstBitCast(target, ts_LLVMTypeOf(decl)) : target;
++            ts_LLVMReplaceAllUsesWith(decl, repl);
+             ts_LLVMDeleteFunction(decl);
+         }
+     }
+@@ -2553,7 +2560,7 @@ static LLVMValueRef res_load(res_split *r, res_leaf *l)
+ 
+ static bool res_is_lifetime(LLVMValueRef call)
+ {
+-    LLVMValueRef callee = ts_LLVMGetCalledValue(call);
++    LLVMValueRef callee = vmg_called_value(call);
+     size_t len = 0;
+     const char *n = callee && ts_LLVMIsAFunction(callee) ? ts_LLVMGetValueName2(callee, &len) : NULL;
+     return n && len > 14 && !strncmp(n, "llvm.lifetime.", 14);
+@@ -2635,7 +2642,7 @@ static bool res_collect(res_split *r, LLVMValueRef p, uint64_t cst, LLVMValueRef
+         }
+         case LLVMCall: {
+             // memset(p, 0, constant length) at a constant offset: zero (null) every field it covers
+-            LLVMValueRef callee = ts_LLVMGetCalledValue(user);
++            LLVMValueRef callee = vmg_called_value(user);
+             size_t len = 0;
+             const char *n = callee && ts_LLVMIsAFunction(callee) ? ts_LLVMGetValueName2(callee, &len) : NULL;
+             if (n && len > 12 && !strncmp(n, "llvm.memset.", 12) && ts_LLVMGetOperand(user, 0) == p && !dyn &&
+@@ -2824,7 +2831,9 @@ static bool fold_ptr_int(LLVMModuleRef mod, LLVMValueRef fn)
+             #undef PTR_OF
+             if (!p) continue;
+             ts_LLVMPositionBuilderBefore(bld, i);
+-            LLVMValueRef q = ts_LLVMBuildPointerCast(bld, p, ts_LLVMPointerType(i8, ts_LLVMGetPointerAddressSpace(ts_LLVMTypeOf(p))), "");
++            unsigned pas = ts_LLVMGetPointerAddressSpace(ts_LLVMTypeOf(p));
++            LLVMTypeRef pty = ts_LLVMPointerTypeInContext ? ts_LLVMPointerTypeInContext(ctx, pas) : ts_LLVMPointerType(i8, pas);
++            LLVMValueRef q = ts_LLVMBuildPointerCast(bld, p, pty, "");
+             if (off) {
+                 if (neg) off = ts_LLVMBuildNeg(bld, off, "");
+                 q = ts_LLVMBuildGEP2 ? ts_LLVMBuildGEP2(bld, i8, q, &off, 1, "") : ts_LLVMBuildGEP(bld, q, &off, 1, "");
+@@ -2852,12 +2861,12 @@ static bool fold_null_textures(LLVMModuleRef mod)
+         while (u) {
+             LLVMValueRef call = ts_LLVMGetUser(u);
+             u = ts_LLVMGetNextUse(u);
+-            if (!ts_LLVMIsAInstruction(call) || ts_LLVMGetInstructionOpcode(call) != LLVMCall || ts_LLVMGetCalledValue(call) != f) continue;
++            if (!ts_LLVMIsAInstruction(call) || ts_LLVMGetInstructionOpcode(call) != LLVMCall || vmg_called_value(call) != f) continue;
+             void *cu = ts_LLVMGetFirstUse(call);
+             while (cu) {
+                 LLVMValueRef q = ts_LLVMGetUser(cu);
+                 cu = ts_LLVMGetNextUse(cu);
+-                LLVMValueRef qf = ts_LLVMIsAInstruction(q) && ts_LLVMGetInstructionOpcode(q) == LLVMCall ? ts_LLVMGetCalledValue(q) : NULL;
++                LLVMValueRef qf = ts_LLVMIsAInstruction(q) && ts_LLVMGetInstructionOpcode(q) == LLVMCall ? vmg_called_value(q) : NULL;
+                 size_t ql = 0;
+                 const char *qn = qf && ts_LLVMIsAFunction(qf) ? ts_LLVMGetValueName2(qf, &ql) : NULL;
+                 if (!qn || ql < 19 || strncmp(qn, "air.is_null_texture", 19) || ts_LLVMGetOperand(q, 0) != call) continue;
+@@ -2886,7 +2895,7 @@ static bool fold_uniform_hints(LLVMModuleRef mod)
+         while (u) {
+             LLVMValueRef call = ts_LLVMGetUser(u);
+             u = ts_LLVMGetNextUse(u);
+-            if (!ts_LLVMIsAInstruction(call) || ts_LLVMGetInstructionOpcode(call) != LLVMCall || ts_LLVMGetCalledValue(call) != f) continue;
++            if (!ts_LLVMIsAInstruction(call) || ts_LLVMGetInstructionOpcode(call) != LLVMCall || vmg_called_value(call) != f) continue;
+             ts_LLVMReplaceAllUsesWith(call, ts_LLVMConstInt(ts_LLVMTypeOf(call), 1, 0));
+             ts_LLVMInstructionEraseFromParent(call);
+             changed = true;
+@@ -2921,7 +2930,7 @@ static bool split_sincos(LLVMModuleRef mod)
+         while (u) {
+             LLVMValueRef call = ts_LLVMGetUser(u);
+             u = ts_LLVMGetNextUse(u);
+-            if (!ts_LLVMIsAInstruction(call) || ts_LLVMGetInstructionOpcode(call) != LLVMCall || ts_LLVMGetCalledValue(call) != f) continue;
++            if (!ts_LLVMIsAInstruction(call) || ts_LLVMGetInstructionOpcode(call) != LLVMCall || vmg_called_value(call) != f) continue;
+             LLVMTypeRef ty = ts_LLVMTypeOf(call);
+             LLVMTypeRef fty = ts_LLVMFunctionType(ty, &ty, 1, 0);
+             LLVMValueRef sf = ts_LLVMGetNamedFunction(mod, sname), cf = ts_LLVMGetNamedFunction(mod, cname);
+diff --git a/driver/vmg_llvm.h b/driver/vmg_llvm.h
+index 13f0966..29a0b8b 100644
+--- a/driver/vmg_llvm.h
++++ b/driver/vmg_llvm.h
+@@ -79,7 +79,6 @@ typedef enum {
+     X(unsigned, LLVMGetIntTypeWidth, (LLVMTypeRef)) \
+     X(unsigned, LLVMGetVectorSize, (LLVMTypeRef)) \
+     X(unsigned, LLVMGetArrayLength, (LLVMTypeRef)) \
+-    X(LLVMTypeRef, LLVMGetElementType, (LLVMTypeRef)) \
+     X(unsigned, LLVMCountStructElementTypes, (LLVMTypeRef)) \
+     X(LLVMTypeRef, LLVMStructGetTypeAtIndex, (LLVMTypeRef, unsigned)) \
+     X(unsigned, LLVMGetPointerAddressSpace, (LLVMTypeRef)) \
+@@ -97,7 +96,6 @@ typedef enum {
+     X(LLVMRealPredicate, LLVMGetFCmpPredicate, (LLVMValueRef)) \
+     X(unsigned, LLVMGetNumIndices, (LLVMValueRef)) \
+     X(const unsigned *, LLVMGetIndices, (LLVMValueRef)) \
+-    X(LLVMValueRef, LLVMGetCalledValue, (LLVMValueRef)) \
+     X(unsigned, LLVMGetNumArgOperands, (LLVMValueRef)) \
+     X(unsigned, LLVMCountIncoming, (LLVMValueRef)) \
+     X(LLVMValueRef, LLVMGetIncomingValue, (LLVMValueRef, unsigned)) \
+@@ -141,7 +139,6 @@ typedef enum {
+     X(int, LLVMGetLinkage, (LLVMValueRef)) \
+     X(void, LLVMReplaceAllUsesWith, (LLVMValueRef, LLVMValueRef)) \
+     X(void, LLVMDeleteFunction, (LLVMValueRef)) \
+-    X(LLVMValueRef, LLVMConstBitCast, (LLVMValueRef, LLVMTypeRef)) \
+     X(LLVMValueRef, LLVMGetFirstGlobal, (LLVMModuleRef)) \
+     X(LLVMValueRef, LLVMGetNextGlobal, (LLVMValueRef)) \
+     X(void *, LLVMGetNextUse, (void *)) \
+@@ -209,7 +206,13 @@ typedef struct LLVMOpaqueAttributeRef *LLVMAttributeRef;
+     X(LLVMTypeRef, LLVMFunctionType, (LLVMTypeRef, LLVMTypeRef *, unsigned, LLVMBool)) \
+     X(LLVMValueRef, LLVMAddFunction, (LLVMModuleRef, const char *, LLVMTypeRef)) \
+     X(LLVMValueRef, LLVMBuildCall, (LLVMBuilderRef, LLVMValueRef, LLVMValueRef *, unsigned, const char *)) \
+-    X(LLVMValueRef, LLVMBuildCall2, (LLVMBuilderRef, LLVMTypeRef, LLVMValueRef, LLVMValueRef *, unsigned, const char *))
++    X(LLVMValueRef, LLVMBuildCall2, (LLVMBuilderRef, LLVMTypeRef, LLVMValueRef, LLVMValueRef *, unsigned, const char *)) \
++    X(LLVMTypeRef, LLVMGetElementType, (LLVMTypeRef)) \
++    X(LLVMValueRef, LLVMGetCalledValue, (LLVMValueRef)) \
++    X(LLVMValueRef, LLVMConstBitCast, (LLVMValueRef, LLVMTypeRef)) \
++    X(LLVMTypeRef, LLVMGlobalGetValueType, (LLVMValueRef)) \
++    X(LLVMTypeRef, LLVMPointerTypeInContext, (LLVMContextRef, unsigned)) \
++    X(LLVMBool, LLVMPointerTypeIsOpaque, (LLVMTypeRef))
+ 
+ #define TS_LLVM_DECLARE(ret, name, args) extern ret (*ts_##name) args;
+ TS_LLVM_FUNCS(TS_LLVM_DECLARE)
+@@ -217,6 +220,16 @@ TS_LLVM_OPTIONAL_FUNCS(TS_LLVM_DECLARE)
+ #undef TS_LLVM_DECLARE
+ 
+ // Loads libLLVM and resolves every function above; returns 0 (with a reason) if anything is missing.
++static inline LLVMValueRef vmg_called_value(LLVMValueRef inst) {
++    return ts_LLVMGetCalledValue ? ts_LLVMGetCalledValue(inst) : ts_LLVMGetOperand(inst, ts_LLVMGetNumArgOperands(inst));
++}
++static inline LLVMTypeRef vmg_global_value_type(LLVMValueRef g) {
++    if (ts_LLVMGlobalGetValueType) return ts_LLVMGlobalGetValueType(g);
++    return ts_LLVMGetElementType ? ts_LLVMGetElementType(ts_LLVMTypeOf(g)) : NULL;
++}
++static inline bool vmg_ptr_is_opaque(LLVMTypeRef pt) {
++    return ts_LLVMPointerTypeIsOpaque && ts_LLVMPointerTypeIsOpaque(pt);
++}
+ int vmg_llvm_load(const char **error);
+ 
+ // A1 (vmg_air.c): bitcode parsed, visible functions linked, everything inlined into the entry point, IR cleaned.
+diff --git a/ios/vmprobe.m b/ios/vmprobe.m
+index 4e1be88..0f46b01 100644
+--- a/ios/vmprobe.m
++++ b/ios/vmprobe.m
+@@ -12,7 +12,8 @@ int main(int argc, char **argv) { @autoreleasepool {
+     if (![b loadAndReturnError:&e]) { printf("load %s: %s\n", path.UTF8String, e.description.UTF8String); return 1; }
+     Class cls = [b classNamed:@"VMDevice"];
+     printf("bundle loaded, VMDevice %s, principal %s\n", cls ? "found" : "MISSING", NSStringFromClass([b principalClass]).UTF8String);
+-    void *llvm = dlopen("/usr/lib/libLLVM.dylib", RTLD_NOW | RTLD_LOCAL);
++    const char *lp = getenv("VMG_LLVM_PATH");
++    void *llvm = dlopen((lp && lp[0]) ? lp : "/usr/lib/libLLVM.dylib", RTLD_NOW | RTLD_LOCAL);
+     printf("libLLVM: %s\n", llvm ? "ok" : dlerror());
+     id dev = cls ? [[cls alloc] performSelector:@selector(initWithAcceleratorPort:) withObject:nil] : nil;
+     printf("VMDevice: %s\n", dev ? [[dev name] UTF8String] : "nil (no kernel service yet? see the device log)");

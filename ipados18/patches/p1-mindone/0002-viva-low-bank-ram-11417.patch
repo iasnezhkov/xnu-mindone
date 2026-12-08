@@ -1,0 +1,310 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 73ae0c9..903e0dc 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2336,7 +2336,18 @@ pmap_bootstrap(
+ 
+ 	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern pmap_paddr_t viva_lowmem_base;
++	extern bool viva_lowmem_contains(pmap_paddr_t pa);
++	vm_first_phys = viva_lowmem_base;
++	for (pmap_paddr_t pa = vm_first_phys; pa < gPhysBase; pa += PAGE_SIZE) {
++		if (!viva_lowmem_contains(pa)) {
++			pp_attr_table[atop(pa - vm_first_phys)] = (pp_attr_t)VM_WIMG_IO;
++		}
++	}
++#else
+ 	vm_first_phys = gPhysBase;
++#endif
+ 	vm_last_phys = trunc_page(avail_end);
+ 
+ 	queue_init(&map_pmap_list);
+@@ -2829,7 +2840,11 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	_vm_object_allocate(vm_last_phys - vm_first_phys, pmap_object, VM_MAP_SERIAL_SPECIAL);
++#else
+ 	_vm_object_allocate(mem_size, pmap_object, VM_MAP_SERIAL_SPECIAL);
++#endif
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+index a0ee8d9..9a86310 100644
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -631,7 +631,12 @@ pmap_data_bootstrap(void)
+ 	vm_size_t ptd_root_table_size = num_ptd_pages * PAGE_SIZE;
+ 
+ 	/* Number of VM pages that span all of kernel-managed memory. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern pmap_paddr_t viva_lowmem_base;
++	unsigned int npages = (unsigned int)atop(mem_size + (gPhysBase - viva_lowmem_base));
++#else
+ 	unsigned int npages = (unsigned int)atop(mem_size);
++#endif
+ 
+ 	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
+ 	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1227,8 +1232,13 @@ pmap_enqueue_pages(vm_page_t mem)
+ 	vm_page_t m_prev;
+ 	vm_object_lock(pmap_object);
+ 	while (mem != VM_PAGE_NULL) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		const vm_object_offset_t offset =
++		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - vm_first_phys);
++#else
+ 		const vm_object_offset_t offset =
+ 		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++#endif
+ 
+ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
+ 		m_prev = mem;
+@@ -1548,7 +1558,11 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		mem = vm_page_lookup(pmap_object, (pa - vm_first_phys));
++#else
+ 		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++#endif
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index dea54d8..7fba4eb 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -367,9 +367,84 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
++#if defined(SWEET)
++#define PTOV_TABLE_SIZE 32
++#else
+ #define PTOV_TABLE_SIZE 8
++#endif
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
++
++#if defined(SWEET)
++#define VIVA_LOWMEM_MAX 24
++static struct {
++	pmap_paddr_t pa;
++	vm_size_t    len;
++} viva_lowmem[VIVA_LOWMEM_MAX];
++static unsigned int viva_lowmem_count;
++static vm_size_t viva_lowmem_total;
++SECURITY_READ_ONLY_LATE(pmap_paddr_t) viva_lowmem_base;
++
++static void
++viva_lowmem_init(void)
++{
++	DTEntry chosen;
++	void const *prop;
++	unsigned int size;
++	uint32_t on = 1;
++
++	viva_lowmem_base = gPhysBase;
++	PE_parse_boot_argn("vivalowmem", &on, sizeof(on));
++	if (!on || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "viva-lowmem", &prop, &size) != kSuccess || size == 0 || (size % 16) != 0) {
++		return;
++	}
++	const uint64_t *r = (const uint64_t *)prop;
++	pmap_paddr_t last = 0;
++	for (unsigned int i = 0; i < size / 16; i++) {
++		pmap_paddr_t pa = r[2 * i];
++		uint64_t len = r[2 * i + 1];
++		if (viva_lowmem_count == VIVA_LOWMEM_MAX || (pa & PAGE_MASK) || (len & PAGE_MASK) || len == 0 || pa < last ||
++		    pa + len < pa || pa + len > gPhysBase) {
++			viva_lowmem_count = 0;
++			viva_lowmem_total = 0;
++			return;
++		}
++		viva_lowmem[viva_lowmem_count].pa = pa;
++		viva_lowmem[viva_lowmem_count].len = len;
++		viva_lowmem_count++;
++		viva_lowmem_total += len;
++		last = pa + len;
++	}
++	viva_lowmem_base = viva_lowmem[0].pa;
++}
++
++bool
++viva_lowmem_contains(pmap_paddr_t pa)
++{
++	for (unsigned int i = 0; i < viva_lowmem_count; i++) {
++		if (pa >= viva_lowmem[i].pa && pa - viva_lowmem[i].pa < viva_lowmem[i].len) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static vm_size_t
++viva_lowmem_extra(void)
++{
++	return viva_lowmem_total + viva_lowmem_count * ARM_TT_TWIG_SIZE;
++}
++
++static bool
++viva_pa_mappable(pmap_paddr_t pa)
++{
++	if (pa >= gPhysBase) {
++		return pa < real_avail_end;
++	}
++	return viva_lowmem_contains(pa);
++}
++#endif
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #define ARM64_PAGE_UNGUARDED (0)
+@@ -1037,7 +1112,11 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		if ((pa + len) > real_avail_end) {
+ 			_end -= (pa + len - real_avail_end);
+ 		}
++#if defined(SWEET)
++		assert(viva_pa_mappable(start - gVirtBase + gPhysBase - pa_offset));
++#else
+ 		assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase);
++#endif
+ 
+ 		/* Round up to the nearest PAGE_SIZE boundary when creating mappings:
+ 		 * PAGE_SIZE may be a multiple of ARM_PGBYTES, and we don't want to leave
+@@ -1137,7 +1216,11 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 
+ 			tte2 = arm_kva_to_tte(align_start);
+ 
++#if defined(SWEET)
++			if (viva_pa_mappable(pa) && viva_pa_mappable(pa + ARM_TT_L2_SIZE - 1)) {
++#else
+ 			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
++#endif
+ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+ 				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
+ 				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
+@@ -1631,7 +1714,13 @@ arm_vm_physmap_init(boot_args *args)
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
+ 
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+-	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
++	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++#if defined(SWEET)
++	for (unsigned int i = 0; i < viva_lowmem_count; i++) {
++		arm_vm_physmap_slide(temp_ptov_table, (vm_map_address_t)(viva_lowmem[i].pa - gPhysBase + gVirtBase),
++		    viva_lowmem[i].len, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	}
++#endif
+ 
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+@@ -1664,6 +1753,25 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 */
+ 
+ 	ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
++#if defined(SWEET)
++	if (viva_lowmem_count != 0) {
++		uint32_t freed = 0;
++		for (unsigned int i = 0; i < viva_lowmem_count; i++) {
++			for (ppnum_t ppn = (ppnum_t)atop(viva_lowmem[i].pa),
++			    end = (ppnum_t)atop(viva_lowmem[i].pa + viva_lowmem[i].len);
++			    ppn < end; ppn++) {
++				vm_page_create_canonical(ppn);
++			}
++			freed += (uint32_t)atop(viva_lowmem[i].len);
++		}
++		vm_page_lockspin_queues();
++		vm_page_wire_count -= freed;
++		vm_page_wire_count_initial -= freed;
++		vm_page_unlock_queues();
++		printf("VIVA LOWMEM: %u pieces, %lu MiB below 0x%llx given to the VM\n", viva_lowmem_count,
++		    (unsigned long)(viva_lowmem_total >> 20), (unsigned long long)gPhysBase);
++	}
++#endif
+ 
+ 	/*
+ 	 * KTRR support means we will be mucking with these pages and trying to
+@@ -1888,6 +1996,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	gVirtBase = args->virtBase;
+ 	gPhysBase = args->physBase;
++#if defined(SWEET)
++	viva_lowmem_init();
++	if (viva_lowmem_base < gDramBase) {
++		gDramSize += (gDramBase - viva_lowmem_base);
++		gDramBase = viva_lowmem_base;
++		pmap_first_pnum = (ppnum_t)atop(viva_lowmem_base);
++	}
++#endif
+ #if KASAN
+ 	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
+ #else
+@@ -1919,7 +2035,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #endif
+ 
+ #if defined(ARM_LARGE_MEMORY)
+-	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE + ARM64_PHYSMAP_ALIGNMENT_PADDING) >> ARM_TT_L1_SHIFT) + 1;
++	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE + ARM64_PHYSMAP_ALIGNMENT_PADDING
++#if defined(SWEET)
++	    + viva_lowmem_extra()
++#endif
++	    ) >> ARM_TT_L1_SHIFT) + 1;
+ 	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+@@ -1952,6 +2072,13 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
++#if defined(SWEET)
++	physmap_end += viva_lowmem_extra();
++#if !defined(ARM_LARGE_MEMORY)
++	static_memory_end += viva_lowmem_extra();
++#endif
++#endif
++
+ #if KASAN && !defined(ARM_LARGE_MEMORY)
+ 	/* add the KASAN stolen memory to the physmap */
+ 	dynamic_memory_begin = static_memory_end + (shadow_ptop - shadow_pbase);
+@@ -2272,6 +2399,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
++#if defined(SWEET)
++	sane_size += viva_lowmem_total;
++	max_mem += viva_lowmem_total;
++	mem_actual += viva_lowmem_total;
++	max_mem_actual += viva_lowmem_total;
++#endif
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 6bfb911..1c865a3 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -481,6 +481,18 @@ LEXT(invalidate_icache)
+ 	ARM64_PROLOG
+ 	cmp     w2, #0								// Is it physical?
+ 	b.eq	Lcall_invalidate_worker
++#if defined(SWEET)
++	ARM64_STACK_PROLOG
++	PUSH_FRAME
++	stp		x1, x2, [sp, #-16]!
++	bl		EXT(phystokv)
++	ldp		x1, x2, [sp], #16
++	POP_FRAME
++#if __has_feature(ptrauth_returns)
++	autibsp
++#endif
++	b		Lcall_invalidate_worker
++#endif
+ 	adrp	x2, _gPhysBase@page
+ 	add		x2, x2, _gPhysBase@pageoff
+ 	ldr		x2, [x2]

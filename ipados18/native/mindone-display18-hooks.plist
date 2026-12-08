@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayHooks</key>
+	<true/>
+	<key>ForceCompactMode</key>
+	<true/>
+	<key>RegularModeWhitelist</key>
+	<array/>
+	<key>RegularModeWhenKumiAttached</key>
+	<false/>
+	<key>FullscreenClassicApps</key>
+	<true/>
+	<key>ClassicModeFallbackApps</key>
+	<array/>
+	<key>HomeGridProfile</key>
+	<string>4x4</string>
+	<key>DockMaxIcons</key>
+	<integer>4</integer>
+	<key>HideHardwareKeyboardBar</key>
+	<true/>
+	<key>SafeTop</key>
+	<real>24.0</real>
+	<key>SafeBottom</key>
+	<real>21.0</real>
+	<key>SafeLandscapeTop</key>
+	<real>24.0</real>
+	<key>SafeLandscapeBottom</key>
+	<real>21.0</real>
+	<key>probe</key>
+	<array/>
+	<key>overrides</key>
+	<array/>
+</dict>
+</plist>

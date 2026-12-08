@@ -1,0 +1,22 @@
+diff --git a/driver/metal/VMLayer.m b/driver/metal/VMLayer.m
+index 76eef5c..c9e340e 100644
+--- a/driver/metal/VMLayer.m
++++ b/driver/metal/VMLayer.m
+@@ -24,9 +24,15 @@ static void TSDisableCAGenericShaders(void) {
+     const char *(*name)(unsigned) = dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName");
+     void (*set)(unsigned, uint8_t) = dlsym(RTLD_DEFAULT, "CASetDebugOption");
+     if (!name || !set) return;
+-    for (unsigned i = 0; i <= 0x101; i++) {
++    unsigned nulls = 0;
++    for (unsigned i = 0; i < 0x400; i++) {
+         const char *n = name(i);
+-        if (n && !strcmp(n, "CA_DISABLE_GENERIC_SHADERS")) {
++        if (!n) {
++            if (++nulls >= 16) break;
++            continue;
++        }
++        nulls = 0;
++        if (!strcmp(n, "CA_DISABLE_GENERIC_SHADERS")) {
+             set(i, 1);
+             TSMtlLog(@"CoreAnimation generic shaders disabled (debug option %u)", i);
+             return;

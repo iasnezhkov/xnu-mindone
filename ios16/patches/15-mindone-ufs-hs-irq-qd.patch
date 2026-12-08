@@ -1,0 +1,901 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 063a8ae..39b5796 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -54,6 +54,7 @@ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
+ extern void viva_usb_probe(void);
++extern int sweet_ufs_irq_attach(uint32_t intid, void (*fn)(void));
+ 
+ #define REG_CAP         0x00
+ #define REG_VER         0x08
+@@ -89,17 +90,45 @@ extern void viva_usb_probe(void);
+ #define HCS_UPMCRS_SHIFT 8u
+ #define HCS_UPMCRS_MASK  0x7u
+ #define PWR_LOCAL       1u
++#define IS_UTRCS        (1u << 0)
++#define IS_UPMS         (1u << 4)
+ #define IS_UHXS         (1u << 5)
+ #define IS_UCCS         (1u << 10)
+ #define CAP_64AS        (1u << 24)
+ #define CAP_LSDBS_BIT29 (1u << 29)
+ #define DME_GET         0x01u
+ #define DME_SET         0x02u
++#define DME_PEER_GET    0x03u
+ #define DME_LINKSTARTUP 0x16u
+ #define DME_HIBERNATE_EXIT 0x18u
+ #define PA_LOCAL_TX_LCC_ENABLE 0x155eu
++#define PA_ACTIVETXDATALANES   0x1560u
++#define PA_CONNECTEDTXDATALANES 0x1561u
++#define PA_TXGEAR              0x1568u
++#define PA_TXTERMINATION       0x1569u
++#define PA_HSSERIES            0x156au
++#define PA_PWRMODE             0x1571u
++#define PA_ACTIVERXDATALANES   0x1580u
++#define PA_CONNECTEDRXDATALANES 0x1581u
++#define PA_RXGEAR              0x1583u
++#define PA_RXTERMINATION       0x1584u
++#define PA_MAXRXHSGEAR         0x1587u
++#define PA_LOCALVERINFO        0x15a9u
++#define PA_PWRMODEUSERDATA0    0x15b0u
++#define PA_PWRMODEUSERDATA1    0x15b1u
++#define PA_PWRMODEUSERDATA2    0x15b2u
++#define PA_PWRMODEUSERDATA3    0x15b3u
++#define PA_PWRMODEUSERDATA4    0x15b4u
++#define PA_PWRMODEUSERDATA5    0x15b5u
++#define DME_LOCAL_FC0_TIMEOUT  0xd041u
++#define DME_LOCAL_TC0_TIMEOUT  0xd042u
++#define DME_LOCAL_AFC0_TIMEOUT 0xd043u
+ #define VS_SAVEPOWERCONTROL 0xd0a6u
+ #define VS_UNIPROPOWERDOWNCONTROL 0xd0a8u
++#define UFS_FAST_MODE   1u
++#define UFS_HS_RATE_A   1u
++#define UFS_HS_RATE_B   2u
++#define UFS_HS_MAX_GEAR 3u
+ #define REFCLK_REQUEST  (1u << 0)
+ #define REFCLK_ACK      (1u << 1)
+ #define VS_LINK_UP      2u
+@@ -111,11 +140,13 @@ extern void viva_usb_probe(void);
+ #define UFS_MAX_LUNS    8u
+ 
+ #define UFS_BLOCK       4096u
+-#define BOUNCE_SIZE     (1u << 20)
+-#define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
+-#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define UFS_MAX_SLOTS   8u
++#define SLOT_BOUNCE_SIZE (256u << 10)
++#define PRDT_CHUNK      (256u << 10)
++#define PRDT_MAX        (SLOT_BOUNCE_SIZE / PRDT_CHUNK)
+ #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
+ #define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
++#define CMD_IRQ_SPIN_NS (15ull * NSEC_PER_USEC)
+ #define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
+ 
+ struct utrd {
+@@ -133,11 +164,11 @@ struct ucd {
+ 	} prdt[PRDT_MAX];
+ };
+ 
+-/* Layout of the contiguous DMA allocation. */
+-#define DMA_UTRL        0x0000                  /* 1 KiB aligned */
+-#define DMA_UCD         0x1000                  /* 128 byte aligned */
+-#define DMA_BOUNCE      0x4000
+-#define DMA_SIZE        (DMA_BOUNCE + BOUNCE_SIZE)
++#define DMA_UTRL        0x0000u
++#define DMA_UCD_BASE    0x1000u
++#define UCD_STRIDE      0x1000u
++#define DMA_BOUNCE_BASE 0x10000u
++#define DMA_SIZE        (DMA_BOUNCE_BASE + UFS_MAX_SLOTS * SLOT_BOUNCE_SIZE)
+ 
+ static struct {
+ 	vm_offset_t regs;
+@@ -145,7 +176,7 @@ static struct {
+ 	vm_offset_t dma;
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+-	uint8_t tag;
++	uint32_t _Atomic tag;
+ 	uint64_t lun_blocks;
+ 	uint64_t expected_lun_blocks;
+ 	uint32_t expected_block_size;
+@@ -158,7 +189,18 @@ static struct {
+ 	bool writable;
+ 	bool cache;
+ 	bool wait;
++	bool hs_enable;
++	bool irq_enable;
++	bool irq_ready;
+ 	bool host_ready;
++	uint32_t req_qd;
++	uint32_t nslots;
++	uint32_t slot_busy;
++	uint32_t wait_mask;
++	uint32_t writes_inflight;
++	int slot_free_wait;
++	int write_drain_wait;
++	int slot_wait[UFS_MAX_SLOTS];
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
+@@ -166,6 +208,38 @@ static struct {
+ 
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
++static LCK_MTX_DECLARE(sweet_ufs_rmw_lock, &sweet_ufs_grp);
++static LCK_SPIN_DECLARE(sweet_ufs_irq_lock, &sweet_ufs_grp);
++
++static inline uint32_t
++ufs_hw_slot(uint32_t slot)
++{
++	return slot * 2u;
++}
++
++static inline uint32_t
++ufs_utrd_off(uint32_t slot)
++{
++	return DMA_UTRL + ufs_hw_slot(slot) * (uint32_t)sizeof(struct utrd);
++}
++
++static inline uint32_t
++ufs_ucd_off(uint32_t slot)
++{
++	return DMA_UCD_BASE + slot * UCD_STRIDE;
++}
++
++static inline uint32_t
++ufs_bounce_off(uint32_t slot)
++{
++	return DMA_BOUNCE_BASE + slot * SLOT_BOUNCE_SIZE;
++}
++
++static inline void *
++ufs_slot_bounce(uint32_t slot)
++{
++	return (void *)(su.dma + ufs_bounce_off(slot));
++}
+ 
+ static inline uint32_t
+ ufs_rd(uint32_t off)
+@@ -191,34 +265,110 @@ dma_clean(uint32_t off, uint32_t len)
+ 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+ }
+ 
+-/*
+- * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+- * (to the device when write is set). Returns 0 or an errno.
+- */
+-static int
+-ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++static uint32_t
++ufs_alloc_slot(bool is_write)
+ {
+-	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+-	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+-	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
++	uint32_t n = su.nslots ? su.nslots : 1u;
++	uint32_t mask = (1u << n) - 1u;
++	lck_mtx_lock(&sweet_ufs_lock);
++	while ((su.slot_busy & mask) == mask) {
++		(void)lck_mtx_sleep(&sweet_ufs_lock, LCK_SLEEP_DEFAULT,
++		    (event_t)&su.slot_free_wait, THREAD_UNINT);
++	}
++	uint32_t free_bits = mask & ~su.slot_busy;
++	uint32_t slot = (uint32_t)__builtin_ctz(free_bits);
++	su.slot_busy |= (1u << slot);
++	if (is_write) {
++		su.writes_inflight++;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return slot;
++}
+ 
+-	assert(len <= BOUNCE_SIZE);
++static void
++ufs_free_slot(uint32_t slot, bool is_write)
++{
++	bool wake_drain = false;
++	lck_mtx_lock(&sweet_ufs_lock);
++	su.slot_busy &= ~(1u << slot);
++	if (is_write) {
++		su.writes_inflight--;
++		wake_drain = (su.writes_inflight == 0);
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	wakeup_one((event_t)&su.slot_free_wait);
++	if (wake_drain) {
++		wakeup((event_t)&su.write_drain_wait);
++	}
++}
++
++static void
++ufs_drain_writes(void)
++{
++	lck_mtx_lock(&sweet_ufs_lock);
++	while (su.writes_inflight != 0) {
++		(void)lck_mtx_sleep(&sweet_ufs_lock, LCK_SLEEP_DEFAULT,
++		    (event_t)&su.write_drain_wait, THREAD_UNINT);
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
++
++static void
++sweet_ufs_intr(void)
++{
++	lck_spin_lock(&sweet_ufs_irq_lock);
++	uint32_t is = ufs_rd(REG_IS);
++	if (is != 0) {
++		ufs_wr(REG_IS, is);
++		(void)ufs_rd(REG_IS);
++	}
++	__builtin_arm_dsb(0xf);
++	uint32_t dbr = ufs_rd(REG_UTRLDBR);
++	uint32_t waiting = su.wait_mask;
++	uint32_t wake = 0;
++	for (uint32_t s = 0; waiting != 0 && s < su.nslots; s++) {
++		uint32_t sbit = 1u << s;
++		if ((waiting & sbit) && !(dbr & (1u << ufs_hw_slot(s)))) {
++			su.wait_mask &= ~sbit;
++			wake |= sbit;
++		}
++	}
++	lck_spin_unlock(&sweet_ufs_irq_lock);
++	for (uint32_t s = 0; wake != 0 && s < su.nslots; s++) {
++		if (wake & (1u << s)) {
++			thread_wakeup((event_t)&su.slot_wait[s]);
++		}
++	}
++}
++
++static int
++ufs_scsi_slot(uint32_t slot, const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	uint32_t hw = ufs_hw_slot(slot);
++	uint32_t hw_bit = 1u << hw;
++	uint32_t utrd_off = ufs_utrd_off(slot);
++	uint32_t ucd_off = ufs_ucd_off(slot);
++	uint32_t bounce_off = ufs_bounce_off(slot);
++	struct utrd *utrd = (struct utrd *)(su.dma + utrd_off);
++	struct ucd *ucd = (struct ucd *)(su.dma + ucd_off);
++	uint64_t ucd_pa = su.dma_pa + ucd_off, bounce_pa = su.dma_pa + bounce_off;
++
++	assert(len <= SLOT_BOUNCE_SIZE);
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
+ 
+-	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
+-	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
++	ucd->cmd[0] = 0x01;
++	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;
+ 	ucd->cmd[2] = su.lun;
+-	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[3] = (uint8_t)os_atomic_inc(&su.tag, relaxed);
+ 	ucd->cmd[12] = (uint8_t)(len >> 24);
+ 	ucd->cmd[13] = (uint8_t)(len >> 16);
+ 	ucd->cmd[14] = (uint8_t)(len >> 8);
+ 	ucd->cmd[15] = (uint8_t)len;
+ 	memcpy(&ucd->cmd[16], cdb, cdb_len);
+ 
+-	/* DD: 1 = memory to device, 2 = device to memory. */
+ 	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
+-	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
++	utrd->dw2 = 0x0f;
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+ 	utrd->resp = (512u / 4) << 16 | (512u / 4);
+@@ -234,49 +384,72 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	}
+ 
+ 	if (su.cache) {
+-		dma_clean(DMA_UTRL, sizeof(*utrd));
+-		dma_clean(DMA_UCD, 16 + cdb_len);
+-		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
++		dma_clean(utrd_off, 64u);
++		dma_clean(ucd_off, 16 + cdb_len);
++		dma_sync(ucd_off + (uint32_t)offsetof(struct ucd, resp), sizeof(ucd->resp));
+ 		if (len) {
+-			dma_clean(DMA_UCD + offsetof(struct ucd, prdt),
++			dma_clean(ucd_off + (uint32_t)offsetof(struct ucd, prdt),
+ 			    (utrd->prdt & 0xffff) * sizeof(ucd->prdt[0]));
+ 		}
+ 	} else {
+-		dma_sync(DMA_UTRL, sizeof(*utrd));
+-		dma_sync(DMA_UCD, sizeof(*ucd));
++		dma_sync(utrd_off, 64u);
++		dma_sync(ucd_off, sizeof(*ucd));
+ 	}
+ 	if (len) {
+ 		if (su.cache && write) {
+-			dma_clean(DMA_BOUNCE, len);
++			dma_clean(bounce_off, len);
+ 		} else {
+-			dma_sync(DMA_BOUNCE, len);
++			dma_sync(bounce_off, len);
+ 		}
+ 	}
+ 	__builtin_arm_dsb(0xf);
+ 
+-	ufs_wr(REG_UTRLDBR, 1);
++	ufs_wr(REG_UTRLDBR, hw_bit);
+ 	uint64_t deadline;
+ 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
+ 	deadline += mach_absolute_time();
+-	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
++	bool use_irq = su.irq_ready && su.wait;
++	bool sleepable = (su.wait || use_irq) && su.ready && ml_get_interrupts_enabled() &&
+ 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
+ 	uint64_t spin_until = 0, sleep_interval = 0;
+ 	if (sleepable) {
+-		nanoseconds_to_absolutetime(CMD_SPIN_NS, &spin_until);
++		nanoseconds_to_absolutetime(use_irq ? CMD_IRQ_SPIN_NS : CMD_SPIN_NS, &spin_until);
+ 		spin_until += mach_absolute_time();
+ 		nanoseconds_to_absolutetime(CMD_SLEEP_NS, &sleep_interval);
+ 	}
+-	while (ufs_rd(REG_UTRLDBR) & 1) {
++	while (ufs_rd(REG_UTRLDBR) & hw_bit) {
+ 		uint64_t now = mach_absolute_time();
+ 		if (now > deadline) {
+-			ufs_wr(REG_UTRLCLR, ~1u);
+-			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
++			ufs_wr(REG_UTRLCLR, ~hw_bit);
++			printf("SWEET UFS: command 0x%02x slot %u timed out\n", cdb[0], hw);
+ 			return ETIMEDOUT;
+ 		}
+-		if (sleepable && now >= spin_until) {
++		if (sleepable && use_irq && now >= spin_until) {
++			boolean_t istate = ml_set_interrupts_enabled(FALSE);
++			lck_spin_lock(&sweet_ufs_irq_lock);
++			bool still_busy = (ufs_rd(REG_UTRLDBR) & hw_bit) != 0;
++			wait_result_t wr = THREAD_AWAKENED;
++			if (still_busy) {
++				su.wait_mask |= (1u << slot);
++				wr = assert_wait_deadline_with_leeway((event_t)&su.slot_wait[slot],
++				    THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
++				if (wr != THREAD_WAITING) {
++					su.wait_mask &= ~(1u << slot);
++				}
++			}
++			lck_spin_unlock(&sweet_ufs_irq_lock);
++			ml_set_interrupts_enabled(istate);
++			if (still_busy && wr == THREAD_WAITING) {
++				thread_block(THREAD_CONTINUE_NULL);
++				istate = ml_set_interrupts_enabled(FALSE);
++				lck_spin_lock(&sweet_ufs_irq_lock);
++				su.wait_mask &= ~(1u << slot);
++				lck_spin_unlock(&sweet_ufs_irq_lock);
++				ml_set_interrupts_enabled(istate);
++			}
++		} else if (sleepable && now >= spin_until) {
+ 			uint64_t wake = now + MIN(sleep_interval, deadline - now);
+-			/* Keep the mutex: slot 0 and the bounce buffer are still owned. */
+-			if (assert_wait_deadline_with_leeway((event_t)&su.wait, THREAD_UNINT,
++			if (assert_wait_deadline_with_leeway((event_t)&su.slot_wait[slot], THREAD_UNINT,
+ 			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
+ 				thread_block(THREAD_CONTINUE_NULL);
+ 			}
+@@ -285,16 +458,18 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		}
+ 	}
+ 	__builtin_arm_dsb(0xf);
+-	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
++	if (!su.irq_ready) {
++		ufs_wr(REG_IS, ufs_rd(REG_IS));
++	}
+ 
+-	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(utrd_off, 64u);
+ 	if (su.cache) {
+-		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
++		dma_sync(ucd_off + (uint32_t)offsetof(struct ucd, resp), sizeof(ucd->resp));
+ 	} else {
+-		dma_sync(DMA_UCD, sizeof(*ucd));
++		dma_sync(ucd_off, sizeof(*ucd));
+ 	}
+ 	if (len && !(su.cache && write)) {
+-		dma_sync(DMA_BOUNCE, len);
++		dma_sync(bounce_off, len);
+ 	}
+ 
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+@@ -307,11 +482,10 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	return 0;
+ }
+ 
+-/* READ(10) of count device blocks at lba into the bounce buffer. */
+ static int
+-ufs_read_blocks(uint64_t lba, uint32_t count)
++ufs_read_blocks_slot(uint32_t slot, uint64_t lba, uint32_t count)
+ {
+-	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
++	if (lba > UINT32_MAX || count > SLOT_BOUNCE_SIZE / UFS_BLOCK) {
+ 		return EINVAL;
+ 	}
+ 	uint8_t cdb[10] = {
+@@ -319,18 +493,14 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(count >> 8), (uint8_t)count, 0
+ 	};
+-	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
++	return ufs_scsi_slot(slot, cdb, sizeof(cdb), count * UFS_BLOCK, false);
+ }
+ 
+-/*
+- * WRITE(10) of count device blocks from the bounce buffer to lba. The range
+- * must lie inside the partition: this is the only place data goes out.
+- */
+ static int
+-ufs_write_blocks(uint64_t lba, uint32_t count)
++ufs_write_blocks_slot(uint32_t slot, uint64_t lba, uint32_t count)
+ {
+ 	if (!su.writable || su.probe_only || su.dt_read_only || !su.nblocks ||
+-	    count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    count == 0 || count > SLOT_BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+ 		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+@@ -341,22 +511,22 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(count >> 8), (uint8_t)count, 0
+ 	};
+-	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
++	return ufs_scsi_slot(slot, cdb, sizeof(cdb), count * UFS_BLOCK, true);
+ }
+ 
+ static int
+-ufs_sync_cache(void)
++ufs_sync_cache_slot(uint32_t slot)
+ {
+ 	static const uint8_t cdb[10] = { 0x35 };
+-	return ufs_scsi(cdb, sizeof(cdb), 0, false);
++	return ufs_scsi_slot(slot, cdb, sizeof(cdb), 0, false);
+ }
+ 
+ static int
+ ufs_read_capacity10(uint64_t *out_blocks, uint32_t *out_blklen)
+ {
+ 	static const uint8_t cdb[10] = { 0x25 };
+-	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+-	int error = ufs_scsi(cdb, sizeof(cdb), 8, false);
++	const uint8_t *b = (const uint8_t *)ufs_slot_bounce(0);
++	int error = ufs_scsi_slot(0, cdb, sizeof(cdb), 8, false);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -372,8 +542,8 @@ ufs_read_capacity10(uint64_t *out_blocks, uint32_t *out_blklen)
+ static int
+ ufs_find_partition(const char *want, bool log_parts)
+ {
+-	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+-	int error = ufs_read_blocks(1, 1);
++	const uint8_t *b = (const uint8_t *)ufs_slot_bounce(0);
++	int error = ufs_read_blocks_slot(0, 1, 1);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -386,11 +556,11 @@ ufs_find_partition(const char *want, bool log_parts)
+ 	memcpy(&entry_lba, b + 72, 8);
+ 	memcpy(&nent, b + 80, 4);
+ 	memcpy(&esz, b + 84, 4);
+-	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++	if (esz != 128 || nent == 0 || nent * esz > SLOT_BOUNCE_SIZE) {
+ 		printf("SWEET UFS: unsupported GPT entries %u x %u\n", nent, esz);
+ 		return ENXIO;
+ 	}
+-	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	error = ufs_read_blocks_slot(0, entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -531,21 +701,22 @@ ufs_mtk_smc(uint64_t cmd, uint64_t v1, uint64_t v2)
+ static int
+ ufs_nop_out(uint32_t *out_ocs)
+ {
++	uint32_t ucd_off = ufs_ucd_off(0);
+ 	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+-	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+-	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	struct ucd *ucd = (struct ucd *)(su.dma + ucd_off);
++	uint64_t ucd_pa = su.dma_pa + ucd_off;
+ 
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
+ 	ucd->cmd[0] = 0x00;
+-	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[3] = (uint8_t)os_atomic_inc(&su.tag, relaxed);
+ 	utrd->dw0 = (1u << 28) | (1u << 24);
+ 	utrd->dw2 = 0x0f;
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+ 	utrd->resp = (512u / 4) << 16 | (512u / 4);
+-	dma_sync(DMA_UTRL, sizeof(*utrd));
+-	dma_sync(DMA_UCD, sizeof(*ucd));
++	dma_sync(DMA_UTRL, 64u);
++	dma_sync(ucd_off, sizeof(*ucd));
+ 	__builtin_arm_dsb(0xf);
+ 
+ 	ufs_wr(REG_UTRLDBR, 1);
+@@ -564,8 +735,8 @@ ufs_nop_out(uint32_t *out_ocs)
+ 	}
+ 	__builtin_arm_dsb(0xf);
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));
+-	dma_sync(DMA_UTRL, sizeof(*utrd));
+-	dma_sync(DMA_UCD, sizeof(*ucd));
++	dma_sync(DMA_UTRL, 64u);
++	dma_sync(ucd_off, sizeof(*ucd));
+ 	uint32_t ocs = utrd->dw2 & 0xffu;
+ 	if (out_ocs) {
+ 		*out_ocs = ocs;
+@@ -689,6 +860,109 @@ ufs_mtk_cold_reinit(void)
+ 	return 0;
+ }
+ 
++static int
++ufs_dme_get(uint32_t cmd, uint32_t attr, uint32_t *out)
++{
++	int err = ufs_send_uic(cmd, attr << 16, 0, 0, IS_UCCS);
++	if (err == 0 && out != NULL) {
++		*out = ufs_rd(REG_UICCMDARG3);
++	}
++	return err;
++}
++
++static int
++ufs_mtk_try_pmc(uint32_t gear_tx, uint32_t gear_rx, uint32_t lane_tx, uint32_t lane_rx, uint32_t hs_rate)
++{
++	ufs_wr(REG_AHIT, 0);
++	if (ufs_send_uic(DME_SET, PA_RXGEAR << 16, 0, gear_rx, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_ACTIVERXDATALANES << 16, 0, lane_rx, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_RXTERMINATION << 16, 0, 1u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_TXGEAR << 16, 0, gear_tx, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_ACTIVETXDATALANES << 16, 0, lane_tx, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_TXTERMINATION << 16, 0, 1u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_HSSERIES << 16, 0, hs_rate, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_PWRMODEUSERDATA0 << 16, 0, 8191u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_PWRMODEUSERDATA1 << 16, 0, 65535u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_PWRMODEUSERDATA2 << 16, 0, 32767u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_PWRMODEUSERDATA3 << 16, 0, 8191u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_PWRMODEUSERDATA4 << 16, 0, 65535u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, PA_PWRMODEUSERDATA5 << 16, 0, 32767u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, DME_LOCAL_FC0_TIMEOUT << 16, 0, 8191u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, DME_LOCAL_TC0_TIMEOUT << 16, 0, 65535u, IS_UCCS) != 0 ||
++	    ufs_send_uic(DME_SET, DME_LOCAL_AFC0_TIMEOUT << 16, 0, 32767u, IS_UCCS) != 0) {
++		return EIO;
++	}
++	uint32_t pm = (UFS_FAST_MODE << 4) | UFS_FAST_MODE;
++	int err = ufs_send_uic(DME_SET, PA_PWRMODE << 16, 0, pm, IS_UCCS | IS_UPMS);
++	if (err != 0) {
++		return err;
++	}
++	uint32_t upmcrs = (ufs_rd(REG_HCS) >> HCS_UPMCRS_SHIFT) & HCS_UPMCRS_MASK;
++	if (upmcrs != PWR_LOCAL) {
++		printf("SWEET UFS: PMC HS-G%u/%u rate %u upmcrs 0x%x\n", gear_tx, gear_rx, hs_rate, upmcrs);
++		return EIO;
++	}
++	return 0;
++}
++
++static void
++ufs_mtk_upgrade_pwr_mode(void)
++{
++	if (!ufs_is_mtk_board() || !su.hs_enable) {
++		return;
++	}
++	uint32_t lver = 0, cur_pm = 0, cur_tx = 0, cur_rx = 0, cur_rate = 0, cur_ltx = 0, cur_lrx = 0;
++	uint32_t lane_tx = 0, lane_rx = 0, max_rx = 0, max_tx = 0;
++	(void)ufs_dme_get(DME_GET, PA_LOCALVERINFO, &lver);
++	(void)ufs_dme_get(DME_GET, PA_PWRMODE, &cur_pm);
++	(void)ufs_dme_get(DME_GET, PA_TXGEAR, &cur_tx);
++	(void)ufs_dme_get(DME_GET, PA_RXGEAR, &cur_rx);
++	(void)ufs_dme_get(DME_GET, PA_HSSERIES, &cur_rate);
++	(void)ufs_dme_get(DME_GET, PA_ACTIVETXDATALANES, &cur_ltx);
++	(void)ufs_dme_get(DME_GET, PA_ACTIVERXDATALANES, &cur_lrx);
++	printf("SWEET UFS: link initial unipro 0x%x pm 0x%x tx G%u/%u rx G%u/%u rate %u\n",
++	    lver & 0xfu, cur_pm, cur_tx, cur_ltx, cur_rx, cur_lrx, cur_rate);
++
++	if (ufs_dme_get(DME_GET, PA_CONNECTEDTXDATALANES, &lane_tx) != 0 ||
++	    ufs_dme_get(DME_GET, PA_CONNECTEDRXDATALANES, &lane_rx) != 0 ||
++	    lane_tx == 0 || lane_rx == 0 || lane_tx != lane_rx) {
++		printf("SWEET UFS: skip PMC (connected lanes tx=%u rx=%u)\n", lane_tx, lane_rx);
++		return;
++	}
++	if (ufs_dme_get(DME_GET, PA_MAXRXHSGEAR, &max_rx) != 0 ||
++	    ufs_dme_get(DME_PEER_GET, PA_MAXRXHSGEAR, &max_tx) != 0 ||
++	    max_rx == 0 || max_tx == 0) {
++		printf("SWEET UFS: skip PMC (max HS gear tx=%u rx=%u)\n", max_tx, max_rx);
++		return;
++	}
++	uint32_t gear_tx = MIN(max_tx, UFS_HS_MAX_GEAR);
++	uint32_t gear_rx = MIN(max_rx, UFS_HS_MAX_GEAR);
++	uint32_t target_pm = (UFS_FAST_MODE << 4) | UFS_FAST_MODE;
++	if (cur_pm == target_pm && cur_tx == gear_tx && cur_rx == gear_rx &&
++	    cur_ltx == lane_tx && cur_lrx == lane_rx && cur_rate == UFS_HS_RATE_B) {
++		printf("SWEET UFS: link already HS-G%uB x%u\n", gear_tx, lane_tx);
++		return;
++	}
++	uint32_t rate = UFS_HS_RATE_B;
++	int err = ufs_mtk_try_pmc(gear_tx, gear_rx, lane_tx, lane_rx, rate);
++	if (err != 0) {
++		rate = UFS_HS_RATE_A;
++		err = ufs_mtk_try_pmc(gear_tx, gear_rx, lane_tx, lane_rx, rate);
++	}
++	if (err != 0) {
++		printf("SWEET UFS: PMC failed (%d), keeping initial link mode\n", err);
++		return;
++	}
++	uint32_t ocs = 0;
++	int nerr = ufs_nop_out(&ocs);
++	(void)ufs_dme_get(DME_GET, PA_PWRMODE, &cur_pm);
++	(void)ufs_dme_get(DME_GET, PA_TXGEAR, &cur_tx);
++	(void)ufs_dme_get(DME_GET, PA_RXGEAR, &cur_rx);
++	(void)ufs_dme_get(DME_GET, PA_HSSERIES, &cur_rate);
++	printf("SWEET UFS: link upgraded pm 0x%x HS-G%u/%u rate %c x%u (nop %d ocs 0x%x)\n",
++	    cur_pm, cur_tx, cur_rx, cur_rate == UFS_HS_RATE_B ? 'B' : 'A', lane_tx, nerr, ocs);
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -772,8 +1046,12 @@ ufs_take_over_host(void)
+ 		}
+ 		hcs = ufs_rd(REG_HCS);
+ 	}
+-	printf("SWEET UFS: host ready at 0x%llx ver 0x%x cap 0x%x hcs 0x%x irq %u%s\n",
+-	    su.regs_pa, ver, cap, hcs, su.irq_intid,
++	uint32_t hw_slots = ((cap & 0x1fu) + 2u) / 2u;
++	uint32_t want_qd = su.req_qd ? su.req_qd : UFS_MAX_SLOTS;
++	su.nslots = MIN(want_qd, MIN(UFS_MAX_SLOTS, MAX(1u, hw_slots)));
++	ufs_mtk_upgrade_pwr_mode();
++	printf("SWEET UFS: host ready at 0x%llx ver 0x%x cap 0x%x hcs 0x%x irq %u qd %u%s\n",
++	    su.regs_pa, ver, cap, hcs, su.irq_intid, su.nslots,
+ 	    (cap & CAP_LSDBS_BIT29) ? " (lsdbs-bit29-quirk)" : "");
+ 	return 0;
+ }
+@@ -821,36 +1099,42 @@ sweet_ufs_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 
+-	lck_mtx_lock(&sweet_ufs_lock);
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint64_t lba = pos / UFS_BLOCK;
+ 		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
+-		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
++		uint32_t want = MIN(count - done, SLOT_BOUNCE_SIZE - skip);
+ 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
+-		void *bounce = (void *)(su.dma + DMA_BOUNCE);
++		bool rmw = !rd && (skip || (want % UFS_BLOCK));
++		if (rmw) {
++			lck_mtx_lock(&sweet_ufs_rmw_lock);
++		}
++		uint32_t slot = ufs_alloc_slot(!rd);
++		void *bounce = ufs_slot_bounce(slot);
+ 		if (rd) {
+-			error = ufs_read_blocks(su.first_block + lba, blocks);
++			error = ufs_read_blocks_slot(slot, su.first_block + lba, blocks);
+ 			if (!error) {
+ 				memcpy(vaddr + done, (const char *)bounce + skip, want);
+ 			}
+ 		} else {
+-			/* Partial device blocks at either end: read, merge, write back. */
+-			if (skip || (want % UFS_BLOCK)) {
+-				error = ufs_read_blocks(su.first_block + lba, blocks);
++			if (rmw) {
++				error = ufs_read_blocks_slot(slot, su.first_block + lba, blocks);
+ 			}
+ 			if (!error) {
+ 				memcpy((char *)bounce + skip, vaddr + done, want);
+-				error = ufs_write_blocks(su.first_block + lba, blocks);
++				error = ufs_write_blocks_slot(slot, su.first_block + lba, blocks);
+ 			}
+ 		}
++		ufs_free_slot(slot, !rd);
++		if (rmw) {
++			lck_mtx_unlock(&sweet_ufs_rmw_lock);
++		}
+ 		if (error) {
+ 			break;
+ 		}
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
+-	lck_mtx_unlock(&sweet_ufs_lock);
+ 	buf_unmap(bp);
+ 
+ done:
+@@ -894,16 +1178,17 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		if (!su.writable) {
+ 			return 0;
+ 		}
+-		lck_mtx_lock(&sweet_ufs_lock);
+-		int error = ufs_sync_cache();
+-		lck_mtx_unlock(&sweet_ufs_lock);
++		ufs_drain_writes();
++		uint32_t slot = ufs_alloc_slot(false);
++		int error = ufs_sync_cache_slot(slot);
++		ufs_free_slot(slot, false);
+ 		return error;
+ 	}
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+-		*o = BOUNCE_SIZE / su.secsize;
++		*o = SLOT_BOUNCE_SIZE / su.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
++		*o = su.writable ? SLOT_BOUNCE_SIZE / su.secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -1121,7 +1406,7 @@ ufs_probe_lun(uint8_t lun, const char *want, bool log_parts)
+ 	uint32_t blklen = 0;
+ 
+ 	su.lun = lun;
+-	for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++	for (int i = 0; i < 3 && (error = ufs_scsi_slot(0, tur, sizeof(tur), 0, false)); i++) {
+ 	}
+ 	if (error) {
+ 		return error;
+@@ -1192,11 +1477,23 @@ sweet_ufs_init_internal(bool force_probe_only)
+ 		rw = 0;
+ 	}
+ 
+-	uint32_t cache = 0, wait = 0;
++	uint32_t cache = 0, wait = (su.irq_intid != 0) ? 1u : 0u;
++	uint32_t hs = 1u, irq = 1u, qd = UFS_MAX_SLOTS;
+ 	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
+ 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
++	PE_parse_boot_argn("ufshs", &hs, sizeof(hs));
++	PE_parse_boot_argn("ufsirq", &irq, sizeof(irq));
++	PE_parse_boot_argn("ufsqd", &qd, sizeof(qd));
++	if (qd < 1u) {
++		qd = 1u;
++	} else if (qd > UFS_MAX_SLOTS) {
++		qd = UFS_MAX_SLOTS;
++	}
+ 	su.cache = (cache == 1);
+-	su.wait = (wait == 1);
++	su.wait = (wait != 0);
++	su.hs_enable = (hs != 0);
++	su.irq_enable = (irq != 0);
++	su.req_qd = qd;
+ 
+ 	if (!su.host_ready) {
+ 		su.regs_pa = pa;
+@@ -1261,6 +1558,17 @@ sweet_ufs_init_internal(bool force_probe_only)
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+ 	su.writable = (rw != 0 && !su.dt_read_only && !su.probe_only);
++	if (su.irq_enable && su.irq_intid != 0 && !su.irq_ready) {
++		int ierr = sweet_ufs_irq_attach(su.irq_intid, sweet_ufs_intr);
++		if (ierr == 0) {
++			ufs_wr(REG_IS, ufs_rd(REG_IS));
++			ufs_wr(REG_IE, IS_UTRCS);
++			su.irq_ready = true;
++			printf("SWEET UFS: IRQ INTID %u enabled (qd %u)\n", su.irq_intid, su.nslots);
++		} else {
++			printf("SWEET UFS: IRQ INTID %u attach failed (%d), using polling\n", su.irq_intid, ierr);
++		}
++	}
+ 	su.ready = true;
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+@@ -1371,7 +1679,6 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+ 	uint64_t flushed = 0, seq = 0;
+-	void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+@@ -1384,15 +1691,16 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 		uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
+ 		int error = 0;
+ 
+-		lck_mtx_lock(&sweet_ufs_lock);
++		uint32_t slot = ufs_alloc_slot(true);
++		void *bounce = ufs_slot_bounce(slot);
+ 		while (pos < total && !error) {
+ 			uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
+ 			uint32_t blk = off / UFS_BLOCK;
+ 			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
+ 			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
+-			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
++			    (uint64_t)(SLOT_BOUNCE_SIZE / UFS_BLOCK));
+ 			memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
+-			error = ufs_write_blocks(base + 1 + blk, n);
++			error = ufs_write_blocks_slot(slot, base + 1 + blk, n);
+ 			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
+ 		}
+ 		if (!error) {
+@@ -1402,12 +1710,15 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			};
+ 			bzero(bounce, UFS_BLOCK);
+ 			memcpy(bounce, &h, sizeof(h));
+-			error = ufs_write_blocks(base, 1);
++			error = ufs_write_blocks_slot(slot, base, 1);
+ 		}
++		ufs_free_slot(slot, true);
+ 		if (!error) {
+-			error = ufs_sync_cache();
++			ufs_drain_writes();
++			uint32_t sslot = ufs_alloc_slot(false);
++			error = ufs_sync_cache_slot(sslot);
++			ufs_free_slot(sslot, false);
+ 		}
+-		lck_mtx_unlock(&sweet_ufs_lock);
+ 		if (error) {
+ 			printf("SWEET LOG: write failed (%d), stopping\n", error);
+ 			return;
+diff --git a/iokit/Kernel/arm/SweetGIC.cpp b/iokit/Kernel/arm/SweetGIC.cpp
+index acc37f9..cef6f5b 100644
+--- a/iokit/Kernel/arm/SweetGIC.cpp
++++ b/iokit/Kernel/arm/SweetGIC.cpp
+@@ -283,4 +283,69 @@ SweetGIC::enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *
+ 	uint32_t n = (uint32_t)vectorNumber;
+ 	wr32(GICD_ISENABLER(n), 1u << (n % 32u));
+ }
++
++static IOService *gSweetUfsIrqNub;
++static void (*gSweetUfsIrqFn)(void);
++
++static void
++sweetUfsInterrupt(OSObject *target __unused, void *refCon __unused, IOService *nub __unused, int source __unused)
++{
++	if (gSweetUfsIrqFn != NULL) {
++		gSweetUfsIrqFn();
++	}
++}
++
++extern "C" int
++sweet_ufs_irq_attach(uint32_t intid, void (*fn)(void))
++{
++	if (fn == NULL || intid < FIRST_SPI || intid >= MAX_INTID) {
++		return 22;
++	}
++	if (gSweetUfsIrqNub != NULL) {
++		gSweetUfsIrqFn = fn;
++		return 0;
++	}
++	IORegistryEntry *e = IORegistryEntry::fromPath("/arm-io/ufs", gIODTPlane);
++	if (e == NULL) {
++		e = IORegistryEntry::fromPath("/sweet-ufs", gIODTPlane);
++	}
++	IOService *nub = OSDynamicCast(IOService, e);
++	if (nub == NULL) {
++		OSSafeReleaseNULL(e);
++		return 2;
++	}
++	OSDictionary *match = IOService::serviceMatching("SweetGIC");
++	IOService *gic = match != NULL ? IOService::copyMatchingService(match) : NULL;
++	OSSafeReleaseNULL(match);
++	const OSSymbol *name = (gic != NULL && gic->getProvider() != NULL) ? IODTInterruptControllerName(gic->getProvider()) : NULL;
++	OSSafeReleaseNULL(gic);
++	if (name == NULL) {
++		nub->release();
++		return 19;
++	}
++	if (nub->getProperty(gIOInterruptControllersKey) == NULL) {
++		uint32_t cells[2] = { intid, IRQ_TYPE_LEVEL_HIGH };
++		OSData *spec = OSData::withBytes(cells, sizeof(cells));
++		OSArray *ctls = OSArray::withObjects((const OSObject **)&name, 1);
++		OSArray *specs = spec != NULL ? OSArray::withObjects((const OSObject **)&spec, 1) : NULL;
++		if (ctls != NULL && specs != NULL) {
++			nub->setProperty(gIOInterruptControllersKey, ctls);
++			nub->setProperty(gIOInterruptSpecifiersKey, specs);
++		}
++		OSSafeReleaseNULL(spec);
++		OSSafeReleaseNULL(ctls);
++		OSSafeReleaseNULL(specs);
++	}
++	name->release();
++	gSweetUfsIrqFn = fn;
++	IOReturn ret = nub->registerInterrupt(0, nub, sweetUfsInterrupt, NULL);
++	if (ret != kIOReturnSuccess) {
++		gSweetUfsIrqFn = NULL;
++		nub->release();
++		return 5;
++	}
++	nub->enableInterrupt(0);
++	gSweetUfsIrqNub = nub;
++	return 0;
++}
+ #endif

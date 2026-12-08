@@ -1,0 +1,121 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index 1b3361e..1962e32 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -44,6 +44,14 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+         -Warray-bounds-pointer-arithmetic
+ SFLAGS+= -include meta_features.h
+ 
++ifeq ($(CURRENT_MACHINE_CONFIG),SWEET)
++SWEET_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/sweet_libpthread
++SWEET_PTHREAD_INC = -I$(SWEET_PTHREAD_ROOT) -I$(SWEET_PTHREAD_ROOT)/private -I$(SWEET_PTHREAD_ROOT)/include
++sweet_pthread_init.o_INCFLAGS = $(SWEET_PTHREAD_INC)
++sweet_pthread_support.o_INCFLAGS = $(SWEET_PTHREAD_INC)
++sweet_pthread_synch.o_INCFLAGS = $(SWEET_PTHREAD_INC)
++endif
++
+ #
+ # Directories for mig generated files
+ #
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1c599f1..ef67361 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -376,6 +376,9 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/sweet_pthread_init.c	standard
++bsd/pthread/sweet_pthread_support.c	standard
++bsd/pthread/sweet_pthread_synch.c	standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+diff --git a/bsd/pthread/sweet_pthread_compat.h b/bsd/pthread/sweet_pthread_compat.h
+new file mode 100644
+index 0000000..a0ca2a0
+--- /dev/null
++++ b/bsd/pthread/sweet_pthread_compat.h
+@@ -0,0 +1,17 @@
++#ifndef SWEET_PTHREAD_COMPAT_H
++#define SWEET_PTHREAD_COMPAT_H
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#define __PTHREAD_EXPOSE_INTERNALS__ 1
++#define NEEDS_SCHED_CALL_T 1
++
++#define vm_fault vm_fault_external
++
++#define pthread_kern sweet_pthread_kern
++#define current_uthread sweet_pthread_current_uthread
++#define pthread_start sweet_pthread_start
++#define pthread_stop sweet_pthread_stop
++
++extern void *sweet_pthread_log_image __asm("__mh_execute_header");
++#define __dso_handle sweet_pthread_log_image
++#endif
+diff --git a/bsd/pthread/sweet_pthread_init.c b/bsd/pthread/sweet_pthread_init.c
+new file mode 100644
+index 0000000..a39f2f2
+--- /dev/null
++++ b/bsd/pthread/sweet_pthread_init.c
+@@ -0,0 +1,23 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_pthread_compat.h"
++#include "sweet_libpthread/kern/kern_init.c"
++
++_Static_assert(sizeof(struct ksyn_waitq_element) == 56,
++    "update SWEET ksyn storage in sys/pthread_internal.h");
++
++#define XNU_KERNEL_PRIVATE 1
++#include <kern/startup.h>
++#include <pexpert/pexpert.h>
++
++__startup_func
++static void
++sweet_pthread_register(void)
++{
++	kern_return_t kr = sweet_pthread_start(NULL, NULL);
++	if (kr != KERN_SUCCESS || sweet_pthread_kern == NULL) {
++		panic("SWEET: pthread provider registration failed: %d", kr);
++	}
++	kprintf("SWEET pthread: libpthread-536 registered\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, sweet_pthread_register);
++#endif
+diff --git a/bsd/pthread/sweet_pthread_support.c b/bsd/pthread/sweet_pthread_support.c
+new file mode 100644
+index 0000000..ab3baa2
+--- /dev/null
++++ b/bsd/pthread/sweet_pthread_support.c
+@@ -0,0 +1,4 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_pthread_compat.h"
++#include "sweet_libpthread/kern/kern_support.c"
++#endif
+diff --git a/bsd/pthread/sweet_pthread_synch.c b/bsd/pthread/sweet_pthread_synch.c
+new file mode 100644
+index 0000000..6d88586
+--- /dev/null
++++ b/bsd/pthread/sweet_pthread_synch.c
+@@ -0,0 +1,4 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_pthread_compat.h"
++#include "sweet_libpthread/kern/kern_synch.c"
++#endif
+diff --git a/bsd/sys/pthread_internal.h b/bsd/sys/pthread_internal.h
+index 42e23d8..236d6ca 100644
+--- a/bsd/sys/pthread_internal.h
++++ b/bsd/sys/pthread_internal.h
+@@ -34,7 +34,11 @@
+ 
+ struct ksyn_waitq_element {
+ #if __LP64__
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	char opaque[56];
++#else
+ 	char opaque[48];
++#endif
+ #else
+ 	char opaque[32];
+ #endif

@@ -1,0 +1,2047 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index c64e636..3aeefa0 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -153,6 +153,37 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <pexpert/pexpert.h>
++static char sweet_null_names[128];
++static int sweet_null_parsed;
++
++static bool
++sweet_null_tee(char *name, size_t len)
++{
++	if (!sweet_null_parsed) {
++		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
++			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
++		}
++		sweet_null_parsed = 1;
++	}
++	proc_selfname(name, (int)len);
++	size_t n = strlen(name);
++	for (const char *t = sweet_null_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++#endif
++
+ int
+ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ {
+@@ -216,6 +247,22 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 			if (rw == UIO_READ) {
+ 				return 0;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			{
++				char name[32];
++				if (sweet_null_tee(name, sizeof(name))) {
++					char buf[256];
++					c = MIN(uio_curriovlen(uio), sizeof(buf));
++					error = uiomove(buf, (int)c, uio);
++					if (error) {
++						break;
++					}
++					printf("|%s| %.*s%s", name, (int)c, buf,
++					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
++					continue;
++				}
++			}
++#endif
+ 			c = uio_curriovlen(uio);
+ 
+ 			error = 0; /* Always succeeds, always consumes all input */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index fc185bb..c24037c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -687,6 +687,10 @@ bsd_init(void)
+ 	 */
+ 	bsd_init_kprintf("calling bsd_bufferinit\n");
+ 	bsd_bufferinit();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void viva_usb_probe(void);
++	viva_usb_probe();
++#endif
+ 
+ 	/*
+ 	 * Initialize the calendar.
+@@ -697,6 +701,14 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void sweet_amfi_policy_register(void);
++	sweet_amfi_policy_register();
++#endif
++#if SWEET_HFS
++	extern void sweet_hfs_register(void);
++	sweet_hfs_register();
++#endif
+ 
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+@@ -876,6 +888,12 @@ bsd_init(void)
+ 
+ 	bsd_init_kprintf("calling inittodr\n");
+ 	inittodr(0);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void viva_usb_probe(void);
++	extern void sweet_ufs_early_probe(void);
++	viva_usb_probe();
++	sweet_ufs_early_probe();
++#endif
+ 
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+@@ -942,9 +960,15 @@ bsd_init(void)
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			if (autherr) {
++				printf("SWEET: root volume is not authenticated (error %d); continuing unsealed\n", autherr);
++			}
++#else
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
++#endif
+ 		}
+ 	}
+ 
+diff --git a/bsd/kern/kern_core.c b/bsd/kern/kern_core.c
+index f91c86d..1c5b5cf 100644
+--- a/bsd/kern/kern_core.c
++++ b/bsd/kern/kern_core.c
+@@ -116,7 +116,7 @@ kern_return_t thread_getstatus(thread_t act, int flavor,
+     thread_state_t tstate, mach_msg_type_number_t *count);
+ void task_act_iterate_wth_args(task_t, void (*)(thread_t, void *), void *);
+ 
+-#ifdef SECURE_KERNEL
++#if defined(SECURE_KERNEL) || defined(ARM64_BOARD_CONFIG_SWEET)
+ __XNU_PRIVATE_EXTERN int do_coredump = 0;       /* default: don't dump cores */
+ #else
+ __XNU_PRIVATE_EXTERN int do_coredump = 1;       /* default: dump cores */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6bde2a7..ed16cb5 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5900,6 +5900,40 @@ bad:
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static const char viva_inject_env[] = "DYLD_INSERT_LIBRARIES=/var/jb/usr/lib/MindOneDisplay18.dylib";
++
++static bool
++viva_inject_wanted(struct image_params *imgp)
++{
++	static int inject = -1;
++	static uint32_t logged;
++	if (inject < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("vivainject", &v, sizeof(v));
++		inject = v != 0;
++	}
++	if (!inject || imgp->ip_vp == NULLVP) {
++		return false;
++	}
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	int len = MAXPATHLEN;
++	bool want = false;
++	if (path != NULL && vn_getpath(imgp->ip_vp, path, &len) == 0) {
++		want = strnstr(path, ".app/", MAXPATHLEN) != NULL ||
++		    strnstr(path, "InputUI", MAXPATHLEN) != NULL;
++		if (want && logged < 32) {
++			logged++;
++			printf("VIVA INJECT: %s\n", path);
++		}
++	}
++	if (path != NULL) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	return want;
++}
++#endif
++
+ /*
+  * exec_extract_strings
+  *
+@@ -6072,7 +6106,9 @@ exec_extract_strings(struct image_params *imgp)
+ 	imgp->ip_endargv = imgp->ip_strendp;
+ 	imgp->ip_envc = 0;
+ 
+-	/* Now, get the environment */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	bool viva_has_insert = false;
++#endif
+ 	while (envv != 0LL) {
+ 		user_addr_t     env;
+ 
+@@ -6085,20 +6121,39 @@ exec_extract_strings(struct image_params *imgp)
+ 		if (env == 0LL) {
+ 			break;
+ 		}
+-		/*
+-		 * av[n...] = env[n]
+-		 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		char *viva_start = imgp->ip_strendp;
++#endif
+ 		error = exec_add_user_string(imgp, env, imgp->ip_seg, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (strncmp(viva_start, "DYLD_INSERT_LIBRARIES=", 22) == 0) {
++			viva_has_insert = true;
++		}
++#endif
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (!viva_has_insert && viva_inject_wanted(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(viva_inject_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
+ 		if (imgp->ip_argspace < new_ptr_size) {
+ 			error = E2BIG;
+ 			goto bad;
+ 		}
+-		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
++		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+ 	}
++#endif
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+@@ -7849,9 +7904,13 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				error = EACCES;
+ 				goto done;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			printf("exec %s\n", p->p_name);
++#else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+ 			    "boot-arg set to true\n", p->p_name);
++#endif
+ 		} else if (psa->psa_platform != PLATFORM_IOS) {
+ 			/* Simulator binary spawned with wrong platform */
+ 			signature_failure_reason = os_reason_create(OS_REASON_EXEC,
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index d5d5b16..82bbe0b 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1935,6 +1935,19 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		subcode = ut->uu_subcode;
+ 		etype = ut->uu_exception;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (p == current_proc()) {
++			extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
++			sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
++			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
++			if (PROC_HAS_EXITREASON(p)) {
++				char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
++				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++				    desc != NULL ? desc : "(none)");
++			}
++		}
++#endif
+ 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
+ 		if (etype != EXC_RESOURCE || etype != EXC_GUARD) {
+ 			etype = EXC_CRASH;
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index c521960..5dc3df8 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -525,7 +525,7 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		 * Deprecated variables.  We still support these for
+ 		 * backwards compatibility purposes only.
+ 		 */
+-#if XNU_TARGET_OS_OSX && defined(__arm64__)
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM64_BOARD_CONFIG_SWEET)
+ 	/* The following two are kludged for backward
+ 	 * compatibility. Use hw.product/hw.target for something
+ 	 * consistent instead. */
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 060913a..f9e4d4f 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -6288,7 +6288,7 @@ out:
+ 	return error;
+ }
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX || defined(ARM64_BOARD_CONFIG_SWEET)
+ /*
+  * Freeze the specified process (provided in args->pid), or find and freeze a PID.
+  * When a process is specified, this call is blocking, otherwise we wake up the
+@@ -6311,9 +6311,13 @@ pid_hibernate(struct proc *p __unused, struct pid_hibernate_args *args, int *ret
+ 
+ #ifndef CONFIG_FREEZE
+ 	if (pid != -2) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		error = 0;
++#else
+ 		os_log(OS_LOG_DEFAULT, "%s: pid %d not supported when freezer is disabled.",
+ 		    __func__, pid);
+ 		error = ENOTSUP;
++#endif
+ 	}
+ #else
+ 
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 405dd5a..843d180 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -1,10 +1,40 @@
++
++
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
++#include <sys/codesign.h>
++#include <sys/mount.h>
++#include <sys/priv.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#include <sys/ubc_internal.h>
++#include <sys/vnode.h>
++#include <security/mac_policy.h>
++
++
++void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
++void *sweet_entitlements_copy_dict(const void *ent);
++bool sweet_entitlements_copy_xml(const void *ent, CS_GenericBlob **out);
++bool sweet_entitlements_bool(const void *ent, const char *name);
++bool sweet_entitlements_string(const void *ent, const char *name, const char *value);
++void *sweet_entitlements_copy_object(const void *ent, const char *name);
++unsigned int sweet_entitlements_count(const void *ent);
++extern void osobject_release(void *object);
++
++
++static TUNABLE(uint32_t, sweet_amfi_debug, "sweet_amfi_debug", 0);
++
++
++static void *
++sweet_proc_entitlements(proc_t proc)
++{
++	struct cs_blob *blob = csproc_get_blob(proc);
++	return blob != NULL ? csblob_os_entitlements_get(blob) : NULL;
++}
+ 
+ static void
+ sweet_amfi_entitlements_invalidate(__unused void *os_entitlements)
+@@ -13,9 +43,9 @@ sweet_amfi_entitlements_invalidate(__unused void *os_entitlements)
+ }
+ 
+ static void *
+-sweet_amfi_entitlements_as_dict(__unused void *os_entitlements)
++sweet_amfi_entitlements_as_dict(void *os_entitlements)
+ {
+-	return NULL;
++	return sweet_entitlements_copy_dict(os_entitlements);
+ }
+ 
+ static CEError_t
+@@ -34,10 +64,9 @@ sweet_amfi_entitlements_get_transmuted(__unused void *os_entitlements,
+ }
+ 
+ static bool
+-sweet_amfi_entitlements_get_xml(__unused void *os_entitlements,
+-    __unused CS_GenericBlob **blob)
++sweet_amfi_entitlements_get_xml(void *os_entitlements, CS_GenericBlob **blob)
+ {
+-	return false;
++	return sweet_entitlements_copy_xml(os_entitlements, blob);
+ }
+ 
+ static bool
+@@ -68,6 +97,39 @@ sweet_amfi_adjust_with_monitor(__unused void *os_entitlements,
+ 	return KERN_NOT_SUPPORTED;
+ }
+ 
++
++static void
++sweet_amfi_attach_entitlements(struct cs_blob *code_signing_blob)
++{
++	void *xml = NULL;
++	size_t xml_len = 0;
++
++	if (csblob_get_entitlements(code_signing_blob, &xml, &xml_len) != 0) {
++		printf("SWEET AMFI: %s: entitlements do not match the code directory, granting none\n",
++		    csblob_get_identity(code_signing_blob));
++		return;
++	}
++	if (xml == NULL) {
++		return;
++	}
++	void *ent = sweet_entitlements_create(xml, xml_len);
++	if (ent == NULL) {
++		printf("SWEET AMFI: %s: unreadable entitlements (%zu bytes), granting none\n",
++		    csblob_get_identity(code_signing_blob), xml_len);
++		return;
++	}
++	if (sweet_amfi_debug) {
++
++		printf("SWEET AMFI: %s: %u entitlements (test: bool %d string %d array %d)\n",
++		    csblob_get_identity(code_signing_blob), sweet_entitlements_count(ent),
++		    sweet_entitlements_bool(ent, "com.apple.private.sweet.test-bool"),
++		    sweet_entitlements_string(ent, "com.apple.private.sweet.test-string", "hello"),
++		    sweet_entitlements_string(ent, "com.apple.private.sweet.test-array", "two"));
++	}
++	csblob_os_entitlements_set(code_signing_blob, ent);
++	osobject_release(ent);
++}
++
+ static kern_return_t
+ sweet_amfi_adjust_without_monitor(__unused void *os_entitlements,
+     __unused struct cs_blob *code_signing_blob)
+@@ -77,51 +139,52 @@ sweet_amfi_adjust_without_monitor(__unused void *os_entitlements,
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_boolean(__unused const void *os_entitlements,
+-    __unused const char *entitlement_name)
++sweet_amfi_query_boolean(const void *os_entitlements, const char *entitlement_name)
+ {
+-	return KERN_DENIED;
++	return sweet_entitlements_bool(os_entitlements, entitlement_name) ? KERN_SUCCESS : KERN_DENIED;
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_boolean_with_proc(__unused const proc_t proc,
+-    __unused const char *entitlement_name)
++sweet_amfi_query_boolean_with_proc(const proc_t proc, const char *entitlement_name)
+ {
+-	return KERN_DENIED;
++	return sweet_amfi_query_boolean(sweet_proc_entitlements(proc), entitlement_name);
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_string(__unused const void *os_entitlements,
+-    __unused const char *entitlement_name, __unused const char *entitlement_value)
++sweet_amfi_query_string(const void *os_entitlements,
++    const char *entitlement_name, const char *entitlement_value)
+ {
+-	return KERN_DENIED;
++	return sweet_entitlements_string(os_entitlements, entitlement_name, entitlement_value) ?
++	       KERN_SUCCESS : KERN_DENIED;
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_string_with_proc(__unused const proc_t proc,
+-    __unused const char *entitlement_name, __unused const char *entitlement_value)
++sweet_amfi_query_string_with_proc(const proc_t proc,
++    const char *entitlement_name, const char *entitlement_value)
+ {
+-	return KERN_DENIED;
++	return sweet_amfi_query_string(sweet_proc_entitlements(proc), entitlement_name,
++	           entitlement_value);
+ }
+ 
+ static kern_return_t
+-sweet_amfi_copy_object(__unused const void *os_entitlements,
+-    __unused const char *entitlement_name, void **entitlement_object)
++sweet_amfi_copy_object(const void *os_entitlements,
++    const char *entitlement_name, void **entitlement_object)
+ {
++	void *obj = sweet_entitlements_copy_object(os_entitlements, entitlement_name);
+ 	if (entitlement_object) {
+-		*entitlement_object = NULL;
++		*entitlement_object = obj;
++	} else if (obj) {
++		osobject_release(obj);
+ 	}
+-	return KERN_NOT_FOUND;
++	return obj ? KERN_SUCCESS : KERN_NOT_FOUND;
+ }
+ 
+ static kern_return_t
+-sweet_amfi_copy_object_with_proc(__unused const proc_t proc,
+-    __unused const char *entitlement_name, void **entitlement_object)
++sweet_amfi_copy_object_with_proc(const proc_t proc,
++    const char *entitlement_name, void **entitlement_object)
+ {
+-	if (entitlement_object) {
+-		*entitlement_object = NULL;
+-	}
+-	return KERN_NOT_FOUND;
++	return sweet_amfi_copy_object(sweet_proc_entitlements(proc), entitlement_name,
++	           entitlement_object);
+ }
+ 
+ static const amfi_t sweet_amfi = {
+@@ -153,7 +216,163 @@ static void
+ sweet_amfi_register(void)
+ {
+ 	amfi_interface_register(&sweet_amfi);
+-	printf("SWEET AMFI: built-in interface registered (no entitlements)\n");
++	printf("SWEET AMFI: built-in interface registered (XML entitlements)\n");
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
++
++
++static int
++sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
++    __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
++    unsigned int *cs_flags, __unused unsigned int *signer_type,
++    __unused int flags, __unused unsigned int platform,
++    __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
++{
++	mount_t mp = vnode_mount(vp);
++	*cs_flags |= CS_SIGNED;
++	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
++		*cs_flags |= CS_PLATFORM_BINARY;
++	}
++	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
++		sweet_amfi_attach_entitlements(cs_blob);
++	}
++	return 0;
++}
++
++
++static uint64_t sweet_sandbox_seen;
++
++static int
++sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++{
++	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
++		sweet_sandbox_seen |= 1ULL << call;
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Sandbox: %s op %d\n", name, call);
++	}
++	switch (call) {
++	case 4:
++	case 5:
++	case 6:
++	case 0x43:
++		return ENOENT;
++	default:
++		return 0;
++	}
++}
++
++static const struct mac_policy_ops sweet_amfi_mac_ops = {
++	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
++};
++
++
++#define SWEET_PRIV_LOG_MAX      64
++static struct {
++	int  priv;
++	char name[20];
++} sweet_priv_logged[SWEET_PRIV_LOG_MAX];
++static int sweet_priv_logged_count;
++
++static int
++sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++{
++	if (priv == PRIV_WORK_INTERVAL) {
++		return 0;
++	}
++	char name[20];
++	proc_selfname(name, sizeof(name));
++	for (int i = 0; i < sweet_priv_logged_count; i++) {
++		if (sweet_priv_logged[i].priv == priv &&
++		    strncmp(sweet_priv_logged[i].name, name, sizeof(name)) == 0) {
++			return EPERM;
++		}
++	}
++	if (sweet_priv_logged_count < SWEET_PRIV_LOG_MAX) {
++		sweet_priv_logged[sweet_priv_logged_count].priv = priv;
++		strlcpy(sweet_priv_logged[sweet_priv_logged_count].name, name, sizeof(name));
++		sweet_priv_logged_count++;
++		printf("SWEET Sandbox: %s privilege %d denied\n", name, priv);
++	}
++	return EPERM;
++}
++
++static const struct mac_policy_ops sweet_sandbox_mac_ops = {
++	.mpo_policy_syscall = sweet_sandbox_syscall,
++	.mpo_priv_grant = sweet_sandbox_priv_grant,
++};
++
++static struct mac_policy_conf sweet_sandbox_mac_conf = {
++	.mpc_name = "Sandbox",
++	.mpc_fullname = "SWEET permissive sandbox stand-in",
++	.mpc_ops = &sweet_sandbox_mac_ops,
++};
++
++static mac_policy_handle_t sweet_sandbox_mac_handle;
++
++static struct mac_policy_conf sweet_amfi_mac_conf = {
++	.mpc_name = "SWEET AMFI",
++	.mpc_fullname = "SWEET built-in Mobile File Integrity",
++	.mpc_ops = &sweet_amfi_mac_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_mac_handle;
++
++#define SWEET_AMFI_DYLD_POLICY_SELF 90
++static uint64_t sweet_amfi_dyld_flags = 0x6b;
++static uint32_t sweet_amfi_dyld_calls;
++
++static int
++sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	if (call != SWEET_AMFI_DYLD_POLICY_SELF) {
++		return ENOPOLICY;
++	}
++	struct {
++		uint64_t    in;
++		user_addr_t out;
++	} a = { 0, 0 };
++	int error = copyin(arg, &a, sizeof(a));
++	if (error == 0) {
++		error = copyout(&sweet_amfi_dyld_flags, a.out, sizeof(sweet_amfi_dyld_flags));
++	}
++	if (sweet_amfi_dyld_calls++ < 4) {
++		printf("SWEET AMFI: dyld policy 0x%llx -> 0x%llx (%d)\n", a.in, sweet_amfi_dyld_flags, error);
++	}
++	return error;
++}
++
++static const struct mac_policy_ops sweet_amfi_dyld_mac_ops = {
++	.mpo_policy_syscall = sweet_amfi_dyld_syscall,
++};
++
++static struct mac_policy_conf sweet_amfi_dyld_mac_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "SWEET dyld policy stand-in",
++	.mpc_ops = &sweet_amfi_dyld_mac_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_dyld_mac_handle;
++
++
++void sweet_amfi_policy_register(void);
++
++void
++sweet_amfi_policy_register(void)
++{
++	int error = mac_policy_register(&sweet_amfi_mac_conf, &sweet_amfi_mac_handle, NULL);
++	printf("SWEET AMFI: platform binary policy %s (%d)\n",
++	    error ? "NOT registered" : "registered", error);
++	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
++	printf("SWEET Sandbox: permissive policy %s (%d)\n",
++	    error ? "NOT registered" : "registered", error);
++	uint32_t inject = 1;
++	PE_parse_boot_argn("vivainject", &inject, sizeof(inject));
++	PE_parse_boot_argn("vivadyldpolicy", &sweet_amfi_dyld_flags, sizeof(sweet_amfi_dyld_flags));
++	if (inject) {
++		error = mac_policy_register(&sweet_amfi_dyld_mac_conf, &sweet_amfi_dyld_mac_handle, NULL);
++		printf("SWEET AMFI: dyld policy %s (%d), flags 0x%llx\n", error ? "NOT registered" : "registered", error,
++		    sweet_amfi_dyld_flags);
++	}
++}
+ #endif
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+index a719915..2e61628 100644
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -650,7 +650,7 @@
+ 432	AUE_NULL	ALL	{ int audit_session_port(au_asid_t asid, user_addr_t portnamep); }
+ 433	AUE_NULL	ALL	{ int pid_suspend(int pid); }
+ 434	AUE_NULL	ALL	{ int pid_resume(int pid); }
+-#if CONFIG_EMBEDDED
++#if CONFIG_EMBEDDED || defined(ARM64_BOARD_CONFIG_SWEET)
+ 435	AUE_NULL	ALL	{ int pid_hibernate(int pid); }
+ #else
+ 435     AUE_NULL        ALL     { int nosys(void); }
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index fe34d1b..5c8acda 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9962,6 +9962,17 @@ renameat(__unused proc_t p, struct renameat_args *uap, __unused int32_t *retval)
+  *	vn_create:???
+  */
+ /* ARGSUSED */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int viva_kern_rename(const char *from, const char *to);
++
++int
++viva_kern_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	    AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
++#endif
++
+ static int
+ mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
+     enum uio_seg segflg)
+@@ -15012,3 +15023,16 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int viva_kern_mkdir(const char *path, int mode);
++
++int
++viva_kern_mkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetAMFI.cpp b/iokit/Kernel/arm/SweetAMFI.cpp
+new file mode 100644
+index 0000000..47545c5
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetAMFI.cpp
+@@ -0,0 +1,76 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <sys/proc.h>
++
++class AppleMobileFileIntegrity : public IOService {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++
++bool
++AppleMobileFileIntegrity::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleMobileFileIntegrityUserClient");
++	registerService();
++	IOLog("SWEET AMFI: AppleMobileFileIntegrity registered (trust cache checks always pass)\n");
++	return true;
++}
++
++class AppleMobileFileIntegrityUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
++
++IOReturn
++AppleMobileFileIntegrityUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++#define SWEET_AMFI_SEL_TRUST_CACHE 6
++
++static uint64_t sweet_amfi_uc_logged;
++
++IOReturn
++AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = (selector == SWEET_AMFI_SEL_TRUST_CACHE) ? kIOReturnSuccess : kIOReturnUnsupported;
++
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (selector >= 64 || !(sweet_amfi_uc_logged & (1ULL << selector))) {
++		if (selector < 64) {
++			sweet_amfi_uc_logged |= 1ULL << selector;
++		}
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AMFI: %s sel %u in %u/%u out %u/%u -> %#x\n", name, selector,
++		    args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize, ret);
++	}
++	return ret;
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index ed51afa..a869c7d 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -1,22 +1,50 @@
++
++
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(SWEET)
+-#include <arm64/proc_reg.h>
+-#include <kern/processor.h>
+-#include <machine/atomic.h>
+-#include <machine/machine_routines.h>
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
++#include <arm64/proc_reg.h>
++#include <machine/atomic.h>
++#include <kern/clock.h>
++#include <kern/processor.h>
++extern "C" void processor_boot(processor_t processor);
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++
++extern "C" void sweet_secondary_entry(void);
++extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++
++class SweetCPU;
++static SweetCPU *sweet_cpus[MAX_CPUS];
++static uint32_t sweet_cpus_registered;
++
++
++static int32_t
++sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000003ULL;
++	register uint64_t x1 __asm__("x1") = target;
++	register uint64_t x2 __asm__("x2") = entry;
++	register uint64_t x3 __asm__("x3") = context;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
+ 
+ class SweetCPU : public IOCPU {
+ 	OSDeclareDefaultStructors(SweetCPU);
+-
+-private:
+-	const OSSymbol *cpuName;
++	const OSSymbol *cpuName = NULL;
++	uint32_t initialized = 0;
++	uint32_t midr = 0;
+ 
+ public:
++	static void startAll(void *arg, wait_result_t result);
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+ 	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
+@@ -33,22 +61,27 @@ bool
+ SweetCPU::start(IOService *provider)
+ {
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+-	const ml_topology_cpu_t *cpu = topology->boot_cpu;
+ 	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
+ 	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
+ 
+ 	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
+-	    logical->unsigned32BitValue() != cpu->cpu_id ||
+-	    *(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++	    logical->unsigned32BitValue() >= topology->num_cpus) {
+ 		return false;
+ 	}
+-	if (topology->num_cpus != 1) {
+-		panic("SWEET CPU: only single-CPU bring-up is supported");
++	const ml_topology_cpu_t *cpu = &topology->cpus[logical->unsigned32BitValue()];
++	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++		return false;
++	}
++
++	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
++	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
++		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
++		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
+ 	if (!IOCPU::start(provider)) {
+ 		return false;
+ 	}
+-	cpuName = OSSymbol::withCStringNoCopy("ARM64");
++	cpuName = OSSymbol::withCStringNoCopy("Helio G99");
+ 	if (cpuName == NULL) {
+ 		return false;
+ 	}
+@@ -72,18 +105,77 @@ SweetCPU::start(IOService *provider)
+ 	if (pmi_handler != NULL) {
+ 		panic("SWEET CPU: PMI routing is not implemented");
+ 	}
+-	if (getCPUState() != kIOCPUStateRunning) {
+-		panic("SWEET CPU: boot CPU failed to reach running state");
++
++	registerService();
++	__atomic_store_n(&sweet_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&sweet_cpus_registered, 1, __ATOMIC_ACQ_REL);
++	if (cpu == topology->boot_cpu) {
++		thread_t thread;
++		result = kernel_thread_start(&SweetCPU::startAll, NULL, &thread);
++		if (result != KERN_SUCCESS) {
++			panic("SWEET CPU: cannot create startup thread: %d", result);
++		}
++		thread_deallocate(thread);
+ 	}
++	return true;
++}
++
++
++void
++SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	uint32_t requested = 1;
++	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
++	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
++	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
++
++	uint64_t deadline;
++	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
++	while (__atomic_load_n(&sweet_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
++		if (mach_absolute_time() > deadline) {
++			for (unsigned int i = 0; i < topology->num_cpus; i++) {
++				if (__atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE) == NULL) {
++					IOLog("SWEET CPU: cpu=%u NOT registered (IOKit matching timeout)\n", i);
++				}
++			}
++			panic("SWEET CPU: CPU registration timeout");
++		}
++		IOSleep(1);
++	}
++
++	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
++		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
++	}
++	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
++		processor_boot(cpu->machProcessor);
++
++		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
++		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
++		    !sweet_cpu_signal_is_enabled(i)) {
++			if (mach_absolute_time() > deadline) {
++				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
++				    i, topology->cpus[i].phys_id);
++				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++			}
++			IOSleep(1);
++		}
++
++		IOLog("SWEET CPU: cpu=%u mpidr=0x%x midr=0x%08x (%s r%up%u) came alive; SGI1 OK\n",
++		    i, topology->cpus[i].phys_id, cpu->midr,
++		    ((cpu->midr >> 4) & 0xfff) == 0xd0b ? "A76" :
++		    ((cpu->midr >> 4) & 0xfff) == 0xd05 ? "A55" : "?",
++		    (cpu->midr >> 20) & 0xf, cpu->midr & 0xf);
++	}
++
+ 	ml_cpu_init_completed();
+-	cpusRunning();
+-	registerService();
++	__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+-
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+-	IOLog("SWEET CPU: boot CPU %u registered, SGI1 verified, initialization complete\n",
+-	    getCPUNumber());
+-	return true;
++	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
++	    topology->num_cpus, topology->num_cpus);
++	thread_terminate(current_thread());
+ }
+ 
+ void
+@@ -97,25 +189,36 @@ void
+ SweetCPU::initCPU(bool boot)
+ {
+ 	if (!boot) {
+-		panic("SWEET CPU: resume is not implemented");
++		panic("SWEET CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
+ 	assert(cpu_number() == (int)getCPUNumber());
+-	assert(ml_get_interrupts_enabled());
++
+ 	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
+ 
++
+ 	signalCPU(this);
+-	ml_wait_for_cpu_signal_to_enable();
+-	assert_ml_cpu_signal_is_enabled(true);
++	if (ml_get_interrupts_enabled()) {
++		ml_wait_for_cpu_signal_to_enable();
++		assert_ml_cpu_signal_is_enabled(true);
++	}
+ 	setCPUState(kIOCPUStateRunning);
++	kprintf("SWEET CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
++	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
++	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
++	midr = (uint32_t)__builtin_arm_rsr64("MIDR_EL1");
++	__atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+ }
+ 
+ void
+ SweetCPU::signalCPU(IOCPU *target)
+ {
+-	if (target != this || cpu_number() != (int)getCPUNumber()) {
+-		panic("SWEET CPU: secondary CPU signalling is not implemented");
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	unsigned int logical = target->getCPUNumber();
++	if (logical >= topology->num_cpus) {
++		panic("SWEET CPU: invalid SGI target %u", logical);
+ 	}
+-	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++
++	uint64_t mpidr = topology->cpus[logical].phys_id;
+ 	unsigned int aff0 = mpidr & 0xff;
+ 	if (aff0 >= 16) {
+ 		panic("SWEET CPU: SGI target requires unsupported range selector");
+@@ -130,9 +233,25 @@ SweetCPU::signalCPU(IOCPU *target)
+ }
+ 
+ kern_return_t
+-SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr __unused)
++SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+-	return KERN_NOT_SUPPORTED;
++	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
++
++	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
++	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
++		panic("SWEET CPU: cpu=%u unsupported restart", getCPUNumber());
++	}
++	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
++	IOLog("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
++	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++	__builtin_arm_dsb(DSB_SY);
++	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++	IOLog("SWEET CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
++
++	if (rc != 0) {
++		panic("SWEET CPU: cpu=%u NOT alive: PSCI CPU_ON rc=%d", getCPUNumber(), rc);
++	}
++	return KERN_SUCCESS;
+ }
+ 
+ void
+diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
+new file mode 100644
+index 0000000..f5fac02
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetEntitlements.cpp
+@@ -0,0 +1,176 @@
++
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <kern/cs_blobs.h>
++
++class SweetEntitlements : public OSObject {
++	OSDeclareDefaultStructors(SweetEntitlements);
++
++public:
++	OSDictionary *dict;
++	CS_GenericBlob *xml;
++	size_t xml_len;
++
++	bool init(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetEntitlements, OSObject);
++
++bool
++SweetEntitlements::init(void)
++{
++	return OSObject::init();
++}
++
++void
++SweetEntitlements::free(void)
++{
++	OSSafeReleaseNULL(dict);
++	if (xml) {
++		kfree_data(xml, xml_len);
++		xml = NULL;
++	}
++	OSObject::free();
++}
++
++static SweetEntitlements *
++sweet_ent(const void *obj)
++{
++	return OSDynamicCast(SweetEntitlements, (OSObject *)(uintptr_t)obj);
++}
++
++extern "C" {
++
++void *
++sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
++{
++	if (blob == NULL || blob_len <= sizeof(CS_GenericBlob) ||
++	    ntohl(blob->magic) != CSMAGIC_EMBEDDED_ENTITLEMENTS ||
++	    ntohl(blob->length) != blob_len) {
++		return NULL;
++	}
++
++
++	size_t text_len = blob_len - sizeof(CS_GenericBlob);
++	char *text = (char *)kalloc_data(text_len + 1, Z_WAITOK);
++	if (text == NULL) {
++		return NULL;
++	}
++	memcpy(text, blob->data, text_len);
++	text[text_len] = '\0';
++	OSObject *parsed = OSUnserializeXML(text, text_len + 1);
++	kfree_data(text, text_len + 1);
++
++	OSDictionary *dict = OSDynamicCast(OSDictionary, parsed);
++	if (dict == NULL) {
++		OSSafeReleaseNULL(parsed);
++		return NULL;
++	}
++
++	SweetEntitlements *ent = OSTypeAlloc(SweetEntitlements);
++	CS_GenericBlob *xml = (CS_GenericBlob *)kalloc_data(blob_len, Z_WAITOK);
++	if (ent == NULL || !ent->init() || xml == NULL) {
++		OSSafeReleaseNULL(ent);
++		if (xml) {
++			kfree_data(xml, blob_len);
++		}
++		dict->release();
++		return NULL;
++	}
++	memcpy(xml, blob, blob_len);
++	ent->dict = dict;
++	ent->xml = xml;
++	ent->xml_len = blob_len;
++	return ent;
++}
++
++
++void *
++sweet_entitlements_copy_dict(const void *obj)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL) {
++		return NULL;
++	}
++	ent->dict->retain();
++	return ent->dict;
++}
++
++
++bool
++sweet_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL) {
++		return false;
++	}
++	CS_GenericBlob *copy = (CS_GenericBlob *)kalloc_data(ent->xml_len, Z_WAITOK);
++	if (copy == NULL) {
++		return false;
++	}
++	memcpy(copy, ent->xml, ent->xml_len);
++	*out = copy;
++	return true;
++}
++
++
++bool
++sweet_entitlements_bool(const void *obj, const char *name)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	return ent != NULL && ent->dict->getObject(name) == kOSBooleanTrue;
++}
++
++
++bool
++sweet_entitlements_string(const void *obj, const char *name, const char *value)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL || value == NULL) {
++		return false;
++	}
++	OSObject *v = ent->dict->getObject(name);
++	OSString *s = OSDynamicCast(OSString, v);
++	if (s != NULL) {
++		return s->isEqualTo(value);
++	}
++	OSArray *a = OSDynamicCast(OSArray, v);
++	for (unsigned int i = 0; a != NULL && i < a->getCount(); i++) {
++		s = OSDynamicCast(OSString, a->getObject(i));
++		if (s != NULL && s->isEqualTo(value)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++
++unsigned int
++sweet_entitlements_count(const void *obj)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	return ent != NULL ? ent->dict->getCount() : 0;
++}
++
++
++void *
++sweet_entitlements_copy_object(const void *obj, const char *name)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	OSObject *v = ent != NULL ? ent->dict->getObject(name) : NULL;
++	if (v != NULL) {
++		v->retain();
++	}
++	return v;
++}
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index b18239c..efbcabe 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -1,3 +1,5 @@
++
++
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(SWEET)
+@@ -13,10 +15,25 @@ public:
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+-	bool getTargetName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
+-	bool getProductName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
++	void getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs) APPLE_KEXT_OVERRIDE;
++	void setUTCTimeOfDay(clock_sec_t secs, clock_nsec_t nsecs) APPLE_KEXT_OVERRIDE;
+ };
+ 
++extern "C" int viva_rtc_read(uint64_t *secs);
++
++void
++SweetPlatformExpert::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
++{
++	uint64_t s = 0;
++	*secs = viva_rtc_read(&s) == 0 ? (clock_sec_t)s : 0;
++	*nsecs = 0;
++}
++
++void
++SweetPlatformExpert::setUTCTimeOfDay(__unused clock_sec_t secs, __unused clock_nsec_t nsecs)
++{
++}
++
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+ 
+ bool
+@@ -28,6 +45,19 @@ SweetPlatformExpert::start(IOService *provider)
+ 	}
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
++	bool has_pwrap = false;
++	IORegistryEntry *armio = provider->childFromPath("arm-io", gIODTPlane);
++	if (armio != NULL) {
++		IORegistryEntry *pwrap = armio->childFromPath("pwrap", gIODTPlane);
++		if (pwrap != NULL) {
++			has_pwrap = true;
++			pwrap->release();
++		}
++		armio->release();
++	}
++	if (!has_pwrap) {
++		publishResource("IORTC");
++	}
+ 	return true;
+ }
+ 
+@@ -46,31 +76,22 @@ SweetPlatformExpert::excludeList(void)
+ void
+ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+ {
++
++
+ 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
+ 	if (cpus != NULL) {
+ 		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
+ 		cpus->release();
+ 	}
+ 	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
+-}
+ 
+-bool
+-SweetPlatformExpert::getTargetName(char *name, int maxLength)
+-{
+-	if (name == NULL || maxLength <= 0) {
+-		return false;
+-	}
+-	strlcpy(name, "sweet", (size_t)maxLength);
+-	return true;
+-}
+ 
+-bool
+-SweetPlatformExpert::getProductName(char *name, int maxLength)
+-{
+-	if (name == NULL || maxLength <= 0) {
+-		return false;
++	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
++	if (armio != NULL) {
++		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, NULL));
++		armio->release();
+ 	}
+-	strlcpy(name, "iKKO MindOne", (size_t)maxLength);
+-	return true;
+ }
++
++
+ #endif
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 86e94c3..8798c6a 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -790,6 +790,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++		extern int sweet_ufs_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int ufs_error = sweet_ufs_rootdev(root);
++		if (ufs_error) {
++			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 8c4d510..652a36f 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -1613,6 +1613,13 @@ OSKext::iokitDaemonAvailable(void)
+ 		return false;
+ 	}
+ #endif //!XNU_TARGET_OS_IOS && !XNU_TARGET_OS_OSX
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	uint32_t iokitd = 0;
++	PE_parse_boot_argn("sweetiokitd", &iokitd, sizeof(iokitd));
++	if (!iokitd) {
++		return false;
++	}
++#endif
+ 	return driverkitEnabled();
+ }
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 7fba4eb..46dbc70 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1970,9 +1970,9 @@ sweet_early_map_final(void)
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+ 	assert(*slot == ARM_TTE_EMPTY);
+-	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	*slot = SWEET_EARLY_FB_BLOCK | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+-	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+@@ -2338,7 +2338,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	ml_enable_monitor();
+ 
+ #if defined(SWEET)
+-	sweet_early_relocate(SWEET_EARLY_FB_VA);
++	sweet_early_relocate(SWEET_EARLY_FB_VA + (SWEET_EARLY_FB_PHYS - SWEET_EARLY_FB_BLOCK));
+ #endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 8d2cad3..d2ce1db 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -911,6 +911,17 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if defined(SWEET)
++		extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
++		CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
++		__builtin_arm_dsb(DSB_SY);
++#endif
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+@@ -947,6 +958,19 @@ cpu_start(int cpu)
+ 	}
+ }
+ 
++#if defined(SWEET)
++boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++boolean_t
++sweet_cpu_signal_is_enabled(unsigned int cpu)
++{
++	if (cpu >= MAX_CPUS) {
++		return FALSE;
++	}
++	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
++}
++#endif
++
+ 
+ void
+ cpu_timebase_init(boolean_t from_boot)
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index ba4d0e3..501aebd 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1130,6 +1130,14 @@ ml_parse_cpu_topology(void)
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
++#if defined(SWEET)
++	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
++		cpu_boot_arg = 1;
++	}
++	if (cpu_boot_arg > SWEET_SMP_MAX_CPUS) {
++		cpu_boot_arg = SWEET_SMP_MAX_CPUS;
++	}
++#endif
+ 
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+@@ -1258,10 +1266,17 @@ ml_parse_cpu_topology(void)
+ 		}
+ #endif
+ 
++#if defined(SWEET)
++		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", 0);
++		cluster->die_cluster_id = cpu->die_cluster_id;
++
++		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->phys_id >> 8);
++#else
+ 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", MPIDR_CLUSTER_ID(cpu->phys_id));
+ 		cluster->die_cluster_id = cpu->die_cluster_id;
+ 
+ 		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", MPIDR_CPU_ID(cpu->phys_id));
++#endif
+ 
+ 		cluster->num_cpus++;
+ 		cluster->cpu_mask |= 1ULL << cpu->cpu_id;
+@@ -1704,16 +1719,9 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 
+ 	os_atomic_or(&this_cpu_datap->cpu_flags, InitState, relaxed);
+ 
+-#if !USE_APPLEARMSMP
+-	/*
+-	 * AppleARMCPU's external processor_start call is now a no-op, so
+-	 * boot the processor directly when it's registered.
+-	 *
+-	 * It needs to be booted here for the boot processor to finish the
+-	 * subsequent registerInterrupt operations and unblock the other cores.
+-	 */
++#if !USE_APPLEARMSMP && !defined(SWEET)
+ 	processor_boot(processor);
+-#endif /* !USE_APPLEARMSMP */
++#endif
+ 
+ 	return KERN_SUCCESS;
+ }
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index d5059e6..638536a 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -143,7 +143,7 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
++#if HAS_CLUSTER || defined(SWEET)
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+@@ -289,6 +289,47 @@ LEXT(LowExceptionVectorBase)
+ LEXT(bootstrap_instructions)
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) */
++#if defined(SWEET)
++	.align 2
++	.globl EXT(sweet_secondary_entry)
++LEXT(sweet_secondary_entry)
++	msr		DAIFSet, #0xf
++	mrs		x1, CurrentEL
++	cmp		x1, #0x4
++	b.eq	Lsweet_secondary_el1
++	cmp		x1, #0x8
++	b.ne	Lsweet_secondary_bad_el
++	adrp	x1, EXT(LowExceptionVectorBase)@page
++	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
++	msr		VBAR_EL2, x1
++	mov		x1, #(1 << 31)
++	msr		HCR_EL2, x1
++	msr		VTTBR_EL2, xzr
++	msr		CPTR_EL2, xzr
++	msr		MDCR_EL2, xzr
++	mov		x1, #3
++	msr		CNTHCTL_EL2, x1
++	msr		CNTVOFF_EL2, xzr
++	mrs		x1, ICC_SRE_EL2
++	orr		x1, x1, #1
++	orr		x1, x1, #8
++	msr		ICC_SRE_EL2, x1
++	MOV64	x1, 0x30d00800
++	msr		SCTLR_EL1, x1
++	isb
++	adrp	x1, Lsweet_secondary_el1@page
++	add		x1, x1, Lsweet_secondary_el1@pageoff
++	msr		ELR_EL2, x1
++	mov		x1, #0x3c5
++	msr		SPSR_EL2, x1
++	eret
++Lsweet_secondary_bad_el:
++	b		.
++Lsweet_secondary_el1:
++	msr		SPSel, #1
++	b		EXT(LowResetVectorBase)
++#endif
++
+ 	.align 2
+ 	.globl EXT(resume_idle_cpu)
+ LEXT(resume_idle_cpu)
+@@ -475,10 +516,10 @@ LEXT(start_first_cpu)
+ 	mov		x21, #0
+ 
+ #if defined(SWEET)
+-	MOV64	x0, (0x9c000000 + 2368 * 4320)
++	MOV64	x0, (0xfefc9000 + 1208 * 4352)
+ 	mov		w1, #-1
+ 	mov		x2, #32
+-	mov		x4, #4320
++	mov		x4, #4352
+ Lsweet_mark_row:
+ 	mov		x3, #64
+ 	mov		x5, x0
+@@ -639,8 +680,8 @@ Lkernelcache_base_found:
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
+ #if defined(SWEET)
+-	MOV64	x10, 0x9c000000
+-	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	MOV64	x10, 0xfe000000
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 9ed849b..94b5b86 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -4,11 +4,11 @@
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
+ 
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)SWEET_EARLY_FB_PHYS;
+ #define EARLY_FB early_fb
+ #define EARLY_WIDTH 1080u
+-#define EARLY_HEIGHT 2400u
+-#define EARLY_STRIDE (4320u / 4)
++#define EARLY_HEIGHT SWEET_EARLY_FB_ROWS
++#define EARLY_STRIDE (SWEET_EARLY_FB_ROWBYTES / 4)
+ #define EARLY_SCALE 2u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index 3cce66c..0e73044 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -6,6 +6,10 @@
+ #include <stdint.h>
+ 
+ #if defined(SWEET)
++#define SWEET_EARLY_FB_PHYS     0xfefc9000ULL
++#define SWEET_EARLY_FB_BLOCK    0xfe000000ULL
++#define SWEET_EARLY_FB_ROWBYTES 4352u
++#define SWEET_EARLY_FB_ROWS     1240u
+ void sweet_early_mark(unsigned int stage, const char *label);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
+index c0154ab..d0acc74 100644
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -51,6 +51,10 @@
+ static inline void
+ sync_tlb_flush(void)
+ {
++#if defined(SWEET)
++	__builtin_arm_dsb(DSB_ISH);
++	asm volatile ("tlbi vale1is, xzr" ::: "memory");
++#endif
+ #if HAS_FEAT_XS
+ 	asm volatile ("dsb ishnxs":::"memory");
+ #else
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7784e72..74f9ff0 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -275,9 +275,21 @@ _cnputc(char c, bool poll)
+  *             waiting for an interrupt when the hardware device isn't ready
+  * @param size The number of characters to print to the console.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern void sweet_log_append(const char *c, int size);
++int sweet_console_muted;
++#endif
++
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_log_append(c, size);
++	if (sweet_console_muted && !panic_active()) {
++		return;
++	}
++#endif
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 2583f81..9c18cce 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -2943,7 +2943,12 @@ mach_port_is_connection_for_service(
+ 	}
+ 
+ 	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		*filter_policy_id = 0;
++		return KERN_SUCCESS;
++#else
+ 		return KERN_NOT_SUPPORTED;
++#endif
+ 	}
+ 
+ 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 7b3c26a..c6b21df 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -965,6 +965,328 @@ exception_triage(
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <vm/vm_shared_region.h>
++#include <vm/vm_shared_region_xnu.h>
++#include <vm/vm_map_internal.h>
++static inline int
++sweet_exc_append(int n, int max, int r)
++{
++	if (r < 0) {
++		return n;
++	}
++	if (n + r >= max) {
++		return max - 1;
++	}
++	return n + r;
++}
++#include <arm/thread.h>
++
++
++void sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
++static void sweet_crash_strings(const char *name);
++
++void
++sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
++{
++	thread_t thread = current_thread();
++	task_t task = current_task();
++	arm_saved_state_t *ss = find_user_regs(thread);
++	uint64_t slide = 0, mh = task->mach_header_vm_address;
++
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	printf("CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx mh 0x%llx\n",
++	    name, pid, sig, code, subcode, slide, mh);
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	uint64_t fp = get_saved_state_fp(ss);
++	printf("CRASH %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", name,
++	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp,
++	    (uint64_t)saved_state64(ss)->far);
++
++	char line[200];
++	int n = sweet_exc_append(0, (int)sizeof(line), snprintf(line, sizeof(line), "CRASH %s bt", name));
++	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		n = sweet_exc_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n, " 0x%llx", frame[1]));
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("%s\n", line);
++
++	if (sig == 11 || sig == 10) {
++
++		uint64_t far = (uint64_t)saved_state64(ss)->far;
++		vm_map_t map = current_map();
++		vm_map_entry_t entry;
++		vm_map_lock_read(map);
++		bool inside = vm_map_lookup_entry(map, (vm_map_offset_t)far, &entry);
++		for (int i = 0; i < 2 && entry != vm_map_to_entry(map); i++) {
++			printf("CRASH %s map%s 0x%llx-0x%llx prot %d/%d tag %d\n", name,
++			    inside && i == 0 ? " (far inside)" : (i == 0 ? " before far" : " after far"),
++			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
++			    entry->max_protection, (int)VME_ALIAS(entry));
++			if (inside) {
++				break;
++			}
++			entry = entry->vme_next;
++		}
++		vm_map_unlock_read(map);
++	}
++	if (sig == 6 || sig == 5) {
++		sweet_crash_strings(name);
++	}
++}
++
++
++static void
++sweet_crash_strings(const char *name)
++{
++	static char names[128];
++	char *buf;
++	vm_map_t map = current_map();
++	vm_map_offset_t addr = 0;
++	uint64_t scanned = 0;
++	int lines = 0;
++	char last[96] = "";
++
++	if (!PE_parse_boot_argn("sweetscan", names, sizeof(names))) {
++		strlcpy(names, "backboardd,SpringBoard", sizeof(names));
++	}
++	size_t n = strlen(name), found = 0;
++	for (const char *t = names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			found = 1;
++			break;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	if (!found) {
++		return;
++	}
++	buf = kalloc_data(65536, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	printf("STR scan of %s heap\n", name);
++	while (lines < 700 && scanned < (96ull << 20)) {
++		vm_map_size_t size = 0;
++		natural_t depth = 0;
++		vm_region_submap_info_data_64_t info;
++		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++
++		if (vm_map_region_recurse_64(map, &addr, &size, &depth,
++		    (vm_region_submap_info_64_t)&info, &count) != KERN_SUCCESS) {
++			break;
++		}
++		vm_map_offset_t base = addr;
++		addr += size;
++		if (info.is_submap || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) !=
++		    (VM_PROT_READ | VM_PROT_WRITE) || info.user_tag < 1 || info.user_tag > 11) {
++			continue;
++		}
++		for (vm_map_offset_t off = 0; off < size && lines < 700; off += 65536) {
++			size_t len = (size - off) < 65536 ? (size_t)(size - off) : 65536;
++			if (copyin((user_addr_t)(base + off), buf, len) != 0) {
++				continue;
++			}
++			scanned += len;
++			size_t start = 0;
++			int spaces = 0;
++			for (size_t i = 0; i <= len; i++) {
++				bool ok = i < len && ((unsigned char)buf[i] >= 0x20 && (unsigned char)buf[i] < 0x7f);
++				if (ok) {
++					spaces += buf[i] == ' ';
++					continue;
++				}
++				size_t run = i - start;
++				if (run >= 24 && spaces >= 2) {
++					char text[160];
++					size_t m = run < sizeof(text) - 1 ? run : sizeof(text) - 1;
++					memcpy(text, buf + start, m);
++					text[m] = 0;
++					if (strncmp(text, last, sizeof(last) - 1) != 0) {
++						printf("STR %s\n", text);
++						lines++;
++						strlcpy(last, text, sizeof(last));
++					}
++				}
++				start = i + 1;
++				spaces = 0;
++			}
++		}
++	}
++	printf("STR done: %llu KiB scanned, %d strings\n", scanned >> 10, lines);
++	kfree_data(buf, 65536);
++}
++
++
++void sweet_sample_task(const char *name, int pid, task_t task);
++
++void
++sweet_sample_task(const char *name, int pid, task_t task)
++{
++	vm_map_t map = get_task_map(task);
++	uint64_t slide = 0;
++	int tn = 0;
++	thread_t thread;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++
++	struct { uint64_t pc, lr, sp, fp; } snaps[32];
++	int nsnaps = 0;
++	task_lock(task);
++	if (map != VM_MAP_NULL) {
++		vm_map_reference(map);
++	}
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		arm_saved_state_t *ss = find_user_regs(thread);
++		if (ss == NULL || !is_saved_state64(ss) || nsnaps >= 32) {
++			continue;
++		}
++		snaps[nsnaps].pc = get_saved_state_pc(ss);
++		snaps[nsnaps].lr = get_saved_state_lr(ss);
++		snaps[nsnaps].sp = get_saved_state_sp(ss);
++		snaps[nsnaps].fp = get_saved_state_fp(ss);
++		nsnaps++;
++	}
++	task_unlock(task);
++	for (int t = 0; t < nsnaps; t++) {
++		char line[400];
++		uint64_t fp = snaps[t].fp;
++		int n = sweet_exc_append(0, (int)sizeof(line), snprintf(line, sizeof(line),
++		    "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		    snaps[t].pc, snaps[t].lr, snaps[t].sp));
++		for (int i = 0; map != VM_MAP_NULL && i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++			uint64_t frame[2];
++			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			n = sweet_exc_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n, " 0x%llx", frame[1]));
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		printf("%s\n", line);
++	}
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++}
++
++void sweet_ps_task(const char *name, int pid, task_t task);
++
++#define SPS_ADDR(v) ((unsigned long)(VM_KERNEL_IS_SLID(v) ? __DO_UNSLIDE(v) : (vm_offset_t)VM_KERNEL_STRIP_PTR(v)))
++
++static inline int
++sps_append(int n, int max, int r)
++{
++	if (r <= 0) {
++		return n;
++	}
++	if (r >= max - n) {
++		return max - 1;
++	}
++	return n + r;
++}
++
++void
++sweet_ps_task(const char *name, int pid, task_t task)
++{
++	int tn = 0;
++	thread_t thread;
++
++	printf("PS %s[%d] threads %d\n", name, pid, task->thread_count);
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		char line[480];
++		int n = 0;
++		uint64_t kbt[25];
++		int nkbt = 0;
++		int state;
++		int block_hint;
++		vm_offset_t wait_event;
++		vm_offset_t stack;
++		vm_offset_t cont;
++		uint64_t upc = 0, ulr = 0;
++		bool has_user = false;
++		spl_t s = splsched();
++		thread_lock(thread);
++		state = thread->state;
++		block_hint = (int)thread->block_hint;
++		wait_event = (vm_offset_t)thread->wait_event;
++		stack = thread->kernel_stack;
++		cont = (vm_offset_t)thread->continuation;
++		arm_saved_state_t *ss = find_user_regs(thread);
++		if (ss != NULL && is_saved_state64(ss)) {
++			has_user = true;
++			upc = get_saved_state_pc(ss);
++			ulr = get_saved_state_lr(ss);
++		}
++		if ((state & TH_WAIT) && !(state & TH_RUN) && stack != 0 && thread != current_thread()) {
++			struct arm_kernel_saved_state *ks = &((thread_kernel_state_t)thread->machine.kstackptr)->machine.ss;
++			uint64_t fp = ks->fp, top = stack + kernel_stack_size;
++			kbt[nkbt++] = (uint64_t)SPS_ADDR(ks->lr);
++			for (int i = 0; i < 24 && fp >= stack && fp + 16 <= top && (fp & 7) == 0; i++) {
++				uint64_t *frame = (uint64_t *)fp;
++				kbt[nkbt++] = (uint64_t)SPS_ADDR(frame[1]);
++				if (frame[0] <= fp) {
++					break;
++				}
++				fp = frame[0];
++			}
++		}
++		thread_unlock(thread);
++		splx(s);
++
++		n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++		    "PS %s t%d tid %llu state %s%s%s%s%s hint %d event 0x%lx", name, tn++,
++		    thread_tid(thread), (state & TH_WAIT) ? "W" : "", (state & TH_RUN) ? "R" : "", (state & TH_UNINT) ? "U" : "",
++		    (state & TH_SUSP) ? "S" : "", (state & TH_TERMINATE) ? "T" : "", block_hint,
++		    SPS_ADDR(wait_event)));
++		if (has_user) {
++			n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++			    " upc 0x%llx ulr 0x%llx", upc, ulr));
++		}
++		if (nkbt > 0) {
++			n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++			    " kbt 0x%lx", (unsigned long)kbt[0]));
++			for (int i = 1; i < nkbt && n < (int)sizeof(line) - 24; i++) {
++				n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++				    " 0x%lx", (unsigned long)kbt[i]));
++			}
++		} else if ((state & TH_WAIT) && stack == 0) {
++			n = sps_append(n, (int)sizeof(line), snprintf(line + n, sizeof(line) - (size_t)n,
++			    " (continuation 0x%lx)", SPS_ADDR(cont)));
++		}
++		printf("%s\n", line);
++	}
++	task_unlock(task);
++}
++
++#endif
++
+ kern_return_t
+ bsd_exception(
+ 	exception_type_t        exception,
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 3bd63ec..d7d2c46 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -170,9 +170,20 @@ fbcon_transmit_ready(void)
+ 	return 1;
+ }
+ 
++extern int sweet_console_muted;
++void (*sweet_fb_panic_hook)(void);
++
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++	if (sweet_console_muted && !panic_active()) {
++		return;
++	}
++	if (sweet_fb_panic_hook != NULL && panic_active()) {
++		void (*hook)(void) = sweet_fb_panic_hook;
++		sweet_fb_panic_hook = NULL;
++		hook();
++	}
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index bca8c4e..7b7f5dd 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #define SWEET_VTIMER_INTID        19
++#define SWEET_SMP_MAX_CPUS 8
+ #define SWEET_IPI_SGI             1
+ 
+ #define GIC_SPURIOUS_IRQ          1023

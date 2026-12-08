@@ -1,0 +1,460 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -14,6 +14,7 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -45,6 +46,7 @@
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800
+ #define SWEET_SURFACE_STATE_SEED        0xc
++#define SWEET_SURFACE_STATE_USE         0x18
+ #define SWEET_SURFACE_STATE_VALUE_GEN   0x20
+ #define SWEET_SURFACE_STATE_VALUE_SIZE  0x28
+ #define SWEET_SURFACE_STATE_BULK        0x30
+@@ -490,6 +492,22 @@
+ 	}
+ 
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++	static int sweet_surface_pitch64 = -1;
++	if (sweet_surface_pitch64 < 0) {
++		int on = 1;
++		PE_parse_boot_argn("vivasurfpitch", &on, sizeof(on));
++		sweet_surface_pitch64 = on;
++	}
++	if (sweet_surface_pitch64 && planes == NULL && s->offset == 0 && s->parentID == 0 &&
++	    (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 && props->getObject("IOSurfaceBytesPerRow") != NULL) {
++		uint64_t row = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++		uint64_t rend = row * sweet_div_up(s->height, s->elementHeight);
++		bool ok = row <= UINT32_MAX && (alloc == 0 || rend <= alloc || sweet_surface_pitch64 == 2);
++		if (ok) {
++			s->bytesPerRow = (uint32_t)row;
++			end = rend;
++		}
++	}
+ 	if (alloc < end) {
+ 		alloc = end;
+ 	}
+@@ -510,10 +528,19 @@
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
+-
+-	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	uint32_t      use[2];
++
++	bool init() APPLE_KEXT_OVERRIDE { use[0] = use[1] = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
++
++static void
++sweet_surface_use(SweetSurface *s, uint32_t category, int delta)
++{
++	volatile SInt32 *c = (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE +
++	    4 * (category & 1));
++	OSAddAtomic(delta, c);
++}
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ 
+@@ -523,6 +550,11 @@
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		for (uint32_t c = 0; c < 2; c++) {
++			if (use[c] != 0) {
++				sweet_surface_use(surface, c, -(int)use[c]);
++			}
++		}
+ 		sweet_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -575,6 +607,8 @@
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+ 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUseCountDown(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uintptr_t id, uintptr_t category, int delta);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -981,7 +1015,8 @@
+ 
+ 	switch (selector) {
+ 	case kSweetSurfaceSetValue: {
+-		OSObject *obj = OSUnserializeXML((const char *)in + 8, len - 8);
++		uint32_t hdr = (len > 12 && ((uint8_t)in[12] == 0xd3 || in[12] == '<')) ? 12u : 8u;
++		OSObject *obj = (len > hdr) ? OSUnserializeXML((const char *)in + hdr, len - hdr) : NULL;
+ 		OSArray *arr = OSDynamicCast(OSArray, obj);
+ 		OSDictionary *merge = arr && arr->getCount() == 1 ? OSDynamicCast(OSDictionary, arr->getObject(0)) : NULL;
+ 		OSString *key = arr && arr->getCount() == 2 ? OSDynamicCast(OSString, arr->getObject(1)) : NULL;
+@@ -1020,11 +1055,12 @@
+ 		break;
+ 	}
+ 	case kSweetSurfaceRemoveValue: {
+-		char *key = (char *)in + 8;
++		uint32_t hdr = (len >= 13) ? 12u : 8u;
++		char *key = (char *)in + hdr;
+ 		in[len - 1] = 0;
+ 		IOLockLock(sweet_surface_lock);
+ 		if (s->values != NULL) {
+-			if (len <= 9 || key[0] == 0) {
++			if (len <= hdr + 1 || key[0] == 0) {
+ 				s->values->flushCollection();
+ 			} else {
+ 				s->values->removeObject(key);
+@@ -1042,14 +1078,16 @@
+ 		if (ser == NULL || dict == NULL || !dict->serialize(ser)) {
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+-			uint32_t n = ser->getLength(), total = 8 + n;
++			uint32_t hdr = (len >= 12) ? 12u : 8u;
++			uint32_t n = ser->getLength(), total = hdr + n;
+ 			uint8_t *out = (uint8_t *)IOMallocData(total);
+ 			if (out == NULL) {
+ 				ret = kIOReturnNoMemory;
+ 			} else {
++				bzero(out, hdr);
+ 				memcpy(out, &n, 4);
+ 				memcpy(out + 4, st + SWEET_SURFACE_STATE_VALUE_GEN, 4);
+-				memcpy(out + 8, ser->text(), n);
++				memcpy(out + hdr, ser->text(), n);
+ 				IOMemoryDescriptor *md = args->structureOutputDescriptor;
+ 				if (md != NULL && md->prepare() != kIOReturnSuccess) {
+ 					ret = kIOReturnVMError;
+@@ -1171,10 +1209,31 @@
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
++IOSurfaceRootUserClient::useCount(uintptr_t id, uintptr_t category, int delta)
++{
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef((uint32_t)id, NULL);
++	uint32_t c = (uint32_t)category & 1;
++	if (ref != NULL && (delta > 0 || ref->use[c] != 0)) {
++		ref->use[c] += delta > 0 ? 1 : -1;
++		sweet_surface_use(ref->surface, c, delta > 0 ? 1 : -1);
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseCount(void *id, void *category,
+     void *, void *, void *, void *)
+ {
+-	return kIOReturnSuccess;
++	return useCount((uintptr_t)id, (uintptr_t)category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseCountDown(void *id, void *category,
++    void *, void *, void *, void *)
++{
++	return useCount((uintptr_t)id, (uintptr_t)category, -1);
+ }
+ 
+ static IOReturn
+@@ -1294,7 +1353,7 @@
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+ 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCountDown },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -101,7 +101,7 @@
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;
+ 	uint32_t      fDotPitch;
+-	uint32_t      fPanelHz, fTargetHz;
++	uint32_t      fPanelHz, fTargetHz, fRefreshCentiHz;
+ 	SweetSurface *fDefault;
+ 	IOBufferMemoryDescriptor *fDefaultBuf;
+ 	int32_t       fOffX, fOffY;
+@@ -111,6 +111,8 @@
+ 	IOLock       *fLock;
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
++	uint64_t      fSwapWaitBusy, fSwapWaitSlept;
++	uint64_t      fTickPresents, fTickWidePolls;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];
+ 	bool          fDirty;
+@@ -148,7 +150,10 @@
+ 		uint32_t      addr, pitch, pitchMsb;
+ 		int           buf;
+ 		SweetSurface *surface;
++		uint32_t      swap;
+ 	};
++	volatile uint32_t fShownSwap, fNextSwap;
++	volatile bool fScanLive;
+ 	Target        fShown, fNext;
+ 	bool          fNextValid;
+ 	uintptr_t     fBufKVA[2];
+@@ -178,6 +183,7 @@
+ 	void layerApply(const Target &t);
+ 	void show(const Target &t);
+ 	void dropNext(void);
++	bool swapDone(uint32_t swap, uint32_t op);
+ 	bool flipSetup(char **out, char *end);
+ 	bool vblankCalibrate(char **out, char *end);
+ 	uint64_t vblankPoll(uint64_t budget, const Target *t, bool *applied);
+@@ -360,11 +366,13 @@
+ 	}
+ 	fVramSize = sweet_fb_dt_vram_size((uint64_t)fRowBytes * fHeight);
+ 	bool isMindOne = (fWidth == SWEET_FB_MINDONE_W && fHeight == SWEET_FB_MINDONE_H);
+-	fPanelHz = isMindOne ? 90u : 60u;
++	fRefreshCentiHz = isMindOne ? 9049u : 6000u;
++	fPanelHz = (fRefreshCentiHz + 50u) / 100u;
+ 	OSData *rc = OSDynamicCast(OSData, provider->getProperty("refresh-centihz"));
+ 	if (rc != NULL && rc->getLength() >= sizeof(uint32_t)) {
+ 		uint32_t chz = *(const uint32_t *)rc->getBytesNoCopy();
+ 		if (chz >= 2000 && chz <= 24000) {
++			fRefreshCentiHz = chz;
+ 			fPanelHz = (chz + 50u) / 100u;
+ 		}
+ 	}
+@@ -429,7 +437,7 @@
+ 	int flip = 1;
+ 	PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
+ 	fFlipAllowed = flip != 0;
+-	uint32_t us = 1000;
++	uint32_t us = 700;
+ 	PE_parse_boot_argn("sweetfb_lead", &us, sizeof(us));
+ 	nanoseconds_to_absolutetime((uint64_t)MIN(MAX(us, 200u), 4000u) * 1000, &fLead);
+ 	nanoseconds_to_absolutetime(20 * 1000, &fSlack);
+@@ -445,6 +453,22 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	if (fRefreshCentiHz > 6500u) {
++		uint64_t minNs = 100000000000ull / fRefreshCentiHz;
++		uint64_t step = 0;
++		nanoseconds_to_absolutetime(minNs, &step);
++		OSDictionary *refresh = OSDictionary::withCapacity(2);
++		OSNumber *minI = OSNumber::withNumber((unsigned long long)((minNs << 32) / 1000000000ull), 32);
++		OSNumber *stepN = OSNumber::withNumber((unsigned long long)step, 32);
++		if (refresh != NULL && minI != NULL && stepN != NULL) {
++			refresh->setObject("displayMinRefreshInterval", minI);
++			refresh->setObject("displayRefreshStepMachTime", stepN);
++			setProperty("IOMFBDisplayRefresh", refresh);
++		}
++		OSSafeReleaseNULL(minI);
++		OSSafeReleaseNULL(stepN);
++		OSSafeReleaseNULL(refresh);
++	}
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u ppi %u at 0x%llx (vram 0x%llx) %uHz, default surface %u, presented as %ux%u, scanout %d\n",
+ 	    fWidth, fHeight, fRowBytes, fDotPitch, fPhys, fVramSize, fPanelHz, fSurface->id, fLogicalW, fLogicalH,
+@@ -456,13 +480,24 @@
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
++	uint64_t count = ++fb->fVsyncCount;
++	bool tickFirst = __atomic_load_n(&fb->fScanLive, __ATOMIC_ACQUIRE) && fb->fFlipReady && !fb->fPowerOff;
++	if (tickFirst) {
++		uint64_t shownBefore = fb->fScanFrames;
++		fb->flushFrames(false, count);
++		fb->fTickPresents += fb->fScanFrames != shownBefore;
++	}
+ 	fb->vblankTick();
+ 	uint64_t now = mach_absolute_time();
+-	uint64_t count = ++fb->fVsyncCount;
++	uint64_t period = fb->fPeriod;
++	if (period == 0) {
++		nanoseconds_to_absolutetime(fb->fPanelHz ? (1000000000ull / fb->fPanelHz) : 16666667ull, &period);
++	}
++	uint64_t stepPeriod = period * MAX(fb->fTickFrames, 1u);
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+-		0, 0,
++		(uint32_t)stepPeriod, (uint32_t)(stepPeriod >> 32),
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
+@@ -496,7 +531,9 @@
+ 		return;
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	fb->flushFrames(false, count);
++	if (!tickFirst) {
++		fb->flushFrames(false, count);
++	}
+ 	fb->rearm(sender);
+ }
+ 
+@@ -615,7 +652,7 @@
+ 	if (next < now + lead + min) {
+ 		next += ((now + lead + min - next) / step + 1) * step;
+ 	}
+-	timer->wakeAtTime(next - lead);
++	timer->wakeAtTime(kIOTimeOptionsSysCritical, next - lead, 0);
+ }
+ 
+ void
+@@ -915,7 +952,9 @@
+ 		SweetSurface *s = bl->s;
+ 		if (bl->src != 0) {
+ 			if (force) {
+-				viva_gpu_surface_wait(s, 50);
++				if (!viva_gpu_surface_idle(s, NULL)) {
++		viva_gpu_surface_wait(s, 10);
++	}
+ 			}
+ 			sweet_surface_before_cpu_access(s);
+ 			uint32_t fmt = s->pixelFormat;
+@@ -1207,6 +1246,7 @@
+ 	t.pitch = (fLkPitch & ~0xffffu) | (s->bytesPerRow & 0xffffu);
+ 	t.buf = -1;
+ 	t.surface = s;
++	t.swap = get32(rec, SWEET_FB_OFF_SWAP_ID);
+ 	if (fShown.buf >= 0 || fScanWhy != NULL) {
+ 		IOLog("SWEET FB: scanout: %s reads surface %u at 0x%08x (pitch %u)%s\n", fScanLayer, s->id, t.addr,
+ 		    s->bytesPerRow, fFlipReady ? " from the next frame end" : "");
+@@ -1235,6 +1275,7 @@
+ 	t.pitchMsb = (fLkPitchMsb & ~0xfu) | ((fRowBytes >> 16) & 0xfu);
+ 	t.buf = buf;
+ 	t.surface = NULL;
++	t.swap = 0;
+ 	return t;
+ }
+ 
+@@ -1256,6 +1297,11 @@
+ 	layerWrite(t);
+ 	SweetSurface *old = fShown.surface;
+ 	fShown = t;
++	__atomic_store_n(&fScanLive, t.buf < 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&fShownSwap, t.swap, __ATOMIC_RELEASE);
++	if (fNextValid && fNext.swap == t.swap) {
++		__atomic_store_n(&fNextSwap, 0u, __ATOMIC_RELEASE);
++	}
+ 	OSSafeReleaseNULL(old);
+ }
+ 
+@@ -1269,6 +1315,7 @@
+ 	dropNext();
+ 	fNext = t;
+ 	fNextValid = true;
++	__atomic_store_n(&fNextSwap, t.swap, __ATOMIC_RELEASE);
+ }
+ 
+ void
+@@ -1277,6 +1324,36 @@
+ 	if (fNextValid) {
+ 		OSSafeReleaseNULL(fNext.surface);
+ 		fNextValid = false;
++	}
++	__atomic_store_n(&fNextSwap, 0u, __ATOMIC_RELEASE);
++}
++
++bool
++AppleCLCD::swapDone(uint32_t swap, uint32_t op)
++{
++	bool queued = false;
++	IOLockLock(fLock);
++	for (uint32_t i = 0; i < fQueueCount; i++) {
++		if (op == 2 || get32(fQueue[i], SWEET_FB_OFF_SWAP_ID) == swap) {
++			queued = true;
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	uint32_t next = __atomic_load_n(&fNextSwap, __ATOMIC_ACQUIRE);
++	uint32_t shown = __atomic_load_n(&fShownSwap, __ATOMIC_ACQUIRE);
++	if (queued) {
++		return false;
++	}
++	switch (op) {
++	case 0:
++		return swap == 0 || (next != swap && shown != swap);
++	case 1:
++		return next != swap;
++	case 2:
++		return next == 0;
++	default:
++		return true;
+ 	}
+ }
+ 
+@@ -1472,11 +1549,15 @@
+ 	if (next < now) {
+ 		next += ((now - next) / fPeriod + 1) * fPeriod;
+ 	}
+-	uint64_t budget;
++	uint64_t budget, wide;
++	nanoseconds_to_absolutetime(3000 * 1000, &wide);
+ 	if (fResync) {
+ 		budget = fPeriod + fPeriod / 4;
+ 	} else if (next - now <= fLead + margin) {
+ 		budget = next - now + margin;
++	} else if (next - now <= wide) {
++		budget = next - now + margin;
++		fTickWidePolls++;
+ 	} else {
+ 		fFlipEarly++;
+ 		IOLockUnlock(fScanLock);
+@@ -1492,8 +1573,11 @@
+ 	if (applied) {
+ 		SweetSurface *old = fShown.surface;
+ 		fShown = fNext;
++		__atomic_store_n(&fScanLive, fShown.buf < 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&fShownSwap, fShown.swap, __ATOMIC_RELEASE);
+ 		OSSafeReleaseNULL(old);
+ 		fNextValid = false;
++		__atomic_store_n(&fNextSwap, 0u, __ATOMIC_RELEASE);
+ 		fFlips++;
+ 	} else if (at != 0) {
+ 		fFlipUnsure++;
+@@ -1506,6 +1590,7 @@
+ 			IOLog("SWEET FB: double buffer off: no frame end in 8 tries\n");
+ 			layerApply(fNext);
+ 			fNextValid = false;
++			__atomic_store_n(&fNextSwap, 0u, __ATOMIC_RELEASE);
+ 		}
+ 	}
+ 	IOLockUnlock(fScanLock);
+@@ -1804,7 +1889,31 @@
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+-	case kSweetFBSwapWait:
++	case kSweetFBSwapWait: {
++		uint32_t swap = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++		uint32_t opts = args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 0;
++		uint32_t ms = args->scalarInputCount > 2 ? (uint32_t)args->scalarInput[2] : 0;
++		uint32_t op = opts & 7;
++		if (fFB->swapDone(swap, op)) {
++			break;
++		}
++		if (opts & 0x80000000u) {
++			ret = kIOReturnBusy;
++			fFB->fSwapWaitBusy++;
++			break;
++		}
++		ms = (ms == 0 || ms > 5000) ? 5000 : ms;
++		ret = kIOReturnTimeout;
++		for (uint32_t t = 0; t < ms; t++) {
++			IOSleep(1);
++			if (fFB->swapDone(swap, op)) {
++				ret = kIOReturnSuccess;
++				break;
++			}
++		}
++		fFB->fSwapWaitSlept++;
++		break;
++	}
+ 	default:
+ 		break;
+ 	}

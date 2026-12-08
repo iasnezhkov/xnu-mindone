@@ -1,0 +1,557 @@
+diff --git a/iokit/Kernel/arm/hid/MindOneHall.cpp b/iokit/Kernel/arm/hid/MindOneHall.cpp
+new file mode 100644
+index 0000000..ebc9c64
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/MindOneHall.cpp
+@@ -0,0 +1,176 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include <IOKit/IOTimerEventSource.h>
++#include "../VivaIO.h"
++
++extern "C" void sweet_hid_consumer_key(UInt32 usage, int down);
++
++#define HALL_DEFAULT_GPIO       7u
++#define HALL_DEFAULT_DEBOUNCE   50u
++
++class MindOneHall : public IOService {
++	OSDeclareDefaultStructors(MindOneHall);
++
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++
++private:
++	static void interruptOccurred(OSObject *owner, IOInterruptEventSource *src, int count);
++	static void debounceFired(OSObject *owner, IOTimerEventSource *sender);
++	bool readFlipped(int *raw_level);
++
++	VivaGPIO               *fGPIO;
++	IOWorkLoop             *fWorkLoop;
++	IOInterruptEventSource *fInterrupt;
++	IOTimerEventSource     *fDebounce;
++	uint32_t                fGpio;
++	uint32_t                fDebounceMs;
++	uint32_t                fUsageFlipped;
++	uint32_t                fUsageClosed;
++	uint32_t                fTransitions;
++	bool                    fActiveLow;
++	bool                    fFlipped;
++};
++
++OSDefineMetaClassAndStructors(MindOneHall, IOService);
++
++static bool
++hallDtU32(IOService *p, const char *key, uint32_t *out)
++{
++	OSData *d = OSDynamicCast(OSData, p->getProperty(key));
++	if (d == NULL || d->getLength() < sizeof(uint32_t)) {
++		return false;
++	}
++	*out = *(const uint32_t *)d->getBytesNoCopy();
++	return true;
++}
++
++IOWorkLoop *
++MindOneHall::getWorkLoop(void) const
++{
++	return fWorkLoop;
++}
++
++bool
++MindOneHall::readFlipped(int *raw_level)
++{
++	int lvl = 1;
++	if (fGPIO != NULL) {
++		(void)fGPIO->read(fGpio, &lvl);
++	}
++	if (raw_level != NULL) {
++		*raw_level = lvl;
++	}
++	return fActiveLow ? (lvl == 0) : (lvl != 0);
++}
++
++bool
++MindOneHall::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fGPIO = VivaGPIO::shared();
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fGPIO == NULL || fWorkLoop == NULL) {
++		IOLog("MINDONE HALL: missing gpio/workloop\n");
++		return false;
++	}
++
++	fGpio = HALL_DEFAULT_GPIO;
++	fDebounceMs = HALL_DEFAULT_DEBOUNCE;
++	fActiveLow = true;
++	fUsageFlipped = 0;
++	fUsageClosed = 0;
++	(void)hallDtU32(provider, "hall-gpio", &fGpio);
++	(void)hallDtU32(provider, "debounce-ms", &fDebounceMs);
++	uint32_t al = 1;
++	if (hallDtU32(provider, "active-low", &al)) {
++		fActiveLow = (al != 0);
++	}
++	(void)hallDtU32(provider, "usage-flipped", &fUsageFlipped);
++	(void)hallDtU32(provider, "usage-closed", &fUsageClosed);
++
++	int raw = 1;
++	fFlipped = readFlipped(&raw);
++	setProperty("HallFlipped", fFlipped ? kOSBooleanTrue : kOSBooleanFalse);
++	setProperty("HallTransitions", 0ULL, 32);
++
++	fDebounce = IOTimerEventSource::timerEventSource(this, &MindOneHall::debounceFired);
++	fInterrupt = IOInterruptEventSource::interruptEventSource(this,
++	    &MindOneHall::interruptOccurred, provider, 0);
++	if (fDebounce == NULL || fInterrupt == NULL ||
++	    fWorkLoop->addEventSource(fDebounce) != kIOReturnSuccess ||
++	    fWorkLoop->addEventSource(fInterrupt) != kIOReturnSuccess) {
++		IOLog("MINDONE HALL: event source init failed\n");
++		return false;
++	}
++	fInterrupt->enable();
++	IOLog("MINDONE HALL: gpio%u debounce %u ms initial flipped=%d (raw=%d)\n",
++	    fGpio, fDebounceMs, fFlipped ? 1 : 0, raw);
++	registerService();
++	return true;
++}
++
++void
++MindOneHall::free(void)
++{
++	if (fInterrupt != NULL) {
++		fInterrupt->disable();
++		if (fWorkLoop != NULL) {
++			fWorkLoop->removeEventSource(fInterrupt);
++		}
++	}
++	if (fDebounce != NULL) {
++		fDebounce->cancelTimeout();
++		if (fWorkLoop != NULL) {
++			fWorkLoop->removeEventSource(fDebounce);
++		}
++	}
++	OSSafeReleaseNULL(fInterrupt);
++	OSSafeReleaseNULL(fDebounce);
++	OSSafeReleaseNULL(fWorkLoop);
++	IOService::free();
++}
++
++void
++MindOneHall::interruptOccurred(OSObject *owner, IOInterruptEventSource *src __unused, int count __unused)
++{
++	MindOneHall *self = OSDynamicCast(MindOneHall, owner);
++	if (self != NULL && self->fDebounce != NULL) {
++		self->fDebounce->setTimeoutMS(self->fDebounceMs);
++	}
++}
++
++void
++MindOneHall::debounceFired(OSObject *owner, IOTimerEventSource *sender __unused)
++{
++	MindOneHall *self = OSDynamicCast(MindOneHall, owner);
++	if (self == NULL) {
++		return;
++	}
++	int raw = 1;
++	bool now = self->readFlipped(&raw);
++	if (now == self->fFlipped) {
++		return;
++	}
++	self->fFlipped = now;
++	self->fTransitions++;
++	self->setProperty("HallFlipped", now ? kOSBooleanTrue : kOSBooleanFalse);
++	self->setProperty("HallTransitions", (unsigned long long)self->fTransitions, 32);
++	IOLog("MINDONE HALL: flipped=%d (gpio%u=%d count=%u)\n",
++	    now ? 1 : 0, self->fGpio, raw, self->fTransitions);
++	uint32_t usage = now ? self->fUsageFlipped : self->fUsageClosed;
++	if (usage != 0) {
++		sweet_hid_consumer_key(usage, 1);
++		sweet_hid_consumer_key(usage, 0);
++	}
++}
++#endif
+diff --git a/iokit/Kernel/arm/hid/VivaKeypad.cpp b/iokit/Kernel/arm/hid/VivaKeypad.cpp
+new file mode 100644
+index 0000000..3ef5d5e
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/VivaKeypad.cpp
+@@ -0,0 +1,169 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include "IOHIDUsageTables.h"
++
++extern "C" void sweet_hid_consumer_key(UInt32 usage, int down);
++
++#define KP_STA          0x00u
++#define KP_MEM(m)       (0x04u + 4u * (m))
++#define KP_MEM_COUNT    5u
++#define KP_BITS_PER_REG 16u
++#define KP_TOTAL_BITS   (KP_MEM_COUNT * KP_BITS_PER_REG)
++#define KP_MAX_MAP      16u
++
++struct VivaKeyEntry {
++	uint32_t bit;
++	uint32_t usage;
++};
++
++class VivaKeypad : public IOService {
++	OSDeclareDefaultStructors(VivaKeypad);
++
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++
++private:
++	static void interruptOccurred(OSObject *owner, IOInterruptEventSource *src, int count);
++	void scan(bool initial);
++	inline uint16_t rd16(uint32_t off) { return *(volatile uint16_t *)(fRegs + off); }
++
++	IOMemoryMap            *fMap;
++	vm_offset_t             fRegs;
++	IOWorkLoop             *fWorkLoop;
++	IOInterruptEventSource *fInterrupt;
++	VivaKeyEntry            fMapEntries[KP_MAX_MAP];
++	uint32_t                fMapCount;
++	uint16_t                fPrev[KP_MEM_COUNT];
++};
++
++OSDefineMetaClassAndStructors(VivaKeypad, IOService);
++
++IOWorkLoop *
++VivaKeypad::getWorkLoop(void) const
++{
++	return fWorkLoop;
++}
++
++bool
++VivaKeypad::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fMap = provider->mapDeviceMemoryWithIndex(0);
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fMap == NULL || fWorkLoop == NULL) {
++		IOLog("VIVA KPD: map/workloop failed\n");
++		return false;
++	}
++	fRegs = (vm_offset_t)fMap->getVirtualAddress();
++
++	OSData *km = OSDynamicCast(OSData, provider->getProperty("keymap"));
++	if (km != NULL && km->getLength() >= 2 * sizeof(uint32_t)) {
++		const uint32_t *w = (const uint32_t *)km->getBytesNoCopy();
++		uint32_t pairs = km->getLength() / (2u * sizeof(uint32_t));
++		if (pairs > KP_MAX_MAP) {
++			pairs = KP_MAX_MAP;
++		}
++		for (uint32_t i = 0; i < pairs; i++) {
++			if (w[2u * i] < KP_TOTAL_BITS && w[2u * i + 1u] != 0) {
++				fMapEntries[fMapCount].bit = w[2u * i];
++				fMapEntries[fMapCount].usage = w[2u * i + 1u];
++				fMapCount++;
++			}
++		}
++	}
++	if (fMapCount == 0) {
++		fMapEntries[0].bit = 0;
++		fMapEntries[0].usage = kHIDUsage_Csmr_VolumeDecrement;
++		fMapEntries[1].bit = 9;
++		fMapEntries[1].usage = kHIDUsage_Csmr_VolumeIncrement;
++		fMapCount = 2;
++	}
++
++	scan(true);
++
++	fInterrupt = IOInterruptEventSource::interruptEventSource(this,
++	    &VivaKeypad::interruptOccurred, provider, 0);
++	if (fInterrupt == NULL || fWorkLoop->addEventSource(fInterrupt) != kIOReturnSuccess) {
++		IOLog("VIVA KPD: no interrupt\n");
++		return false;
++	}
++	fInterrupt->enable();
++	IOLog("VIVA KPD: MT6789 ready (%u mapped keys, mem1 0x%04x)\n", fMapCount, fPrev[0]);
++	registerService();
++	return true;
++}
++
++void
++VivaKeypad::free(void)
++{
++	if (fInterrupt != NULL) {
++		fInterrupt->disable();
++		if (fWorkLoop != NULL) {
++			fWorkLoop->removeEventSource(fInterrupt);
++		}
++	}
++	OSSafeReleaseNULL(fInterrupt);
++	OSSafeReleaseNULL(fWorkLoop);
++	OSSafeReleaseNULL(fMap);
++	IOService::free();
++}
++
++void
++VivaKeypad::interruptOccurred(OSObject *owner, IOInterruptEventSource *src __unused, int count __unused)
++{
++	VivaKeypad *self = OSDynamicCast(VivaKeypad, owner);
++	if (self != NULL) {
++		self->scan(false);
++	}
++}
++
++void
++VivaKeypad::scan(bool initial)
++{
++	uint16_t cur[KP_MEM_COUNT];
++	(void)rd16(KP_STA);
++	for (uint32_t m = 0; m < KP_MEM_COUNT; m++) {
++		cur[m] = rd16(KP_MEM(m));
++	}
++	if (initial) {
++		for (uint32_t m = 0; m < KP_MEM_COUNT; m++) {
++			fPrev[m] = cur[m];
++		}
++		return;
++	}
++	for (uint32_t m = 0; m < KP_MEM_COUNT; m++) {
++		uint16_t diff = (uint16_t)(cur[m] ^ fPrev[m]);
++		if (diff == 0) {
++			continue;
++		}
++		fPrev[m] = cur[m];
++		for (uint32_t b = 0; b < KP_BITS_PER_REG; b++) {
++			if (!(diff & (1u << b))) {
++				continue;
++			}
++			uint32_t bit = m * KP_BITS_PER_REG + b;
++			int down = (cur[m] & (1u << b)) == 0 ? 1 : 0;
++			uint32_t usage = 0;
++			for (uint32_t i = 0; i < fMapCount; i++) {
++				if (fMapEntries[i].bit == bit) {
++					usage = fMapEntries[i].usage;
++					break;
++				}
++			}
++			if (usage != 0) {
++				sweet_hid_consumer_key(usage, down);
++			}
++		}
++	}
++}
++#endif
+diff --git a/iokit/Kernel/arm/hid/VivaPMICKeys.cpp b/iokit/Kernel/arm/hid/VivaPMICKeys.cpp
+new file mode 100644
+index 0000000..75bab95
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/VivaPMICKeys.cpp
+@@ -0,0 +1,154 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include "../VivaPMIC.h"
++#include "IOHIDUsageTables.h"
++
++extern "C" void sweet_hid_consumer_key(UInt32 usage, int down);
++
++#define PMIC_KEY_COUNT 2u
++
++class VivaPMICKeys : public IOService {
++	OSDeclareDefaultStructors(VivaPMICKeys);
++
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++
++private:
++	static void pmicInterrupt(OSObject *target, uint32_t group, uint32_t index, uint32_t status);
++	static void pollTimer(OSObject *owner, IOTimerEventSource *sender);
++	void syncState(bool emit);
++
++	VivaPMIC           *fPMIC;
++	IOWorkLoop         *fWorkLoop;
++	IOTimerEventSource *fTimer;
++	uint32_t            fUsage[PMIC_KEY_COUNT];
++	bool                fDown[PMIC_KEY_COUNT];
++};
++
++OSDefineMetaClassAndStructors(VivaPMICKeys, IOService);
++
++IOWorkLoop *
++VivaPMICKeys::getWorkLoop(void) const
++{
++	return fWorkLoop;
++}
++
++bool
++VivaPMICKeys::start(IOService *provider)
++{
++	fPMIC = OSDynamicCast(VivaPMIC, provider->getProvider());
++	if (fPMIC == NULL || !IOService::start(provider)) {
++		IOLog("VIVA PMIC KEYS: no PMIC provider\n");
++		return false;
++	}
++	fWorkLoop = fPMIC->getWorkLoop();
++	if (fWorkLoop == NULL) {
++		return false;
++	}
++	fWorkLoop->retain();
++
++	fUsage[0] = kHIDUsage_Csmr_Power;
++	fUsage[1] = kHIDUsage_Csmr_Menu;
++	OSData *km = OSDynamicCast(OSData, provider->getProperty("keymap"));
++	if (km != NULL && km->getLength() >= 2 * sizeof(uint32_t)) {
++		const uint32_t *w = (const uint32_t *)km->getBytesNoCopy();
++		uint32_t pairs = km->getLength() / (2u * sizeof(uint32_t));
++		for (uint32_t i = 0; i < pairs; i++) {
++			if (w[2u * i] < PMIC_KEY_COUNT) {
++				fUsage[w[2u * i]] = w[2u * i + 1u];
++			}
++		}
++	}
++
++	syncState(false);
++
++	fTimer = IOTimerEventSource::timerEventSource(this, &VivaPMICKeys::pollTimer);
++	if (fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		return false;
++	}
++
++	uint32_t bits = VIVA_PMIC_PSC_PWRKEY | VIVA_PMIC_PSC_PWRKEY_R |
++	    VIVA_PMIC_PSC_HOMEKEY | VIVA_PMIC_PSC_HOMEKEY_R;
++	IOReturn ret = fPMIC->registerGroupInterrupt(kVivaPMICGroupPSC, 0, bits, this,
++	    &VivaPMICKeys::pmicInterrupt);
++	if (ret != kIOReturnSuccess) {
++		IOLog("VIVA PMIC KEYS: registerGroupInterrupt failed 0x%x\n", ret);
++		return false;
++	}
++	IOLog("VIVA PMIC KEYS: MT6366 ready (pwr 0x%x home 0x%x)\n", fUsage[0], fUsage[1]);
++	registerService();
++	return true;
++}
++
++void
++VivaPMICKeys::free(void)
++{
++	if (fTimer != NULL) {
++		fTimer->cancelTimeout();
++		if (fWorkLoop != NULL) {
++			fWorkLoop->removeEventSource(fTimer);
++		}
++	}
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fWorkLoop);
++	IOService::free();
++}
++
++void
++VivaPMICKeys::pmicInterrupt(OSObject *target, uint32_t group __unused,
++    uint32_t index __unused, uint32_t status __unused)
++{
++	VivaPMICKeys *self = OSDynamicCast(VivaPMICKeys, target);
++	if (self != NULL) {
++		self->syncState(true);
++	}
++}
++
++void
++VivaPMICKeys::pollTimer(OSObject *owner, IOTimerEventSource *sender __unused)
++{
++	VivaPMICKeys *self = OSDynamicCast(VivaPMICKeys, owner);
++	if (self != NULL) {
++		self->syncState(true);
++	}
++}
++
++void
++VivaPMICKeys::syncState(bool emit)
++{
++	uint32_t top = 0;
++	if (fPMIC->read(VIVA_PMIC_TOPSTATUS, &top) != kIOReturnSuccess) {
++		return;
++	}
++	bool cur[PMIC_KEY_COUNT] = {
++		(top & VIVA_PMIC_TOP_PWRKEY_DEB) == 0,
++		(top & VIVA_PMIC_TOP_HOMEKEY_DEB) == 0,
++	};
++	bool any = false;
++	for (uint32_t i = 0; i < PMIC_KEY_COUNT; i++) {
++		if (cur[i]) {
++			any = true;
++		}
++		if (cur[i] != fDown[i]) {
++			fDown[i] = cur[i];
++			if (emit && fUsage[i] != 0) {
++				sweet_hid_consumer_key(fUsage[i], cur[i] ? 1 : 0);
++			}
++		}
++	}
++	if (fTimer != NULL) {
++		if (any) {
++			fTimer->setTimeoutMS(250);
++		} else {
++			fTimer->cancelTimeout();
++		}
++	}
++}
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 4cc353e..4018b78 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -84,6 +84,21 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'hyn,66xx';"
+     "   },"
+     "   {"
++    "     'IOClass'         = VivaKeypad;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'mediatek,mt6789-keypad';"
++    "   },"
++    "   {"
++    "     'IOClass'         = VivaPMICKeys;"
++    "     'IOProviderClass' = VivaDTNub;"
++    "     'IONameMatch'     = 'mediatek,mt6366-keys';"
++    "   },"
++    "   {"
++    "     'IOClass'         = MindOneHall;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'mediatek,mindone-hall';"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleKeyStore;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleKeyStore;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index c90330c..aa435b1 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -23,6 +23,9 @@ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitc
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/MindOneCST66xx.cpp                          optional iokitcpp
++iokit/Kernel/arm/hid/VivaKeypad.cpp                              optional iokitcpp
++iokit/Kernel/arm/hid/VivaPMICKeys.cpp                            optional iokitcpp
++iokit/Kernel/arm/hid/MindOneHall.cpp                             optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp

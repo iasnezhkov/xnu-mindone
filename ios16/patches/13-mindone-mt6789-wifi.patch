@@ -1,0 +1,5795 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6b91cb9..059f136 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,9 @@ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/viva_usb.c			standard
++bsd/dev/viva_wifi.c			standard
++bsd/dev/viva_wpa.c			standard
++bsd/dev/viva_wlan.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index 346ea5c..c9d6ab4 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -29,6 +29,7 @@ extern int viva_kern_mkdir(const char *path, int mode);
+ extern void viva_gpu_link(const char *args, char *out, size_t outLen);
+ extern void viva_disp_link(const char *args, char *out, size_t outLen);
+ extern void viva_cpufreq_link(const char *args, char *out, size_t outLen);
++extern void viva_wifi_link(const char *args, char *out, size_t outLen);
+ extern void sweet_ps(const char *arg, char *out, size_t len);
+ extern void sweet_kill(const char *arg, char *out, size_t len);
+ extern int sweet_console_muted;
+@@ -1111,6 +1112,14 @@ vl_command(void)
+ 		cpu_reply[0] = 0;
+ 		viva_cpufreq_link(rest, cpu_reply, sizeof(cpu_reply));
+ 		vl_reply("%s", cpu_reply);
++	} else if (IS("wifi")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		static char wifi_reply[4000];
++		wifi_reply[0] = 0;
++		viva_wifi_link(rest, wifi_reply, sizeof(wifi_reply));
++		vl_reply("%s", wifi_reply);
+ 	} else if (IS("console")) {
+ 		while (*rest == ' ') {
+ 			rest++;
+@@ -1122,7 +1131,7 @@ vl_command(void)
+ 		}
+ 		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | wifi [status|detect|on|wmt|fw|cap|init|scan|up|join|leave|sta|ring|off] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+diff --git a/bsd/dev/viva_wifi.c b/bsd/dev/viva_wifi.c
+new file mode 100644
+index 0000000..191c0e7
+--- /dev/null
++++ b/bsd/dev/viva_wifi.c
+@@ -0,0 +1,4046 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
++#include <sys/random.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/proc.h>
++#include <pexpert/device_tree.h>
++
++#include "viva_wpa.h"
++#include "viva_wlan.h"
++
++extern int viva_pwrap_read_pmic(uint32_t addr, uint32_t *value);
++extern int viva_pwrap_write_regulator(uint32_t addr, uint32_t mask, uint32_t value);
++extern void *viva_wifi_emi_alloc(uint32_t size, uint64_t *pa);
++extern void viva_wifi_emi_flush(uint32_t offset, uint32_t len);
++extern void *viva_wifi_dma_alloc(uint32_t size, uint64_t *pa);
++extern void viva_wifi_dma_flush(uint32_t offset, uint32_t len);
++extern void *viva_wifi_dma_uncached(void);
++extern int viva_wifi_irq_attach(uint32_t intid);
++extern void viva_wifi_irq_enable(bool on);
++bool viva_wifi_intr(void);
++
++#define WIFI_FW_DIR             "/usr/share/firmware/wifi/mindone/"
++#define EMI_SIZE                0x500000
++#define EMI_CONN_BASE           0xf0000000u
++
++#define SPM_POWERON_CONFIG_EN   0x10006000
++#define SPM_CONN_PWR_CON        0x10006304
++#define SPM_PWR_STATUS          0x1000616c
++#define SPM_PWR_STATUS_2ND      0x10006170
++#define CONN_PWR_STA            (1u << 1)
++#define PWR_RST_B               (1u << 0)
++#define PWR_ISO                 (1u << 1)
++#define PWR_ON                  (1u << 2)
++#define PWR_ON_2ND              (1u << 3)
++#define PWR_CLK_DIS             (1u << 4)
++#define INFRA_PROT_SET          0x100012a0
++#define INFRA_PROT_CLR          0x100012a4
++#define INFRA_PROT_STA1         0x10001228
++#define INFRA_PROT1_SET         0x100012a8
++#define INFRA_PROT1_CLR         0x100012ac
++#define INFRA_PROT1_STA1        0x10001258
++#define INFRA_CCIF4_CG_CLR      0x100010c4
++#define INFRA_CONN_CCU_CONFIG   0x10001c14
++#define INFRA_EMI_MAPPING       0x10001380
++#define INFRA_PERI_MAPPING      0x10001388
++#define TOPRGU_SWSYSRST         0x10007018
++#define GPIO_MODE22             0x10005460
++#define GPIO_MODE23             0x10005470
++#define IOCFG_RT_DRV1           0x11ea0010
++
++#define CONN_VERSION            0x180b1010
++#define CONN_CFG_ID             0x180b101c
++#define CONN_HW_VER             0x18002000
++#define CONN_FW_VER             0x18002004
++#define CONN_MCU_COM_REG0       0x18002600
++#define CONN_MCU_EMI_SLPPROT    0x180c1168
++#define CONN_HIF_ON_CFG_RSV     0x1800701c
++#define CONN_XO_1200            0x180c1200
++#define CONN_XO_1204            0x180c1204
++#define CONN_XO_1240            0x180c1240
++#define CONN_ADIE_CTL           0x180c1500
++#define CONN_SPI_STA            0x180c6000
++#define CONN_SPI_ADDR           0x180c6050
++#define CONN_SPI_WDAT           0x180c6054
++#define CONN_SPI_RDAT           0x180c6058
++#define CONN_VERSION_VALUE      0x100c0000
++#define CONN_BUSHANGCR          0x18002440
++#define CONN_BT_EMI_ENTRY       0x18002504
++#define CONN_WF_EMI_ENTRY       0x18002508
++#define CONN_MCU_DBG_216C       0x1800216c
++#define CONN_HOST_CSR           0x18007000
++#define CONN_MCU_PC             0x18007104
++#define CONN_ADIE_SEL           0x180c1130
++#define CONN_RGU_DLY_CHAIN      0x180c0284
++#define CONN_IDLE_MAGIC         0x00001d1e
++
++#define PMIC_VCN18_CON0         0x1c58
++#define PMIC_VCN18_OP_EN        0x1c5a
++#define PMIC_VCN18_OP_CFG       0x1c60
++#define PMIC_VCN18_CON1         0x1c66
++#define PMIC_VCN18_ANA          0x1e8c
++#define PMIC_VCN33_CON0_0       0x1d1c
++#define PMIC_VCN33_OP_EN        0x1d1e
++#define PMIC_VCN33_OP_CFG       0x1d24
++#define PMIC_VCN28_OP_EN        0x1d8a
++#define PMIC_VCN28_OP_CFG       0x1d90
++#define PMIC_VCN33_CON0_1       0x1d2a
++#define PMIC_VCN33_CON1         0x1d2c
++#define PMIC_VCN33_ANA          0x1e28
++#define PMIC_VCN28_CON0         0x1d88
++#define PMIC_VCN28_CON1         0x1d96
++#define PMIC_VS2_VOSEL          0x172e
++
++#define WF_LPCTL                0x18007000
++#define WF_INT_STA              0x18004200
++#define WF_INT_MSK              0x18004204
++#define WF_GLO_CFG              0x18004208
++#define WF_RST_PTR              0x1800420c
++#define WF_PAUSE_TX_Q           0x18004224
++#define WF_APSRC_SLPPROT        0x18004160
++#define WF_TX_RING(n)           (0x18004300 + 0x10 * (n))
++#define WF_RX_RING(n)           (0x18004400 + 0x10 * (n))
++#define WF_TX_EXT(n)            (0x18004500 + 4 * (n))
++#define WF_RX_EXT(n)            (0x18004580 + 4 * (n))
++#define WF_READY                0x180c1140
++
++static inline uint32_t rd(uint64_t pa) { return ml_phys_read_word_64(pa); }
++static inline void wr(uint64_t pa, uint32_t v) { __builtin_arm_dsb(0xf); ml_phys_write_word_64(pa, v); }
++static inline void rmw(uint64_t pa, uint32_t mask, uint32_t val) { wr(pa, (rd(pa) & ~mask) | (val & mask)); }
++
++static bool
++poll(uint64_t pa, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t t = 0; t < us; t += 10) {
++		if ((rd(pa) & mask) == want) {
++			return true;
++		}
++		delay(10);
++	}
++	return (rd(pa) & mask) == want;
++}
++
++static uint32_t
++pmic(uint32_t addr)
++{
++	uint32_t v = 0xffffffff;
++	(void)viva_pwrap_read_pmic(addr, &v);
++	return v;
++}
++
++#define say(...) do { if (o < len) o += (size_t)snprintf(out + o, len - o, __VA_ARGS__); } while (0)
++
++static bool
++conn_powered(void)
++{
++	return (rd(SPM_PWR_STATUS) & CONN_PWR_STA) && (rd(SPM_PWR_STATUS_2ND) & CONN_PWR_STA);
++}
++
++static bool
++conn_unprotected(void)
++{
++	return (rd(INFRA_PROT_STA1) & 0x46000) == 0 && (rd(INFRA_PROT1_STA1) & 0x00400) == 0;
++}
++
++static size_t
++wifi_status(char *out, size_t len, size_t o)
++{
++	uint32_t pwr = rd(SPM_CONN_PWR_CON);
++	say("conn power: PWR_CON 0x%08x (on %u/%u iso %u rst_b %u clk_dis %u), status %u/%u, bus protect 0x%08x/0x%08x (%s)\n",
++	    pwr, !!(pwr & PWR_ON), !!(pwr & PWR_ON_2ND), !!(pwr & PWR_ISO), !!(pwr & PWR_RST_B), !!(pwr & PWR_CLK_DIS),
++	    !!(rd(SPM_PWR_STATUS) & CONN_PWR_STA), !!(rd(SPM_PWR_STATUS_2ND) & CONN_PWR_STA), rd(INFRA_PROT_STA1),
++	    rd(INFRA_PROT1_STA1), conn_unprotected() ? "conn released" : "conn protected");
++	say("emi remap 0x%08x, toprgu swsysrst 0x%08x (conn reset bit12 %u), pinmux mode22 0x%08x mode23 0x%08x drv1 0x%08x\n",
++	    rd(INFRA_EMI_MAPPING), rd(TOPRGU_SWSYSRST), !!(rd(TOPRGU_SWSYSRST) & (1u << 12)), rd(GPIO_MODE22),
++	    rd(GPIO_MODE23), rd(IOCFG_RT_DRV1));
++	uint32_t ana18 = pmic(PMIC_VCN18_ANA);
++	say("pmic: vcn18 con0 %04x op %04x cfg %04x qi %u vosel %u (%s); vcn33 en0 %04x en1(wifi) %04x qi %u ana %04x; "
++	    "vcn28 %04x qi %u; vs2 vosel %04x\n", pmic(PMIC_VCN18_CON0), pmic(PMIC_VCN18_OP_EN), pmic(PMIC_VCN18_OP_CFG),
++	    !!(pmic(PMIC_VCN18_CON1) & 0x8000), (ana18 >> 8) & 0xf, ((ana18 >> 8) & 0xf) == 12 ? "1.8 V" : "NOT 1.8 V",
++	    pmic(PMIC_VCN33_CON0_0), pmic(PMIC_VCN33_CON0_1), !!(pmic(PMIC_VCN33_CON1) & 0x8000), pmic(PMIC_VCN33_ANA),
++	    pmic(PMIC_VCN28_CON0), !!(pmic(PMIC_VCN28_CON1) & 0x8000), pmic(PMIC_VS2_VOSEL));
++	if (conn_powered() && conn_unprotected()) {
++		wr(CONN_HOST_CSR, 0x30000);
++		delay(200);
++		say("conn: host csr 0x%08x (hclk %u osc %u), mcu pc 0x%08x, dbg 0x%08x\n", rd(CONN_HOST_CSR),
++		    !!(rd(CONN_HOST_CSR) & (1u << 16)), !!(rd(CONN_HOST_CSR) & (1u << 17)), rd(CONN_MCU_PC),
++		    rd(CONN_MCU_DBG_216C));
++		say("wifi: ready bits 0x%08x (0x6 = firmware ready), LPCTL 0x%08x, GLO_CFG 0x%08x, int_sta 0x%08x; "
++		    "tx3 cidx %u didx %u, tx15 cidx %u didx %u, rx0 cidx %u didx %u, rx1 cidx %u didx %u\n", rd(WF_READY),
++		    rd(WF_LPCTL), rd(WF_GLO_CFG), rd(WF_INT_STA), rd(WF_TX_RING(3) + 8), rd(WF_TX_RING(3) + 12),
++		    rd(WF_TX_RING(15) + 8), rd(WF_TX_RING(15) + 12), rd(WF_RX_RING(0) + 8), rd(WF_RX_RING(0) + 12),
++		    rd(WF_RX_RING(1) + 8), rd(WF_RX_RING(1) + 12));
++		say("conn: version 0x%08x (want 0x%08x), cfg id %u, hw 0x%04x fw 0x%04x, mcu com_reg0 0x%08x (0x1d1e = idle loop)\n",
++		    rd(CONN_VERSION), CONN_VERSION_VALUE, rd(CONN_CFG_ID) & 0xf, rd(CONN_HW_VER) & 0xffff,
++		    rd(CONN_FW_VER) & 0xffff, rd(CONN_MCU_COM_REG0));
++	} else {
++		say("conn registers not read (powered off or protected)\n");
++	}
++	return o;
++}
++
++static uint32_t
++adie_read(uint32_t addr)
++{
++	if (!poll(CONN_SPI_STA, 1u << 0, 0, 5000)) {
++		return 0xfffffffe;
++	}
++	wr(CONN_SPI_ADDR, addr);
++	wr(CONN_SPI_WDAT, 0);
++	if (!poll(CONN_SPI_STA, 1u << 5, 0, 5000)) {
++		return 0xfffffffd;
++	}
++	return rd(CONN_SPI_RDAT);
++}
++
++static size_t
++conn_off(char *out, size_t len, size_t o)
++{
++	if (conn_powered() && conn_unprotected()) {
++		rmw(CONN_HIF_ON_CFG_RSV, 1u << 7, 0);
++	}
++	static const struct { uint64_t set, sta; uint32_t bit; } prot[] = {
++		{ INFRA_PROT_SET, INFRA_PROT_STA1, 0x2000 }, { INFRA_PROT_SET, INFRA_PROT_STA1, 0x40000 },
++		{ INFRA_PROT_SET, INFRA_PROT_STA1, 0x4000 }, { INFRA_PROT1_SET, INFRA_PROT1_STA1, 0x400 },
++	};
++	for (unsigned i = 0; i < sizeof(prot) / sizeof(prot[0]); i++) {
++		wr(prot[i].set, prot[i].bit);
++		if (!poll(prot[i].sta, prot[i].bit, prot[i].bit, 10000)) {
++			say("off: bus protection 0x%x not acknowledged\n", prot[i].bit);
++		}
++	}
++	rmw(SPM_CONN_PWR_CON, PWR_ISO, PWR_ISO);
++	rmw(SPM_CONN_PWR_CON, PWR_RST_B, 0);
++	rmw(SPM_CONN_PWR_CON, PWR_CLK_DIS, PWR_CLK_DIS);
++	delay(1);
++	rmw(SPM_CONN_PWR_CON, PWR_ON, 0);
++	rmw(SPM_CONN_PWR_CON, PWR_ON_2ND, 0);
++	bool off = poll(SPM_PWR_STATUS, CONN_PWR_STA, 0, 10000) && poll(SPM_PWR_STATUS_2ND, CONN_PWR_STA, 0, 10000);
++	say("off: MTCMOS %s (PWR_CON 0x%08x)\n", off ? "off" : "STILL ON", rd(SPM_CONN_PWR_CON));
++	return o;
++}
++
++static size_t
++wifi_detect(char *out, size_t len, size_t o)
++{
++	if (rd(SPM_PWR_STATUS) & CONN_PWR_STA) {
++		say("detect: CONN is already powered: refused (wifi status)\n");
++		return o;
++	}
++	uint32_t ana18 = pmic(PMIC_VCN18_ANA);
++	if (((ana18 >> 8) & 0xf) != 12) {
++		say("detect: VCN18 voltage select %u is not 1.8 V: refused (no voltage writes here)\n", (ana18 >> 8) & 0xf);
++		return o;
++	}
++	uint32_t old18 = pmic(PMIC_VCN18_CON0), oldOp = pmic(PMIC_VCN18_OP_EN), oldCfg = pmic(PMIC_VCN18_OP_CFG);
++	uint32_t oldM22 = rd(GPIO_MODE22), oldM23 = rd(GPIO_MODE23), oldDrv = rd(IOCFG_RT_DRV1);
++
++	int e = viva_pwrap_write_regulator(PMIC_VCN18_CON0, 0x3, 0x1);
++	e |= viva_pwrap_write_regulator(PMIC_VCN18_OP_EN, 0x3, 0x3);
++	e |= viva_pwrap_write_regulator(PMIC_VCN18_OP_CFG, 0x2, 0x2);
++	delay(300);
++	say("detect: vcn18 %s, qi %u\n", e ? "WRITE FAILED" : "on", !!(pmic(PMIC_VCN18_CON1) & 0x8000));
++	if (e) {
++		goto rails;
++	}
++
++	rmw(GPIO_MODE22, 0x77777770, 0x11111110);
++	rmw(GPIO_MODE23, 0x00000077, 0x00000011);
++	rmw(IOCFG_RT_DRV1, 0x3ffffff8, 0x00009048);
++	delay(150);
++
++	rmw(TOPRGU_SWSYSRST, 0xff001000, 0x88001000);
++	rmw(SPM_POWERON_CONFIG_EN, 0xffff0001, 0x0b160001);
++
++	wr(INFRA_CCIF4_CG_CLR, 1u << 28);
++	rmw(SPM_CONN_PWR_CON, PWR_ON, PWR_ON);
++	if (!poll(SPM_PWR_STATUS, CONN_PWR_STA, CONN_PWR_STA, 5000)) {
++		say("detect: PWR_STATUS did not come up\n");
++		goto off;
++	}
++	rmw(SPM_CONN_PWR_CON, PWR_ON_2ND, PWR_ON_2ND);
++	if (!poll(SPM_PWR_STATUS_2ND, CONN_PWR_STA, CONN_PWR_STA, 5000)) {
++		say("detect: PWR_STATUS_2ND did not come up\n");
++		goto off;
++	}
++	rmw(SPM_CONN_PWR_CON, PWR_CLK_DIS, 0);
++	delay(1);
++	rmw(SPM_CONN_PWR_CON, PWR_ISO, 0);
++	rmw(SPM_CONN_PWR_CON, PWR_RST_B, PWR_RST_B);
++	delay(5000);
++
++	{
++		static const struct { uint64_t clr, sta; uint32_t bit; } prot[] = {
++			{ INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x400 }, { INFRA_PROT_CLR, INFRA_PROT_STA1, 0x4000 },
++			{ INFRA_PROT_CLR, INFRA_PROT_STA1, 0x40000 }, { INFRA_PROT_CLR, INFRA_PROT_STA1, 0x2000 },
++		};
++		for (unsigned i = 0; i < sizeof(prot) / sizeof(prot[0]); i++) {
++			wr(prot[i].clr, prot[i].bit);
++			if (!poll(prot[i].sta, prot[i].bit, 0, 10000)) {
++				say("detect: bus protection 0x%x did not release: CONN registers not touched\n", prot[i].bit);
++				goto off;
++			}
++		}
++	}
++	wr(INFRA_CONN_CCU_CONFIG, 0);
++	delay(10);
++
++	{
++		bool idOK = false;
++		for (int i = 0; i < 10 && !(idOK = rd(CONN_VERSION) == CONN_VERSION_VALUE); i++) {
++			delay(20000);
++		}
++		say("detect: conn version 0x%08x (%s), cfg id %u, hw 0x%04x, fw 0x%04x\n", rd(CONN_VERSION),
++		    idOK ? "ok" : "UNEXPECTED", rd(CONN_CFG_ID) & 0xf, rd(CONN_HW_VER) & 0xffff, rd(CONN_FW_VER) & 0xffff);
++		if (!idOK) {
++			goto off;
++		}
++	}
++
++	rmw(CONN_MCU_EMI_SLPPROT, 1u << 0, 1u << 0);
++	rmw(CONN_XO_1240, 1u << 7, 0);
++	rmw(CONN_XO_1204, 0xff00, 0x0600);
++	rmw(CONN_XO_1200, 0xffff, 0x0708);
++	rmw(CONN_XO_1204, 1u << 0, 0);
++
++	rmw(CONN_ADIE_CTL, 1u << 0, 1u << 0);
++	{
++		uint32_t a = adie_read(0xb024), b = adie_read(0xb02c);
++		say("detect: a-die spi 0xb024 -> 0x%08x (id 0x%04x), 0xb02c -> 0x%08x (id 0x%04x): %s\n", a, a >> 16, b, b >> 16,
++		    (a >> 16) == 0x6631 ? "MT6631 (firmware *_soc2_2_*_1d_1*)" : (b >> 16) == 0x6635 ?
++		    "MT6635 (firmware *_2a_1*; its 1.3 V rail was off, so this read is lucky)" :
++		    "no answer (MT6635 needs VS2 1.4625 V + GPIO12 on to answer)");
++	}
++	rmw(CONN_ADIE_CTL, 1u << 0, 0);
++off:
++	o = conn_off(out, len, o);
++	wr(GPIO_MODE22, (rd(GPIO_MODE22) & ~0x77777770u) | (oldM22 & 0x77777770u));
++	wr(GPIO_MODE23, (rd(GPIO_MODE23) & ~0x00000077u) | (oldM23 & 0x00000077u));
++	wr(IOCFG_RT_DRV1, (rd(IOCFG_RT_DRV1) & ~0x3ffffff8u) | (oldDrv & 0x3ffffff8u));
++rails:
++	viva_pwrap_write_regulator(PMIC_VCN18_OP_CFG, 0x2, oldCfg & 0x2);
++	viva_pwrap_write_regulator(PMIC_VCN18_OP_EN, 0x3, oldOp & 0x3);
++	viva_pwrap_write_regulator(PMIC_VCN18_CON0, 0x3, old18 & 0x3);
++	say("detect: rails and pinmux restored (vcn18 con0 %04x qi %u)\n", pmic(PMIC_VCN18_CON0),
++	    !!(pmic(PMIC_VCN18_CON1) & 0x8000));
++	return o;
++}
++
++struct wmt_rom_patch {
++	char     date[16];
++	char     plat[4];
++	uint16_t hwVer, swVer;
++	uint32_t patchAddr;
++	uint32_t patchType;
++	uint32_t crc[4];
++};
++
++static struct {
++	bool     on, wmt;
++	void    *emi;
++	uint64_t emiPA;
++	uint32_t old18, old18Op, old18Cfg, old33, old33Op, old33Cfg, old28, old28Op, old28Cfg;
++	uint32_t oldM22, oldM23, oldDrv;
++} vw;
++
++static int
++load_patch(const char *name, uint32_t wantOff, uint32_t dateOff, char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	char path[160];
++	snprintf(path, sizeof(path), "%s%s", WIFI_FW_DIR, name);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) {
++		say("on: %s: open error %d (push it with tools/viva-link.py push)\n", path, err);
++		*po = o;
++		return err;
++	}
++	off_t size = 0;
++	struct wmt_rom_patch h;
++	int resid = 0;
++	err = vnode_size(vp, &size, ctx);
++	if (err == 0 && size <= (off_t)sizeof(h)) {
++		err = EINVAL;
++	}
++	if (err == 0) {
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)&h, sizeof(h), 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	}
++	uint32_t off = h.patchAddr & 0x00ffff00u;
++	uint32_t body = (uint32_t)(size - (off_t)sizeof(h));
++	if (err == 0 && (resid != 0 || off != wantOff || (uint64_t)off + body > EMI_SIZE || dateOff + 16 > EMI_SIZE)) {
++		say("on: %s: unexpected header (patch addr 0x%08x -> offset 0x%x, want 0x%x, %u bytes)\n", name,
++		    h.patchAddr, off, wantOff, body);
++		err = EINVAL;
++	}
++	if (err == 0) {
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)vw.emi + off, (int)body, sizeof(h), UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err == 0 && resid != 0) {
++			err = EIO;
++		}
++	}
++	vnode_close(vp, FREAD, ctx);
++	if (err == 0) {
++		memcpy((char *)vw.emi + dateOff, h.date, 16);
++		viva_wifi_emi_flush(off, body);
++		viva_wifi_emi_flush(dateOff & ~63u, 64);
++		say("on: %s: %u bytes at EMI +0x%06x (MCU 0x%08x), type %u, date %.16s\n", name, body, off,
++		    EMI_CONN_BASE + off, __builtin_bswap32(h.patchType), h.date);
++	} else {
++		say("on: %s: error %d\n", name, err);
++	}
++	*po = o;
++	return err;
++}
++
++static void
++rails_restore(void)
++{
++	viva_pwrap_write_regulator(PMIC_VCN28_CON0, 0x1, vw.old28 & 0x1);
++	viva_pwrap_write_regulator(PMIC_VCN28_OP_CFG, 0x2, vw.old28Cfg & 0x2);
++	viva_pwrap_write_regulator(PMIC_VCN28_OP_EN, 0x2, vw.old28Op & 0x2);
++	viva_pwrap_write_regulator(PMIC_VCN33_OP_CFG, 0x2, vw.old33Cfg & 0x2);
++	viva_pwrap_write_regulator(PMIC_VCN33_OP_EN, 0x3, vw.old33Op & 0x3);
++	viva_pwrap_write_regulator(PMIC_VCN33_CON0_0, 0x3, vw.old33 & 0x3);
++	delay(300);
++	viva_pwrap_write_regulator(PMIC_VCN18_OP_CFG, 0x2, vw.old18Cfg & 0x2);
++	viva_pwrap_write_regulator(PMIC_VCN18_OP_EN, 0x3, vw.old18Op & 0x3);
++	viva_pwrap_write_regulator(PMIC_VCN18_CON0, 0x3, vw.old18 & 0x3);
++}
++
++static void
++pinmux_restore(void)
++{
++	wr(GPIO_MODE22, (rd(GPIO_MODE22) & ~0x77777770u) | (vw.oldM22 & 0x77777770u));
++	wr(GPIO_MODE23, (rd(GPIO_MODE23) & ~0x00000077u) | (vw.oldM23 & 0x00000077u));
++	wr(IOCFG_RT_DRV1, (rd(IOCFG_RT_DRV1) & ~0x3ffffff8u) | (vw.oldDrv & 0x3ffffff8u));
++}
++
++static void wl_reset(void);
++static void irq_off(void);
++
++static size_t
++wifi_off(char *out, size_t len, size_t o)
++{
++	if (!vw.on) {
++		say("off: not on (wifi on)\n");
++		return o;
++	}
++	irq_off();
++	rmw(TOPRGU_SWSYSRST, 0xff001000, 0x88001000);
++	o = conn_off(out, len, o);
++	pinmux_restore();
++	rails_restore();
++	vw.on = false;
++	wl_reset();
++	say("off: rails and pinmux restored; the EMI window stays allocated for the next \"wifi on\"\n");
++	return o;
++}
++
++static size_t
++wifi_on(char *out, size_t len, size_t o)
++{
++	if (vw.on || (rd(SPM_PWR_STATUS) & CONN_PWR_STA)) {
++		say("on: CONN is already powered (wifi status / wifi off)\n");
++		return o;
++	}
++	if (((pmic(PMIC_VCN18_ANA) >> 8) & 0xf) != 12) {
++		say("on: VCN18 is not 1.8 V: refused\n");
++		return o;
++	}
++
++	vw.emi = viva_wifi_emi_alloc(EMI_SIZE, &vw.emiPA);
++	if (vw.emi == NULL) {
++		say("on: no contiguous 5 MiB below 4 GiB for the EMI window\n");
++		return o;
++	}
++	bzero(vw.emi, EMI_SIZE);
++	viva_wifi_emi_flush(0, EMI_SIZE);
++	say("on: EMI window PA 0x%llx (%s aligned), MCU sees it at 0x%08x\n", vw.emiPA,
++	    (vw.emiPA & 0xffffff) == 0 ? "16 MiB" : "64 KiB", EMI_CONN_BASE);
++	if (load_patch("soc2_2_ram_mcu_1d_1_hdr.bin", 0x000000, 0x88320, out, len, &o) ||
++	    load_patch("soc2_2_ram_bt_1d_1_hdr.bin", 0x170000, 0x88300, out, len, &o) ||
++	    load_patch("soc2_2_ram_wifi_1d_1_hdr.bin", 0x2a0000, 0x88310, out, len, &o)) {
++		return o;
++	}
++	rmw(INFRA_EMI_MAPPING, 0xfffff, (uint32_t)(vw.emiPA >> 16));
++	rmw(INFRA_PERI_MAPPING, 0xfffff, 0x1000);
++
++	vw.old18 = pmic(PMIC_VCN18_CON0);
++	vw.old18Op = pmic(PMIC_VCN18_OP_EN);
++	vw.old18Cfg = pmic(PMIC_VCN18_OP_CFG);
++	vw.old33 = pmic(PMIC_VCN33_CON0_0);
++	vw.old33Op = pmic(PMIC_VCN33_OP_EN);
++	vw.old33Cfg = pmic(PMIC_VCN33_OP_CFG);
++	vw.old28 = pmic(PMIC_VCN28_CON0);
++	vw.old28Op = pmic(PMIC_VCN28_OP_EN);
++	vw.old28Cfg = pmic(PMIC_VCN28_OP_CFG);
++	vw.oldM22 = rd(GPIO_MODE22);
++	vw.oldM23 = rd(GPIO_MODE23);
++	vw.oldDrv = rd(IOCFG_RT_DRV1);
++	int e = viva_pwrap_write_regulator(PMIC_VCN18_CON0, 0x3, 0x1);
++	e |= viva_pwrap_write_regulator(PMIC_VCN18_OP_EN, 0x3, 0x3);
++	e |= viva_pwrap_write_regulator(PMIC_VCN18_OP_CFG, 0x2, 0x2);
++	e |= viva_pwrap_write_regulator(PMIC_VCN33_ANA, 0x300, 0x100);
++	e |= viva_pwrap_write_regulator(PMIC_VCN33_CON0_0, 0x3, 0x1);
++	e |= viva_pwrap_write_regulator(PMIC_VCN33_OP_EN, 0x3, 0x3);
++	e |= viva_pwrap_write_regulator(PMIC_VCN33_OP_CFG, 0x2, 0x2);
++	e |= viva_pwrap_write_regulator(PMIC_VCN28_OP_EN, 0x2, 0x0);
++	e |= viva_pwrap_write_regulator(PMIC_VCN28_OP_CFG, 0x2, 0x0);
++	e |= viva_pwrap_write_regulator(PMIC_VCN28_CON0, 0x1, 0x1);
++	delay(300);
++	say("on: rails %s: vcn18 qi %u, vcn33 qi %u (ana %04x), vcn28 qi %u\n", e ? "WRITE FAILED" : "on",
++	    !!(pmic(PMIC_VCN18_CON1) & 0x8000), !!(pmic(PMIC_VCN33_CON1) & 0x8000), pmic(PMIC_VCN33_ANA),
++	    !!(pmic(PMIC_VCN28_CON1) & 0x8000));
++	vw.on = true;
++	if (e) {
++		goto fail;
++	}
++	rmw(GPIO_MODE22, 0x77777770, 0x11111110);
++	rmw(GPIO_MODE23, 0x00000077, 0x00000011);
++	rmw(IOCFG_RT_DRV1, 0x3ffffff8, 0x00009048);
++	delay(150);
++	rmw(TOPRGU_SWSYSRST, 0xff001000, 0x88001000);
++	rmw(SPM_POWERON_CONFIG_EN, 0xffff0001, 0x0b160001);
++	wr(INFRA_CCIF4_CG_CLR, 1u << 28);
++	rmw(SPM_CONN_PWR_CON, PWR_ON, PWR_ON);
++	if (!poll(SPM_PWR_STATUS, CONN_PWR_STA, CONN_PWR_STA, 5000)) {
++		say("on: PWR_STATUS did not come up\n");
++		goto fail;
++	}
++	rmw(SPM_CONN_PWR_CON, PWR_ON_2ND, PWR_ON_2ND);
++	if (!poll(SPM_PWR_STATUS_2ND, CONN_PWR_STA, CONN_PWR_STA, 5000)) {
++		say("on: PWR_STATUS_2ND did not come up\n");
++		goto fail;
++	}
++	rmw(SPM_CONN_PWR_CON, PWR_CLK_DIS, 0);
++	delay(1);
++	rmw(SPM_CONN_PWR_CON, PWR_ISO, 0);
++	rmw(SPM_CONN_PWR_CON, PWR_RST_B, PWR_RST_B);
++	delay(5000);
++	{
++		static const struct { uint64_t clr, sta; uint32_t bit; } prot[] = {
++			{ INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x400 }, { INFRA_PROT_CLR, INFRA_PROT_STA1, 0x4000 },
++			{ INFRA_PROT_CLR, INFRA_PROT_STA1, 0x40000 }, { INFRA_PROT_CLR, INFRA_PROT_STA1, 0x2000 },
++		};
++		for (unsigned i = 0; i < sizeof(prot) / sizeof(prot[0]); i++) {
++			wr(prot[i].clr, prot[i].bit);
++			if (!poll(prot[i].sta, prot[i].bit, 0, 10000)) {
++				say("on: bus protection 0x%x did not release\n", prot[i].bit);
++				goto fail;
++			}
++		}
++	}
++	wr(INFRA_CONN_CCU_CONFIG, 0);
++	delay(10);
++	{
++		bool idOK = false;
++		for (int i = 0; i < 10 && !(idOK = rd(CONN_VERSION) == CONN_VERSION_VALUE); i++) {
++			delay(20000);
++		}
++		if (!idOK) {
++			say("on: conn version 0x%08x, not 0x%08x\n", rd(CONN_VERSION), CONN_VERSION_VALUE);
++			goto fail;
++		}
++	}
++	rmw(CONN_MCU_EMI_SLPPROT, 1u << 0, 1u << 0);
++	wr(CONN_BT_EMI_ENTRY, EMI_CONN_BASE + 0x170000);
++	wr(CONN_WF_EMI_ENTRY, EMI_CONN_BASE + 0x2a0000);
++	rmw(CONN_XO_1240, 1u << 7, 0);
++	rmw(CONN_XO_1204, 0xff00, 0x0600);
++	rmw(CONN_XO_1200, 0xffff, 0x0708);
++	rmw(CONN_XO_1204, 1u << 0, 0);
++	rmw(CONN_ADIE_SEL, 0x300, 0x100);
++	wr(CONN_BUSHANGCR, 0x90000002);
++	rmw(CONN_RGU_DLY_CHAIN, 0xf0000, 0x40000);
++	rmw(TOPRGU_SWSYSRST, 0xff001000, 0x88000000);
++	rmw(CONN_HIF_ON_CFG_RSV, 1u << 7, 1u << 7);
++	{
++		bool idle = false;
++		uint32_t t;
++		for (t = 0; t < 41 && !(idle = rd(CONN_MCU_COM_REG0) == CONN_IDLE_MAGIC); t++) {
++			delay(6000);
++		}
++		say("on: MCU %s after ~%u ms: com_reg0 0x%08x, pc 0x%08x, dbg 0x%08x\n", idle ? "IDLE LOOP" :
++		    "NOT IDLE", t * 6, rd(CONN_MCU_COM_REG0), rd(CONN_MCU_PC), rd(CONN_MCU_DBG_216C));
++		if (!idle) {
++			say("on: left on for inspection (wifi status, peek); wifi off to power down. Next suspects: EMI MPU "
++			    "SMC, patch placement\n");
++		}
++	}
++	delay(20000);
++	return o;
++fail:
++	o = wifi_off(out, len, o);
++	return o;
++}
++
++#define BTIF_BASE               0x1100c000
++#define BTIF_RBR                (BTIF_BASE + 0x00)
++#define BTIF_THR                (BTIF_BASE + 0x00)
++#define BTIF_IER                (BTIF_BASE + 0x04)
++#define BTIF_FIFOCTRL           (BTIF_BASE + 0x08)
++#define BTIF_FAKELCR            (BTIF_BASE + 0x0c)
++#define BTIF_LSR                (BTIF_BASE + 0x14)
++#define BTIF_DMA_EN             (BTIF_BASE + 0x4c)
++#define BTIF_TRI_LVL            (BTIF_BASE + 0x60)
++#define BTIF_WAK                (BTIF_BASE + 0x64)
++#define BTIF_HANDSHAKE          (BTIF_BASE + 0x6c)
++#define LSR_DR                  (1u << 0)
++#define LSR_THRE                (1u << 5)
++#define INFRA_CG0_CLR           0x10001084
++#define INFRA_CG0_STA           0x10001090
++#define INFRA_CG0_BTIF          (1u << 31)
++#define STP_TYPE_WMT            4
++
++static struct {
++	bool    full;
++	uint8_t txseq, txack, rxseq;
++	uint16_t crc[256];
++} st;
++
++static void
++crc_init(void)
++{
++	for (uint32_t i = 0; i < 256; i++) {
++		uint16_t c = (uint16_t)i;
++		for (int k = 0; k < 8; k++) {
++			c = (c & 1) ? (uint16_t)((c >> 1) ^ 0xa001) : (uint16_t)(c >> 1);
++		}
++		st.crc[i] = c;
++	}
++}
++
++static uint16_t
++crc16(const uint8_t *b, uint32_t n)
++{
++	uint16_t c = 0;
++	while (n--) {
++		c = (uint16_t)((c >> 8) ^ st.crc[(c ^ *b++) & 0xff]);
++	}
++	return c;
++}
++
++static bool
++btif_put(const uint8_t *b, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		if (!poll(BTIF_LSR, LSR_THRE, LSR_THRE, 20000)) {
++			return false;
++		}
++		wr(BTIF_THR, b[i]);
++	}
++	return true;
++}
++
++static int
++btif_get(uint32_t us)
++{
++	for (uint32_t t = 0; t <= us; t += 10) {
++		if (rd(BTIF_LSR) & LSR_DR) {
++			return (int)(rd(BTIF_RBR) & 0xff);
++		}
++		delay(10);
++	}
++	return -1;
++}
++
++static void
++btif_init(void)
++{
++	if (rd(INFRA_CG0_STA) & INFRA_CG0_BTIF) {
++		wr(INFRA_CG0_CLR, INFRA_CG0_BTIF);
++	}
++	wr(BTIF_FAKELCR, 0);
++	rmw(BTIF_HANDSHAKE, 1, 1);
++	rmw(BTIF_FIFOCTRL, 1u << 1, 1u << 1);
++	rmw(BTIF_FIFOCTRL, 1u << 1, 0);
++	rmw(BTIF_FIFOCTRL, 1u << 2, 1u << 2);
++	rmw(BTIF_FIFOCTRL, 1u << 2, 0);
++	wr(BTIF_TRI_LVL, 8 | (1u << 4));
++	wr(BTIF_DMA_EN, 1u << 2);
++	wr(BTIF_IER, 0);
++	rmw(BTIF_WAK, 1, 0);
++	delay(160);
++	rmw(BTIF_WAK, 1, 1);
++	st.full = false;
++	st.txseq = 0;
++	st.txack = 7;
++	st.rxseq = 0;
++	crc_init();
++}
++
++static bool
++stp_ack(void)
++{
++	uint8_t h[4] = { (uint8_t)(0x80 | st.txack), 0, 0, 0 };
++	h[3] = (uint8_t)(h[0] + h[1] + h[2]);
++	return btif_put(h, 4);
++}
++
++static bool
++stp_send(const uint8_t *p, uint32_t n)
++{
++	uint8_t h[4], c[2] = { 0, 0 };
++	h[0] = (uint8_t)(0x80 | (st.txseq << 3) | (st.full ? st.txack : 0));
++	h[1] = (uint8_t)((STP_TYPE_WMT << 4) | ((n >> 8) & 0xf));
++	h[2] = (uint8_t)n;
++	h[3] = st.full ? (uint8_t)(h[0] + h[1] + h[2]) : 0;
++	if (st.full) {
++		uint16_t crc = crc16(p, n);
++		c[0] = (uint8_t)crc;
++		c[1] = (uint8_t)(crc >> 8);
++		st.txseq = (st.txseq + 1) & 7;
++	}
++	return btif_put(h, 4) && btif_put(p, n) && btif_put(c, 2);
++}
++
++static int
++stp_recv(uint8_t *out, uint32_t max, uint32_t ms, uint8_t *type)
++{
++	for (uint32_t tries = 0; tries < 16; tries++) {
++		int b0;
++		do {
++			b0 = btif_get(ms * 1000);
++		} while (b0 >= 0 && !(b0 & 0x80));
++		int b1 = b0 < 0 ? -1 : btif_get(20000), b2 = b1 < 0 ? -1 : btif_get(20000), b3 = b2 < 0 ? -1 : btif_get(20000);
++		if (b3 < 0) {
++			return -1;
++		}
++		uint32_t n = ((uint32_t)(b1 & 0xf) << 8) | (uint32_t)b2;
++		if (n == 0) {
++			continue;
++		}
++		uint32_t got = 0;
++		for (uint32_t i = 0; i < n + 2; i++) {
++			int v = btif_get(20000);
++			if (v < 0) {
++				return -2;
++			}
++			if (i < n && got < max) {
++				out[got++] = (uint8_t)v;
++			}
++		}
++		if (type) {
++			*type = (uint8_t)(b1 >> 4);
++		}
++		if (st.full) {
++			st.txack = (uint8_t)((b0 >> 3) & 7);
++			st.rxseq = (st.txack + 1) & 7;
++			stp_ack();
++		}
++		return (int)got;
++	}
++	return -3;
++}
++
++static int
++wmt_cmd(const char *what, const uint8_t *cmd, uint32_t clen, const uint8_t *want, uint32_t wlen, uint32_t ms,
++    uint8_t *ev, uint32_t evmax, char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	uint8_t type = 0;
++	int n = -1;
++	if (!stp_send(cmd, clen)) {
++		say("wmt: %s: BTIF did not take it (LSR 0x%02x)\n", what, rd(BTIF_LSR) & 0xff);
++		*po = o;
++		return -1;
++	}
++	for (int k = 0; k < 4; k++) {
++		n = stp_recv(ev, evmax, ms, &type);
++		if (n < 0 || (type == STP_TYPE_WMT && n >= 2 && ev[0] == 0x02 && ev[1] == cmd[1])) {
++			break;
++		}
++		say("wmt: %s: other frame type %u, %d bytes (%02x %02x ..)\n", what, type, n, n > 0 ? ev[0] : 0,
++		    n > 1 ? ev[1] : 0);
++	}
++	if (n < 0) {
++		say("wmt: %s: no answer (%d, LSR 0x%02x)\n", what, n, rd(BTIF_LSR) & 0xff);
++	} else {
++		say("wmt: %s ->", what);
++		for (int i = 0; i < n && i < 24; i++) {
++			say(" %02x", ev[i]);
++		}
++		bool ok = want == NULL || ((uint32_t)n >= wlen && memcmp(ev, want, wlen) == 0);
++		say("%s\n", ok ? "" : "  (UNEXPECTED: shown, sequence goes on)");
++	}
++	*po = o;
++	return n;
++}
++
++static size_t
++wifi_wmt(char *out, size_t len, size_t o)
++{
++	if (!vw.on || rd(CONN_MCU_COM_REG0) != CONN_IDLE_MAGIC) {
++		say("wmt: CONNSYS not on with the MCU idle (wifi on first)\n");
++		return o;
++	}
++	btif_init();
++	say("wmt: BTIF clock %s, LSR 0x%02x\n", (rd(INFRA_CG0_STA) & INFRA_CG0_BTIF) ? "STILL GATED" : "on",
++	    rd(BTIF_LSR) & 0xff);
++	uint8_t ev[64];
++
++	static const uint8_t regrd[] = { 0x01, 0x08, 0x10, 0x00, 0x02, 0x01, 0x00, 0x01, 0x08, 0x00, 0x00, 0x80,
++		                         0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
++
++	static const uint8_t regrdEv[] = { 0x02, 0x08, 0x0c, 0x00, 0x00 };
++	int rn = wmt_cmd("read 0x80000008", regrd, sizeof(regrd), regrdEv, sizeof(regrdEv), 1000, ev, sizeof(ev), out, len, &o);
++	if (rn < 0) {
++		return o;
++	}
++	if (rn >= 16) {
++		say("wmt: GEN_HCR 0x%02x%02x%02x%02x (the MCU answers over STP/BTIF)\n", ev[15], ev[14], ev[13], ev[12]);
++	}
++	static const uint8_t qstp[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
++	static const uint8_t qstpDef[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0x11, 0x00, 0x00, 0x00 };
++	static const uint8_t qstpFull[] = { 0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xdb, 0x0e, 0x68, 0x01 };
++	static const uint8_t sstp[] = { 0x01, 0x04, 0x05, 0x00, 0x03, 0xdb, 0x0e, 0x68, 0x01 };
++	static const uint8_t sstpEv[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
++	(void)wmt_cmd("query stp", qstp, sizeof(qstp), qstpDef, sizeof(qstpDef), 1000, ev, sizeof(ev), out, len, &o);
++	if (wmt_cmd("set stp full", sstp, sizeof(sstp), sstpEv, sizeof(sstpEv), 1000, ev, sizeof(ev), out, len, &o) < 0) {
++		return o;
++	}
++	st.full = true;
++	st.txseq = 0;
++	st.txack = 7;
++	delay(10000);
++	if (wmt_cmd("query stp (full)", qstp, sizeof(qstp), qstpFull, sizeof(qstpFull), 1000, ev, sizeof(ev), out, len,
++	    &o) < 0) {
++		return o;
++	}
++	static const uint8_t chipid[] = { 0x01, 0x02, 0x05, 0x00, 0x11, 0x89, 0x67, 0x00, 0x00 };
++	static const uint8_t chipidEv[] = { 0x02, 0x02, 0x01, 0x00, 0x00 };
++	if (wmt_cmd("set chip id 0x6789", chipid, sizeof(chipid), chipidEv, sizeof(chipidEv), 1000, ev, sizeof(ev), out,
++	    len, &o) < 0) {
++		return o;
++	}
++	static const uint8_t adie[] = { 0x01, 0x02, 0x01, 0x00, 0x12 };
++	static const uint8_t adieEv[] = { 0x02, 0x02, 0x05, 0x00, 0x00 };
++	(void)wmt_cmd("query a-die", adie, sizeof(adie), adieEv, sizeof(adieEv), 1000, ev, sizeof(ev), out, len, &o);
++	static const uint8_t cal[] = { 0x01, 0x14, 0x01, 0x00, 0x01 };
++
++	static const uint8_t calEv[] = { 0x02, 0x14 };
++	int c = wmt_cmd("rf calibration", cal, sizeof(cal), calEv, sizeof(calEv), 5000, ev, sizeof(ev), out, len, &o);
++
++	viva_pwrap_write_regulator(PMIC_VCN28_CON0, 0x1, 0x0);
++	vw.wmt = c >= 0;
++	say("wmt: %s; VCN28 off. Next: wifi fw\n", c >= 0 ? "done" : "calibration FAILED");
++	return o;
++}
++
++#define GLO_TX_EN               (1u << 0)
++#define GLO_TX_BUSY             (1u << 1)
++#define GLO_RX_EN               (1u << 2)
++#define GLO_RX_BUSY             (1u << 3)
++#define GLO_ENABLE              (GLO_TX_EN | GLO_RX_EN | (3u << 4) | (1u << 6) | (2u << 10) | (1u << 12) | \
++	                         (1u << 26) | (1u << 30))
++#define GLO_FWDL_BYPASS         (1u << 9)
++#define DESC_DMADONE            (1u << 31)
++#define DESC_LASTSEC0           (1u << 30)
++#define RING_N                  16
++#define BUF_SZ                  0x1000
++#define RX_BUF_LEN              3840
++#define DMA_SIZE                0x48000
++#define DMA_SIZE_BIG            0x148000
++#define OFF_TX(n)               ((n) == 3 ? 0x0000u : (n) == 15 ? 0x0100u : (n) == 0 ? 0x41000u : 0x0300u)
++#define TX0_N                   32
++#define TX0_BUF                 0x800
++#define RING_LEN(n)             ((n) == 0 ? TX0_N : RING_N)
++#define OFF_TXBUF               0x01000u
++#define RX0_MAX                 256
++#define WIFI_RAM_CODE           "WIFI_RAM_CODE_soc2_2_1d_1.bin"
++#define PDA_CHUNK               2048
++
++static struct {
++	uint8_t *va;
++	uint8_t *uva;
++	uint64_t pa;
++	uint32_t size;
++	uint32_t txIdx[16], rxIdx[2];
++	uint32_t rxN[2], rxDesc[2], rxBuf[2];
++	uint32_t rxGot[2], rxSkipped[2], rxSkipD1[2], rxStuck[2], rxNoLast[2], rxMaxPend[2];
++	uint8_t  seq;
++} wd;
++
++static struct {
++	uint32_t rxba;
++	uint32_t txba;
++	uint32_t reorder;
++	uint32_t reorderms;
++	uint32_t irq;
++	uint32_t pollus;
++	uint32_t idlems;
++	uint32_t batch;
++	uint32_t rxn;
++	bool     loaded;
++} vt = { 1, 0, 1, 100, 1, 1000, 10, 1, 128, false };
++
++static const struct {
++	const char *name;
++	uint32_t   *v, min, max;
++} vt_names[] = {
++	{ "rxba", &vt.rxba, 0, 1 }, { "txba", &vt.txba, 0, 1 }, { "reorder", &vt.reorder, 0, 1 },
++	{ "reorderms", &vt.reorderms, 10, 2000 }, { "irq", &vt.irq, 0, 1 }, { "pollus", &vt.pollus, 100, 20000 },
++	{ "idlems", &vt.idlems, 1, 1000 }, { "batch", &vt.batch, 0, 1 }, { "rxn", &vt.rxn, 16, RX0_MAX },
++};
++
++static void
++vt_load(void)
++{
++	if (vt.loaded) {
++		return;
++	}
++	for (unsigned k = 0; k < sizeof(vt_names) / sizeof(vt_names[0]); k++) {
++		char ba[32];
++		uint32_t v;
++		snprintf(ba, sizeof(ba), "vivawifi%s", vt_names[k].name);
++		if (PE_parse_boot_argn(ba, &v, sizeof(v))) {
++			*vt_names[k].v = MIN(MAX(v, vt_names[k].min), vt_names[k].max);
++		}
++	}
++	vt.loaded = true;
++}
++
++static void
++rx_layout(void)
++{
++	bool big = wd.size >= DMA_SIZE_BIG;
++	vt_load();
++	wd.rxN[0] = big ? MIN(MAX(vt.rxn, (uint32_t)RING_N), (uint32_t)RX0_MAX) : RING_N;
++	wd.rxDesc[0] = big ? 0x42000u : 0x0400u;
++	wd.rxBuf[0] = big ? 0x48000u : 0x31000u;
++	wd.rxN[1] = RING_N;
++	wd.rxDesc[1] = 0x0500u;
++	wd.rxBuf[1] = 0x21000u;
++}
++
++static uint32_t *
++desc(uint32_t off, uint32_t i)
++{
++	return (uint32_t *)(void *)(wd.uva + off + 16 * i);
++}
++
++static void
++wfdma_setup(void)
++{
++	rx_layout();
++	bzero(wd.va, wd.size);
++	viva_wifi_dma_flush(0, wd.size);
++	static const uint32_t tx[] = { 0, 1, 3, 15 };
++	for (unsigned r = 0; r < 2; r++) {
++		for (uint32_t i = 0; i < wd.rxN[r]; i++) {
++			uint32_t *d = desc(wd.rxDesc[r], i);
++			d[0] = (uint32_t)(wd.pa + wd.rxBuf[r] + BUF_SZ * i);
++			d[1] = (uint32_t)RX_BUF_LEN << 16;
++		}
++		wd.rxStuck[r] = wd.rxMaxPend[r] = 0;
++	}
++	viva_wifi_dma_flush(0, wd.size);
++	wr(WF_GLO_CFG, rd(WF_GLO_CFG) & ~(GLO_TX_EN | GLO_RX_EN));
++	(void)poll(WF_GLO_CFG, GLO_TX_BUSY | GLO_RX_BUSY, 0, 100000);
++	wr(WF_RST_PTR, 0xffffffff);
++	for (unsigned k = 0; k < 4; k++) {
++		uint32_t n = tx[k];
++		wr(WF_TX_RING(n) + 0, (uint32_t)(wd.pa + OFF_TX(n)));
++		wr(WF_TX_EXT(n), (uint32_t)(wd.pa >> 32));
++		wr(WF_TX_RING(n) + 4, RING_LEN(n));
++		wr(WF_TX_RING(n) + 8, 0);
++		wd.txIdx[n] = 0;
++	}
++	for (unsigned r = 0; r < 2; r++) {
++		wr(WF_RX_RING(r) + 0, (uint32_t)(wd.pa + wd.rxDesc[r]));
++		wr(WF_RX_EXT(r), (uint32_t)(wd.pa >> 32));
++		wr(WF_RX_RING(r) + 4, wd.rxN[r]);
++		wr(WF_RX_RING(r) + 8, wd.rxN[r] - 1);
++		wd.rxIdx[r] = 0;
++	}
++	wr(WF_INT_MSK, 0);
++	wr(WF_INT_STA, 0xffffffff);
++	wr(WF_PAUSE_TX_Q, 0);
++	rmw(WF_APSRC_SLPPROT, 1u << 4, 1u << 4);
++	wr(WF_GLO_CFG, rd(WF_GLO_CFG) | GLO_ENABLE | GLO_FWDL_BYPASS);
++	wd.seq = 0;
++}
++
++static bool
++wfdma_tx(uint32_t n, const void *pkt, uint32_t plen)
++{
++	uint32_t i = wd.txIdx[n], boff = OFF_TXBUF + (n == 15 ? RING_N * BUF_SZ : 0) + BUF_SZ * i;
++	if (plen > BUF_SZ) {
++		return false;
++	}
++	memcpy(wd.va + boff, pkt, plen);
++	viva_wifi_dma_flush(boff, plen);
++	uint32_t *d = desc(OFF_TX(n), i);
++	d[0] = (uint32_t)(wd.pa + boff);
++	d[1] = (plen << 16) | DESC_LASTSEC0;
++	d[2] = 0;
++	d[3] = (uint32_t)((wd.pa + boff) >> 32) & 0xf;
++	viva_wifi_dma_flush(OFF_TX(n) + 16 * i, 16);
++	wd.txIdx[n] = (i + 1) % RING_N;
++	wr(WF_TX_RING(n) + 8, wd.txIdx[n]);
++	return poll(WF_TX_RING(n) + 12, 0xfff, wd.txIdx[n], 200000);
++}
++
++static const uint8_t *
++rx_peek(uint32_t r, uint32_t *len)
++{
++	uint32_t i = wd.rxIdx[r];
++	viva_wifi_dma_flush(wd.rxDesc[r] + 16 * i, 16);
++	uint32_t d1 = desc(wd.rxDesc[r], i)[1];
++	if (!(d1 & DESC_DMADONE)) {
++		return NULL;
++	}
++	uint32_t n = MIN((d1 >> 16) & 0x3fff, (uint32_t)RX_BUF_LEN), boff = wd.rxBuf[r] + BUF_SZ * i;
++	if (!(d1 & DESC_LASTSEC0)) {
++		wd.rxNoLast[r]++;
++	}
++	viva_wifi_dma_flush(boff, n ? n : 1);
++	wd.rxStuck[r] = 0;
++	*len = n;
++	return wd.va + boff;
++}
++
++static void
++rx_pop(uint32_t r)
++{
++	uint32_t i = wd.rxIdx[r];
++	desc(wd.rxDesc[r], i)[1] = (uint32_t)RX_BUF_LEN << 16;
++	viva_wifi_dma_flush(wd.rxDesc[r] + 16 * i, 16);
++	wr(WF_RX_RING(r) + 8, i);
++	wd.rxIdx[r] = (i + 1) % wd.rxN[r];
++	wd.rxGot[r]++;
++}
++
++static void
++rx_resync(uint32_t r, uint32_t times)
++{
++	uint32_t i = wd.rxIdx[r], *d = desc(wd.rxDesc[r], i);
++	uint32_t didx = rd(WF_RX_RING(r) + 12) & 0xfff;
++	viva_wifi_dma_flush(wd.rxDesc[r] + 16 * i, 16);
++	viva_wifi_dma_flush(wd.rxDesc[r] + 16 * ((i + 1) % wd.rxN[r]), 16);
++	if (didx == i || (d[1] & DESC_DMADONE) || !(desc(wd.rxDesc[r], (i + 1) % wd.rxN[r])[1] & DESC_DMADONE)) {
++		wd.rxStuck[r] = 0;
++		return;
++	}
++	if (++wd.rxStuck[r] < times) {
++		return;
++	}
++	wd.rxStuck[r] = 0;
++	wd.rxSkipped[r]++;
++	wd.rxSkipD1[r] = d[1];
++	d[1] = (uint32_t)RX_BUF_LEN << 16;
++	wr(WF_RX_RING(r) + 8, i);
++	wd.rxIdx[r] = (i + 1) % wd.rxN[r];
++}
++
++static uint32_t
++wfdma_rx(uint32_t r, uint8_t *out, uint32_t max, uint32_t us)
++{
++	for (uint32_t t = 0;; t += 50) {
++		uint32_t n;
++		const uint8_t *p = rx_peek(r, &n);
++		if (p != NULL) {
++			memcpy(out, p, MIN(n, max));
++			rx_pop(r);
++			return n ? n : 1;
++		}
++		if (t >= us) {
++			break;
++		}
++		delay(50);
++	}
++	if (us != 0) {
++		rx_resync(r, 1);
++	}
++	return 0;
++}
++
++static uint32_t
++init_pkt(uint8_t *pkt, uint8_t cid, const void *payload, uint32_t plen, uint8_t *seqOut)
++{
++	uint32_t total = 64 + plen;
++	bzero(pkt, 64);
++	pkt[0] = (uint8_t)total;
++	pkt[1] = (uint8_t)(total >> 8);
++	uint16_t pq = cid ? 0x8000 : 0xf800;
++	pkt[2] = (uint8_t)pq;
++	pkt[3] = (uint8_t)(pq >> 8);
++	pkt[5] = 0xa0;
++	pkt[7] = cid ? 2 : 3;
++	pkt[32] = (uint8_t)(total - 32);
++	pkt[33] = (uint8_t)((total - 32) >> 8);
++	pkt[36] = cid;
++	pkt[37] = 0xa0;
++	pkt[39] = ++wd.seq;
++	if (seqOut) {
++		*seqOut = wd.seq;
++	}
++	if (payload != pkt + 64) {
++		memmove(pkt + 64, payload, plen);
++	}
++	return total;
++}
++
++static int
++init_cmd(uint8_t cid, const void *payload, uint32_t plen, uint32_t waitMs, char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	uint8_t pkt[128], ev[256], seq;
++	uint32_t n = init_pkt(pkt, cid, payload, plen, &seq);
++	int ret = -1;
++	if (!wfdma_tx(3, pkt, n)) {
++		say("fw: cmd 0x%02x: TX ring 3 did not take it (didx %u cidx %u)\n", cid, rd(WF_TX_RING(3) + 12),
++		    rd(WF_TX_RING(3) + 8));
++		goto done;
++	}
++	for (int tries = 0; tries < 6; tries++) {
++		uint32_t got = 0, ring = 1;
++		for (uint32_t ms = 0; ms < waitMs && got == 0; ms += 10) {
++			if ((got = wfdma_rx(1, ev, sizeof(ev), 5000)) == 0 && (got = wfdma_rx(0, ev, sizeof(ev), 5000)) != 0) {
++				ring = 0;
++			}
++		}
++		if (got == 0) {
++			say("fw: cmd 0x%02x seq %u: no event in %u ms (rx1 didx %u, rx0 didx %u, int_sta 0x%08x, ready 0x%08x)\n",
++			    cid, seq, waitMs, rd(WF_RX_RING(1) + 12), rd(WF_RX_RING(0) + 12), rd(WF_INT_STA), rd(WF_READY));
++			goto done;
++		}
++		if (ring == 0) {
++			say("fw: cmd 0x%02x: event on RX ring 0 (%u bytes)\n", cid, got);
++		}
++		uint8_t *e = ev + 20;
++		if (got >= 32 && e[4] == 1 && e[5] == seq) {
++			ret = e[8];
++			if (ret != 0) {
++				say("fw: cmd 0x%02x seq %u: result status %u (1 params, 2 CRC, 3 decrypt)\n", cid, seq, e[8]);
++			}
++			goto done;
++		}
++		say("fw: cmd 0x%02x: other event (%u bytes, eid 0x%02x seq %u): %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    cid, got, e[4], e[5], ev[0], ev[1], ev[2], ev[3], e[0], e[1], e[2], e[3]);
++	}
++done:
++	*po = o;
++	return ret;
++}
++
++static size_t
++wifi_fw(char *out, size_t len, size_t o)
++{
++	if (!vw.on || rd(CONN_MCU_COM_REG0) != CONN_IDLE_MAGIC) {
++		say("fw: CONNSYS not on with the MCU idle (wifi on first)\n");
++		return o;
++	}
++	if ((rd(WF_READY) & 0x6) == 0x6) {
++		say("fw: WiFi firmware already running (ready 0x%08x)\n", rd(WF_READY));
++		return o;
++	}
++	wd.size = DMA_SIZE_BIG;
++	wd.va = viva_wifi_dma_alloc(DMA_SIZE_BIG, &wd.pa);
++	if (wd.va == NULL) {
++		wd.size = DMA_SIZE;
++		wd.va = viva_wifi_dma_alloc(DMA_SIZE, &wd.pa);
++	}
++	wd.uva = viva_wifi_dma_uncached();
++	if (wd.va == NULL || wd.uva == NULL) {
++		say("fw: no DMA memory\n");
++		return o;
++	}
++
++	wr(WF_LPCTL, 1u << 1);
++	if (!poll(WF_LPCTL, 1u << 0, 0, 100000)) {
++		say("fw: driver own not granted (LPCTL 0x%08x)\n", rd(WF_LPCTL));
++		return o;
++	}
++	wfdma_setup();
++	say("fw: driver own, WFDMA at PA 0x%llx (RX rings %u + %u), GLO_CFG 0x%08x, ready bits 0x%08x\n", wd.pa, wd.rxN[0],
++	    wd.rxN[1], rd(WF_GLO_CFG), rd(WF_READY));
++
++	char path[160];
++	snprintf(path, sizeof(path), "%s%s", WIFI_FW_DIR, WIFI_RAM_CODE);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) {
++		say("fw: %s: open error %d (push it)\n", path, err);
++		return o;
++	}
++	off_t size = 0;
++	uint8_t tail[36], reg[40], pkt[64 + PDA_CHUNK];
++	int resid = 0;
++	(void)vnode_size(vp, &size, ctx);
++#define RD(buf, n, at) (vn_rdwr(UIO_READ, vp, (caddr_t)(buf), (int)(n), (off_t)(at), UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, \
++	vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && resid == 0)
++	if (size < 36 + 40 || !RD(tail, 36, size - 36) || tail[2] == 0 || tail[2] > 8) {
++		say("fw: bad tailer\n");
++		goto close;
++	}
++	uint32_t nreg = tail[2], fileOff = 0, entry = 0;
++	if (size < 36 + 40 * (off_t)nreg) {
++		say("fw: truncated tailer\n");
++		goto close;
++	}
++	say("fw: %u regions, version %.10s built %.15s\n", nreg, (const char *)tail + 7, (const char *)tail + 17);
++	for (uint32_t r = 0; r < nreg; r++) {
++		if (!RD(reg, 40, size - 36 - 40 * (off_t)(nreg - r))) {
++			say("fw: region %u tailer unreadable\n", r);
++			goto close;
++		}
++		uint32_t addr, rlen;
++		memcpy(&addr, reg + 16, 4);
++		memcpy(&rlen, reg + 20, 4);
++		uint8_t feat = reg[24];
++		if ((feat & 0x20) && entry == 0) {
++			entry = addr;
++		}
++		if (feat & 0x40) {
++			say("fw: region %u not downloaded (feature 0x%02x)\n", r, feat);
++		} else if (feat & 0x80) {
++			uint32_t eoff = addr & 0xffffff;
++			if ((uint64_t)eoff + rlen > EMI_SIZE || !RD((uint8_t *)vw.emi + eoff, rlen, fileOff)) {
++				say("fw: region %u: EMI copy failed (offset 0x%x, %u bytes)\n", r, eoff, rlen);
++				goto close;
++			}
++			viva_wifi_emi_flush(eoff, rlen);
++			say("fw: region %u: %u bytes -> EMI +0x%06x\n", r, rlen, eoff);
++		} else {
++			uint32_t mode = 0;
++			if (feat & 0x01) {
++				mode = (1u << 3) | (feat & 0x6) | 1u | ((feat & 0x10) ? (1u << 6) : 0);
++			}
++			mode |= 1u << 31;
++			uint32_t cfg[3] = { addr, rlen, mode };
++			int res = init_cmd(1, cfg, sizeof(cfg), 500, out, len, &o);
++			if (res != 0) {
++				say("fw: region %u: DOWNLOAD_CONFIG (0x%08x, %u, 0x%08x) failed (%d)\n", r, addr, rlen, mode, res);
++				goto close;
++			}
++			for (uint32_t done = 0; done < rlen; done += PDA_CHUNK) {
++				uint32_t n = MIN((uint32_t)PDA_CHUNK, rlen - done);
++				if (!RD(pkt + 64, n, fileOff + done)) {
++					say("fw: region %u: read error\n", r);
++					goto close;
++				}
++				uint32_t total = init_pkt(pkt, 0, pkt + 64, n, NULL);
++				if (!wfdma_tx(3, pkt, total)) {
++					say("fw: region %u: chunk at %u not taken by the DMA\n", r, done);
++					goto close;
++				}
++			}
++			say("fw: region %u: %u bytes -> 0x%08x (mode 0x%08x)\n", r, rlen, addr, mode);
++		}
++		fileOff += rlen;
++	}
++	{
++		uint32_t start[2] = { entry ? 1u : 0u, entry };
++		int res = init_cmd(2, start, sizeof(start), 3000, out, len, &o);
++		bool ready = poll(WF_READY, 0x6, 0x6, 1000000);
++		if (res != 0) {
++			say("fw: WIFI_START 0x%08x: no good result (%d); ready bits 0x%08x, MCU pc 0x%08x\n", entry, res,
++			    rd(WF_READY), rd(CONN_MCU_PC));
++			goto close;
++		}
++		wr(WF_GLO_CFG, rd(WF_GLO_CFG) & ~GLO_FWDL_BYPASS);
++		say("fw: WIFI_START 0x%08x ok; firmware %s (ready bits 0x%08x), MCU pc 0x%08x\n", entry,
++		    ready ? "READY" : "NOT READY after 1 s", rd(WF_READY), rd(CONN_MCU_PC));
++	}
++#undef RD
++close:
++	vnode_close(vp, FREAD, ctx);
++	return o;
++}
++
++#define WL_MAX_BSS              48
++#define WL_IE_MAX               VWL_IE_MAX
++
++struct wl_bss {
++	uint8_t  bssid[6], ssid[32], ssid_len, ch;
++	int8_t   rssi;
++	uint16_t capinfo, bintval;
++	uint16_t ie_len;
++	uint8_t  ie[WL_IE_MAX];
++	uint32_t seen;
++	uint64_t when;
++};
++
++static struct {
++	bool     cap, init;
++	bool     scanBusy;
++	int      scanStatus;
++	uint8_t  mac[6];
++	uint8_t  scanSeq, scanGen;
++	uint64_t scanDeadline;
++	uint32_t nbss, frames, dataFrames, events;
++	struct wl_bss bss[WL_MAX_BSS];
++} wl;
++
++#define PKT_EVENT               1
++#define PKT_FRAME               2
++#define PKT_DATA                3
++#define PKT_MSDU                4
++
++static int
++rx_classify(const uint8_t *b, uint32_t n, uint32_t *foff)
++{
++	if (n >= 8 && (b[3] >> 5) == 6) {
++		return PKT_MSDU;
++	}
++	if (n < 20) {
++		return 0;
++	}
++	uint16_t ptype = (uint16_t)(b[2] | b[3] << 8);
++	if ((ptype & 0xe00f) == 0xe000) {
++		return n >= 32 ? PKT_EVENT : 0;
++	}
++	uint32_t type = ptype >> 13;
++	if ((ptype & 0xe00f) != 0xe001 && type != 2) {
++		return 0;
++	}
++	uint32_t off = 20 + ((ptype & (1u << 12)) ? 16 : 0) + ((ptype & (1u << 9)) ? 16 : 0) +
++	    ((ptype & (1u << 10)) ? 8 : 0) + ((ptype & (1u << 11)) ? 24 : 0) + ((b[6] & 0x40) ? 2 : 0);
++	uint32_t total = (uint32_t)(b[0] | b[1] << 8);
++	if (total > n) {
++		total = n;
++	}
++	if (off >= total) {
++		return 0;
++	}
++	*foff = off;
++	return type == 2 ? PKT_DATA : PKT_FRAME;
++}
++
++static int
++rx_rssi(const uint8_t *b)
++{
++	uint16_t ptype = (uint16_t)(b[2] | b[3] << 8);
++	if (!(ptype & (1u << 11))) {
++		return 0;
++	}
++	uint32_t g3 = 20 + ((ptype & (1u << 12)) ? 16 : 0) + ((ptype & (1u << 9)) ? 16 : 0) + ((ptype & (1u << 10)) ? 8 : 0);
++	int r0 = b[g3 + 12], r1 = b[g3 + 13], r = 0;
++	if (r0 <= 220) {
++		r = r0;
++	}
++	if (r1 <= 220 && r1 > r) {
++		r = r1;
++	}
++	return r / 2 - 110;
++}
++
++static void wifi_frame(const uint8_t *b, uint32_t n, uint32_t foff, int kind);
++static void wifi_event(const uint8_t *ev, uint32_t got);
++static void tx_report(const uint8_t *b, uint32_t n);
++
++static void
++rx_handle(const uint8_t *b, uint32_t n, int kind, uint32_t foff)
++{
++	if (kind == PKT_FRAME || kind == PKT_DATA) {
++		wifi_frame(b, n, foff, kind);
++	} else if (kind == PKT_EVENT) {
++		wifi_event(b, n);
++	} else if (kind == PKT_MSDU) {
++		tx_report(b, n);
++	}
++}
++
++static uint32_t
++rx_next(uint8_t *buf, uint32_t max, uint32_t us, int *kind)
++{
++	uint32_t got = wfdma_rx(1, buf, max, us / 2);
++	if (got == 0) {
++		got = wfdma_rx(0, buf, max, us / 2);
++	}
++	*kind = 0;
++	if (got) {
++		uint32_t foff = 0;
++		*kind = rx_classify(buf, MIN(got, max), &foff);
++		rx_handle(buf, MIN(got, max), *kind, foff);
++	}
++	return got;
++}
++
++static uint8_t wcmd_pkt[64 + 2048];
++static uint8_t wcmd_ev[RX_BUF_LEN];
++
++static int
++wifi_cmd(uint8_t cid, bool set, const void *payload, uint32_t plen, uint8_t eid, uint8_t *ev, uint32_t evmax,
++    uint32_t ms, char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	uint8_t *pkt = wcmd_pkt;
++	uint32_t total = 64 + plen;
++	static uint8_t scratch[RX_BUF_LEN];
++	if (plen > 2048) {
++		return -1;
++	}
++	if (ev == NULL) {
++		ev = scratch;
++		evmax = sizeof(scratch);
++	}
++	bzero(pkt, 64);
++	pkt[0] = (uint8_t)total;
++	pkt[1] = (uint8_t)(total >> 8);
++	pkt[2] = 0x00;
++	pkt[3] = 0x80;
++	pkt[5] = 0xa0;
++	pkt[7] = 2;
++	pkt[32] = (uint8_t)(total - 32);
++	pkt[33] = (uint8_t)((total - 32) >> 8);
++	pkt[36] = cid;
++	pkt[37] = 0xa0;
++	pkt[38] = set ? 1 : 0;
++	pkt[39] = ++wd.seq;
++	pkt[42] = 3;
++	if (plen) {
++		memcpy(pkt + 64, payload, plen);
++	}
++	uint8_t seq = wd.seq;
++	int ret = -1;
++	if (!wfdma_tx(15, pkt, total)) {
++		say("cmd 0x%02x: TX ring 15 did not take it (cidx %u didx %u)\n", cid, rd(WF_TX_RING(15) + 8),
++		    rd(WF_TX_RING(15) + 12));
++		goto done;
++	}
++	if (eid == 0) {
++		ret = 0;
++		ms = 30;
++	}
++	for (uint32_t t = 0; t < ms;) {
++		int kind;
++		uint32_t got = rx_next(ev, evmax, 10000, &kind);
++		if (got == 0) {
++			t += 10;
++			continue;
++		}
++		if (kind != PKT_EVENT) {
++			continue;
++		}
++		uint8_t *e = ev + 20;
++		if (eid != 0 && e[4] == eid) {
++			ret = (int)got;
++			goto done;
++		}
++		if (e[4] != 0x07) {
++			say("cmd 0x%02x: event 0x%02x seq %u (%u bytes): %02x %02x %02x %02x\n", cid, e[4], e[5], got,
++			    e[12], e[13], e[14], e[15]);
++		}
++	}
++	if (eid != 0) {
++		say("cmd 0x%02x seq %u: no event 0x%02x in %u ms (rx1 didx %u)\n", cid, seq, eid, ms, rd(WF_RX_RING(1) + 12));
++	}
++done:
++	*po = o;
++	return ret;
++}
++
++static size_t
++wifi_cap(char *out, size_t len, size_t o)
++{
++	if (!vw.on || (rd(WF_READY) & 0x6) != 0x6) {
++		say("cap: WiFi firmware not running (wifi on, wifi wmt, wifi fw)\n");
++		return o;
++	}
++	static uint8_t ev[2048];
++	int n = wifi_cmd(0x8a, false, NULL, 0, 0xec, ev, sizeof(ev), 3000, out, len, &o);
++	if (n > 0) {
++		wl.cap = true;
++	}
++	if (n < 36) {
++		say("cap: no NIC_CAPABILITY_V2 event\n");
++		return o;
++	}
++	uint8_t *b = ev + 20 + 12;
++	uint32_t count = b[0] | b[1] << 8, off = 4, end = (uint32_t)MIN(n, (int)sizeof(ev)) - 32;
++	say("cap: %u elements (%d bytes)\n", count, n);
++	for (uint32_t i = 0; i < count && off + 8 <= end; i++) {
++		uint32_t tag, blen;
++		memcpy(&tag, b + off, 4);
++		memcpy(&blen, b + off + 4, 4);
++		const uint8_t *d = b + off + 8;
++		if (blen > end - (off + 8)) {
++			break;
++		}
++		switch (tag) {
++		case 0x5:
++			if (blen >= 17) {
++				say("cap: hw: product 0x%04x eco %u, mac ip 0x%08x, bb ip 0x%08x, top ip 0x%08x, config %u\n",
++				    d[0] | d[1] << 8, d[2], d[4] | d[5] << 8 | d[6] << 16 | (uint32_t)d[7] << 24,
++				    d[8] | d[9] << 8 | d[10] << 16 | (uint32_t)d[11] << 24,
++				    d[12] | d[13] << 8 | d[14] << 16 | (uint32_t)d[15] << 24, d[16]);
++			}
++			break;
++		case 0x6:
++			if (blen >= 24) {
++				say("cap: fw: version %u.%u build %u, branch %.4s, date %.16s\n", d[1], d[0], d[2] | d[3] << 8,
++				    (const char *)d + 4, (const char *)d + 8);
++			}
++			break;
++		case 0x7:
++			if (blen >= 6) {
++				say("cap: MAC %02x:%02x:%02x:%02x:%02x:%02x (efuse)\n", d[0], d[1], d[2], d[3], d[4], d[5]);
++			}
++			break;
++		case 0x8:
++			if (blen >= 4) {
++				say("cap: phy: HT %u VHT %u 5 GHz %u max bandwidth %u (0=20 1=40 2=80), nss %u, LDPC %u\n", d[0], d[1],
++				    d[2], d[3], blen > 4 ? d[4] : 0, blen > 5 ? d[5] : 0);
++			}
++			break;
++		case 0x14:
++			if (blen >= 3) {
++				say("cap: a-die version: chip 0x%04x eco %u\n", d[0] | d[1] << 8, d[2]);
++			}
++			break;
++		default:
++			say("cap: tag 0x%02x, %u bytes\n", tag, blen);
++			break;
++		}
++		off += 8 + blen;
++	}
++	return o;
++}
++
++#define CID_DUMMY               0x00
++#define CID_BASIC_CONFIG        0x02
++#define CID_SCAN_REQ_V2         0x03
++#define CID_SET_RX_FILTER       0x0a
++#define CID_SET_DOMAIN_INFO     0x0f
++#define CID_BSS_ACTIVATE_CTRL   0x11
++#define CID_SET_DBDC_PARMS      0x28
++#define CID_SET_NVRAM_SETTINGS  0x48
++#define EID_SCAN_DONE           0x0d
++#define EID_BSS_BEACON_TIMEOUT  0x13
++#define NVRAM_SIZE              2048
++#define NVRAM_FILE              "WIFI"
++#define NVRAM_DEFAULT           "stWifiCfgDefault_6631.bin"
++
++static int
++read_file(const char *name, uint8_t *buf, uint32_t max)
++{
++	char path[160];
++	snprintf(path, sizeof(path), "%s%s", WIFI_FW_DIR, name);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int resid = 0, err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) {
++		return -err;
++	}
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++	    vfs_context_proc(ctx));
++	vnode_close(vp, FREAD, ctx);
++	return err ? -err : (int)(max - (uint32_t)resid);
++}
++
++static bool
++mac_valid(const uint8_t *m)
++{
++	static const uint8_t zero[6], ff[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	return memcmp(m, zero, 6) != 0 && memcmp(m, ff, 6) != 0 && !(m[0] & 1);
++}
++
++static void
++domain_info(uint8_t *d, uint16_t cc, bool passive)
++{
++	static const uint8_t act[6][5] = { { 81, 1, 1, 1, 13 }, { 115, 2, 4, 36, 4 }, { 118, 2, 4, 52, 4 },
++		                           { 121, 2, 4, 100, 12 }, { 125, 2, 4, 149, 5 }, { 0 } };
++	static const uint8_t pas[6][5] = { { 81, 1, 1, 1, 0 }, { 82, 1, 1, 14, 0 }, { 115, 2, 4, 36, 0 },
++		                           { 118, 2, 4, 52, 4 }, { 121, 2, 4, 100, 12 }, { 125, 2, 4, 149, 0 } };
++	bzero(d, 56);
++	d[0] = (uint8_t)cc;
++	d[1] = (uint8_t)(cc >> 8);
++	d[2] = passive ? 1 : 0;
++	for (int i = 0; i < 6; i++) {
++		memcpy(d + 4 + 8 * i, passive ? pas[i] : act[i], 5);
++	}
++}
++
++static size_t
++wifi_init(char *out, size_t len, size_t o)
++{
++	if (!vw.on || (rd(WF_READY) & 0x6) != 0x6) {
++		say("init: WiFi firmware not running (wifi on, wifi wmt, wifi fw)\n");
++		return o;
++	}
++	static uint8_t nv[NVRAM_SIZE];
++	uint8_t p[80];
++	const char *src = NVRAM_FILE;
++	int n = read_file(NVRAM_FILE, nv, sizeof(nv));
++	if (n != NVRAM_SIZE) {
++		src = NVRAM_DEFAULT;
++		n = read_file(NVRAM_DEFAULT, nv, sizeof(nv));
++	}
++	if (n != NVRAM_SIZE) {
++		say("init: no NVRAM (%s%s or %s: %d); push one\n", WIFI_FW_DIR, NVRAM_FILE, NVRAM_DEFAULT, n);
++		return o;
++	}
++
++	bool factory = mac_valid(nv + 4);
++	viva_wifi_mac(wl.mac);
++	memcpy(nv + 4, wl.mac, 6);
++	uint16_t cc = (uint16_t)(nv[10] << 8 | nv[11]);
++	say("init: NVRAM %s (version 0x%04x), MAC %02x:%02x:%02x:%02x:%02x:%02x%s, country %c%c\n", src, nv[0] | nv[1] << 8,
++	    wl.mac[0], wl.mac[1], wl.mac[2], wl.mac[3], wl.mac[4], wl.mac[5], factory ? " (factory MAC replaced by en0's)" : "",
++	    nv[10] ? nv[10] : '0', nv[11] ? nv[11] : '0');
++
++	int err = 0;
++	err |= wifi_cmd(CID_DUMMY, true, NULL, 0, 0, NULL, 0, 0, out, len, &o);
++	if (!wl.cap) {
++		o = wifi_cap(out, len, o);
++	}
++	bzero(p, sizeof(p));
++	err |= wifi_cmd(CID_BASIC_CONFIG, true, p, 12, 0, NULL, 0, 0, out, len, &o);
++	err |= wifi_cmd(CID_SET_NVRAM_SETTINGS, true, nv, NVRAM_SIZE, 0, NULL, 0, 0, out, len, &o);
++	domain_info(p, cc, true);
++	err |= wifi_cmd(CID_SET_DOMAIN_INFO, true, p, 56, 0, NULL, 0, 0, out, len, &o);
++	domain_info(p, cc, false);
++	err |= wifi_cmd(CID_SET_DOMAIN_INFO, true, p, 56, 0, NULL, 0, 0, out, len, &o);
++	bzero(p, 40);
++	p[4] = 1;
++	p[6] = 40;
++	err |= wifi_cmd(CID_SET_DBDC_PARMS, true, p, 40, 0, NULL, 0, 0, out, len, &o);
++	bzero(p, 68);
++	p[0] = 0x0b;
++	err |= wifi_cmd(CID_SET_RX_FILTER, true, p, 68, 0, NULL, 0, 0, out, len, &o);
++	uint8_t act[12] = { 0, 1, 0, 1 };
++	memcpy(act + 4, wl.mac, 6);
++	act[10] = 4;
++	err |= wifi_cmd(CID_BSS_ACTIVATE_CTRL, true, act, sizeof(act), 0, NULL, 0, 0, out, len, &o);
++	wl.init = (err == 0);
++	say("init: %s (basic config, NVRAM, domain x2, DBDC off, RX filter, BSS 0 active). Next: wifi scan\n",
++	    wl.init ? "done" : "a command was not taken");
++	return o;
++}
++
++static const uint8_t *
++ie_find(const uint8_t *ie, uint32_t len, uint8_t id, const uint8_t *oui4)
++{
++	for (uint32_t i = 0; i + 2 <= len && i + 2 + ie[i + 1] <= len; i += 2 + ie[i + 1]) {
++		if (ie[i] == id && (oui4 == NULL || (ie[i + 1] >= 4 && memcmp(ie + i + 2, oui4, 4) == 0))) {
++			return ie + i;
++		}
++	}
++	return NULL;
++}
++
++static void
++scan_frame(const uint8_t *b, const uint8_t *f, uint32_t flen)
++{
++	if (flen < 36) {
++		return;
++	}
++	const uint8_t *bssid = f + 16, *ie = f + 36;
++	uint32_t ielen = flen - 36;
++	struct wl_bss *e = NULL;
++	for (uint32_t i = 0; i < wl.nbss; i++) {
++		if (memcmp(wl.bss[i].bssid, bssid, 6) == 0) {
++			e = &wl.bss[i];
++			break;
++		}
++	}
++	if (e == NULL) {
++		if (wl.nbss < WL_MAX_BSS) {
++			e = &wl.bss[wl.nbss++];
++		} else {
++			for (uint32_t i = 0; i < WL_MAX_BSS; i++) {
++				if (e == NULL || wl.bss[i].seen < e->seen) {
++					e = &wl.bss[i];
++				}
++			}
++		}
++		bzero(e, sizeof(*e));
++		memcpy(e->bssid, bssid, 6);
++	}
++	e->seen = wl.scanGen;
++	e->when = mach_absolute_time();
++	e->rssi = (int8_t)rx_rssi(b);
++	e->ch = b[5] > 241 ? (uint8_t)(b[5] - 241) : b[5];
++	e->bintval = (uint16_t)(f[32] | f[33] << 8);
++	e->capinfo = (uint16_t)(f[34] | f[35] << 8);
++	const uint8_t *ds = ie_find(ie, ielen, 3, NULL), *ssid = ie_find(ie, ielen, 0, NULL);
++	if (ds && ds[1] >= 1) {
++		e->ch = ds[2];
++	}
++	if (ssid && ssid[1] <= 32 && (ssid[1] > 0 || e->ssid_len == 0)) {
++		e->ssid_len = ssid[1];
++		memcpy(e->ssid, ssid + 2, ssid[1]);
++	}
++
++	uint32_t keep = 0;
++	while (keep + 2 <= ielen && keep + 2 + ie[keep + 1] <= ielen && keep + 2 + ie[keep + 1] <= WL_IE_MAX) {
++		keep += 2 + ie[keep + 1];
++	}
++	e->ie_len = (uint16_t)keep;
++	memcpy(e->ie, ie, keep);
++}
++
++LCK_GRP_DECLARE(vw_lck_grp, "viva_wifi");
++LCK_MTX_DECLARE(vw_mtx, &vw_lck_grp);
++LCK_MTX_DECLARE(vs_mtx, &vw_lck_grp);
++static int vw_chan;
++
++#define REQ_POWER               0x1
++#define REQ_SCAN                0x2
++#define REQ_JOIN                0x4
++#define REQ_LEAVE               0x8
++#define REQ_POWER_EVENT         0x10
++
++static struct {
++	uint32_t req;
++	bool     want;
++	bool     worker;
++	struct vwl_scan scan;
++	struct vwl_join join;
++	mbuf_t   txHead, txTail;
++	uint32_t txn;
++	struct vwl_status st;
++	uint32_t nres;
++	struct vwl_bss res[WL_MAX_BSS];
++	struct vwl_bss cur;
++} vs = { .want = true };
++
++#define NOTE_SCAN               0x1
++#define NOTE_ASSOC              0x2
++#define NOTE_DOWN               0x4
++#define NOTE_POWER              0x8
++static struct {
++	uint32_t bits;
++	int      assoc;
++	uint32_t reason;
++	bool     power;
++	mbuf_t   rxHead, rxTail;
++} vn;
++
++#define EAPOL_MS                8000
++static struct {
++	uint8_t  state;
++	uint8_t  result;
++	bool     link, rsn, ht, wmm, chHeld, staRec, sentMsg2;
++	struct wl_bss ap;
++	uint8_t  pmk[32];
++	uint16_t aid, seq;
++	uint8_t  rsnie[64], rsnie_len;
++	uint8_t  rates[16], nrates;
++	struct viva_wpa wpa;
++	uint64_t deadline;
++	uint8_t  mgmt[1024];
++	uint32_t mgmtLen;
++	int8_t   rssi;
++	uint32_t tx, rx, txDrops, rxDrops, eapolRx, eapolTx;
++} sj;
++
++static inline uint64_t
++ms_abs(uint32_t ms)
++{
++	uint64_t t;
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &t);
++	return t;
++}
++
++void
++viva_wifi_mac(uint8_t mac[6])
++{
++	static uint8_t m[6];
++	static bool have;
++	if (!have) {
++		DTEntry e;
++		void const *p = NULL;
++		unsigned int sz = 0;
++		if (SecureDTLookupEntry(NULL, "/chosen", &e) == kSuccess &&
++		    SecureDTGetProperty(e, "mac-address-wifi0", &p, &sz) == kSuccess && sz >= 6) {
++			memcpy(m, p, 6);
++		} else {
++			read_random(m, 6);
++			m[0] = (uint8_t)((m[0] & 0xfc) | 0x02);
++		}
++		have = true;
++	}
++	memcpy(mac, m, 6);
++}
++
++static void hw_reset(void);
++
++static void
++wl_reset(void)
++{
++	hw_reset();
++	wl.cap = wl.init = wl.scanBusy = false;
++	vw.wmt = false;
++	st.full = false;
++	if (sj.link || sj.state != 0) {
++		vn.bits |= NOTE_DOWN;
++		vn.reason = 0;
++	}
++	bzero(&sj, sizeof(sj));
++}
++
++static int hw_tx(const uint8_t *frame, uint32_t len, bool mgmt, bool protect);
++
++static void
++mgmt_hdr(uint8_t *f, uint8_t fc)
++{
++	bzero(f, 24);
++	f[0] = fc;
++	memcpy(f + 4, sj.ap.bssid, 6);
++	memcpy(f + 10, wl.mac, 6);
++	memcpy(f + 16, sj.ap.bssid, 6);
++	f[22] = (uint8_t)(sj.seq << 4);
++	f[23] = (uint8_t)(sj.seq >> 4);
++	sj.seq = (sj.seq + 1) & 0xfff;
++}
++
++static int
++tx_eapol(const uint8_t *body, uint32_t len)
++{
++	uint8_t eth[14 + 256];
++	if (len > 256) {
++		return -1;
++	}
++	memcpy(eth, sj.ap.bssid, 6);
++	memcpy(eth + 6, wl.mac, 6);
++	eth[12] = 0x88;
++	eth[13] = 0x8e;
++	memcpy(eth + 14, body, len);
++	sj.eapolTx++;
++	return hw_tx(eth, 14 + len, false, false);
++}
++
++static void
++join_frame(__unused const uint8_t *b, const uint8_t *f, uint32_t flen)
++{
++	uint8_t fc = f[0];
++	if (sj.state == 0 || memcmp(f + 16, sj.ap.bssid, 6) != 0 || memcmp(f + 4, wl.mac, 6) != 0) {
++		return;
++	}
++	if (fc == 0xc0 || fc == 0xa0) {
++		uint16_t reason = flen >= 26 ? (uint16_t)(f[24] | f[25] << 8) : 0;
++		if (sj.link) {
++			vn.bits |= NOTE_DOWN;
++			vn.reason = reason;
++		}
++		printf("VIVA WIFI: %s from the AP, reason %u\n", fc == 0xc0 ? "deauthentication" : "disassociation", reason);
++		sj.link = false;
++		sj.state = 0;
++		sj.mgmtLen = 0;
++		return;
++	}
++	if ((fc == 0xb0 || fc == 0x10 || fc == 0x30) && flen <= sizeof(sj.mgmt)) {
++		memcpy(sj.mgmt, f, flen);
++		sj.mgmtLen = flen;
++	}
++}
++
++static void sta_eapol(const uint8_t *eth, uint32_t len);
++
++#define BA_TIDS                 8
++#define BA_SLOTS                64
++#define PF_MSDU                 0
++#define PF_LAST                 1
++#define PF_MIDDLE               2
++#define PF_FIRST                3
++#define SN_HALF                 2048
++#define EID_RX_ADDBA            0x0a
++#define EID_RX_DELBA            0x0b
++#define EID_CHECK_REORDER_BUBBLE 0x2a
++
++struct ba_slot {
++	mbuf_t   h, t;
++	uint16_t sn;
++	uint8_t  st;
++};
++
++struct ba_tid {
++	bool     on, wait;
++	bool     amsdu;
++	uint16_t head, win, held;
++	uint64_t since;
++	struct ba_slot s[BA_SLOTS];
++};
++
++static struct {
++	struct ba_tid t[BA_TIDS];
++	uint32_t adds, dels, bubbles;
++	uint32_t direct;
++	uint32_t held, released;
++	uint32_t dups, old, lost;
++	uint32_t timeouts, plain;
++	uint32_t rxErr;
++} ba;
++
++static void
++rx_up(mbuf_t m)
++{
++	if (m == NULL) {
++		return;
++	}
++	mbuf_setnextpkt(m, NULL);
++	if (!sj.link) {
++		mbuf_freem(m);
++		sj.rxDrops++;
++		return;
++	}
++	if (vn.rxTail) {
++		mbuf_setnextpkt(vn.rxTail, m);
++	} else {
++		vn.rxHead = m;
++	}
++	vn.rxTail = m;
++	sj.rx++;
++}
++
++static void
++ba_slot_out(struct ba_slot *s, bool up)
++{
++	mbuf_t m = s->h;
++	while (m != NULL) {
++		mbuf_t next = mbuf_nextpkt(m);
++		mbuf_setnextpkt(m, NULL);
++		if (up) {
++			ba.released++;
++			rx_up(m);
++		} else {
++			mbuf_freem(m);
++		}
++		m = next;
++	}
++	s->h = s->t = NULL;
++	s->st = 0;
++}
++
++static void
++ba_release(struct ba_tid *t)
++{
++	uint16_t head0 = t->head;
++	while (t->held) {
++		struct ba_slot *s = &t->s[t->head % BA_SLOTS];
++		if (s->st == 0 || s->sn != t->head) {
++			break;
++		}
++		bool partial = s->st == 1;
++		ba_slot_out(s, true);
++		t->held--;
++		if (partial) {
++			t->amsdu = true;
++			break;
++		}
++		t->head = (t->head + 1) & 0xfff;
++		t->amsdu = false;
++	}
++	if (t->held == 0) {
++		t->since = 0;
++	} else if (t->head != head0 || t->since == 0) {
++		t->since = mach_absolute_time();
++	}
++}
++
++static void
++ba_skip(struct ba_tid *t, uint16_t to)
++{
++	uint32_t d = (uint32_t)(to - t->head) & 0xfff;
++	for (uint32_t k = 0; k < d && t->held; k++) {
++		uint16_t sn = (t->head + k) & 0xfff;
++		struct ba_slot *s = &t->s[sn % BA_SLOTS];
++		if (s->st != 0 && s->sn == sn) {
++			ba_slot_out(s, true);
++			t->held--;
++		} else if (k != 0 || !t->amsdu) {
++			ba.lost++;
++		}
++	}
++	t->head = to;
++	t->amsdu = false;
++	ba_release(t);
++}
++
++static void
++ba_flush(struct ba_tid *t)
++{
++	for (uint32_t k = t->win; t->held && k-- > 0;) {
++		uint16_t sn = (t->head + k) & 0xfff;
++		struct ba_slot *s = &t->s[sn % BA_SLOTS];
++		if (s->st != 0 && s->sn == sn) {
++			ba_skip(t, (sn + 1) & 0xfff);
++			break;
++		}
++	}
++	t->since = 0;
++}
++
++static void
++ba_insert(struct ba_tid *t, uint16_t sn, uint8_t pf, mbuf_t m)
++{
++	if (t->wait) {
++		if (((sn - t->head) & 0xfff) >= SN_HALF) {
++			ba.plain++;
++			rx_up(m);
++			return;
++		}
++		t->head = sn;
++		t->wait = false;
++	}
++	uint32_t d = (uint32_t)(sn - t->head) & 0xfff;
++	if (d < SN_HALF && d >= t->win) {
++		ba_skip(t, (uint16_t)((sn - t->win + 1) & 0xfff));
++		d = (uint32_t)(sn - t->head) & 0xfff;
++	}
++	if (d != 0 && d < SN_HALF && t->amsdu) {
++		t->amsdu = false;
++		t->head = (t->head + 1) & 0xfff;
++		ba_release(t);
++		d = (uint32_t)(sn - t->head) & 0xfff;
++	}
++	if (d >= SN_HALF) {
++		ba.old++;
++		if (m) {
++			mbuf_freem(m);
++		}
++		return;
++	}
++	struct ba_slot *s = &t->s[sn % BA_SLOTS];
++	if (d == 0 && s->st == 0) {
++		if (t->amsdu && (pf == PF_FIRST || pf == PF_MSDU)) {
++			ba.dups++;
++			if (m) {
++				mbuf_freem(m);
++			}
++			return;
++		}
++		ba.direct++;
++		rx_up(m);
++		if (pf == PF_MSDU || pf == PF_LAST) {
++			t->amsdu = false;
++			t->head = (t->head + 1) & 0xfff;
++			ba_release(t);
++		} else {
++			t->amsdu = true;
++		}
++		return;
++	}
++	if (s->st != 0 && s->sn != sn) {
++		ba_slot_out(s, true);
++		t->held--;
++	}
++	if (s->st == 2 || (s->st == 1 && (pf == PF_FIRST || pf == PF_MSDU))) {
++		ba.dups++;
++		if (m) {
++			mbuf_freem(m);
++		}
++		return;
++	}
++	if (s->st == 0) {
++		t->held++;
++		s->sn = sn;
++	}
++	if (m) {
++		mbuf_setnextpkt(m, NULL);
++		if (s->t) {
++			mbuf_setnextpkt(s->t, m);
++		} else {
++			s->h = m;
++		}
++		s->t = m;
++	}
++	s->st = (pf == PF_MSDU || pf == PF_LAST) ? 2 : 1;
++	ba.held++;
++	if (t->since == 0) {
++		t->since = mach_absolute_time();
++	}
++}
++
++static uint64_t
++ba_check(uint64_t now)
++{
++	uint64_t next = 0, to = ms_abs(vt.reorderms);
++	for (unsigned i = 0; i < BA_TIDS; i++) {
++		struct ba_tid *t = &ba.t[i];
++		if (!t->on || t->held == 0 || t->since == 0) {
++			continue;
++		}
++		if (now - t->since >= to) {
++			ba.timeouts++;
++			ba_flush(t);
++		}
++		if (t->held && t->since && (next == 0 || t->since + to < next)) {
++			next = t->since + to;
++		}
++	}
++	return next;
++}
++
++static void
++ba_start(uint8_t tid, uint16_t ssn, uint16_t win)
++{
++	struct ba_tid *t = &ba.t[tid & (BA_TIDS - 1)];
++	if (t->on) {
++		ba_flush(t);
++	}
++	t->on = true;
++	t->wait = true;
++	t->amsdu = false;
++	t->head = ssn & 0xfff;
++	t->win = (win == 0 || win > BA_SLOTS) ? BA_SLOTS : win;
++	t->since = 0;
++	ba.adds++;
++}
++
++static void
++ba_stop(uint8_t tid)
++{
++	struct ba_tid *t = &ba.t[tid & (BA_TIDS - 1)];
++	if (t->on) {
++		ba_flush(t);
++		t->on = false;
++		ba.dels++;
++	}
++}
++
++static void
++ba_reset(void)
++{
++	for (unsigned i = 0; i < BA_TIDS; i++) {
++		struct ba_tid *t = &ba.t[i];
++		for (unsigned k = 0; k < BA_SLOTS; k++) {
++			ba_slot_out(&t->s[k], false);
++		}
++		bzero(t, sizeof(*t));
++	}
++}
++
++struct rxinfo {
++	uint16_t sn;
++	uint8_t  tid, pf;
++	bool     ba, eapol;
++};
++
++static bool
++rx_is_data(const uint8_t *b, uint32_t n, uint32_t foff)
++{
++	uint32_t end = MIN((uint32_t)(b[0] | b[1] << 8), n);
++	return (b[6] & 0x80) || (end >= foff + 24 && (b[foff] & 0x0c) == 0x08);
++}
++
++static mbuf_t
++rx_data_mbuf(const uint8_t *b, uint32_t n, uint32_t foff, int kind, struct rxinfo *ri)
++{
++	uint32_t end = MIN((uint32_t)(b[0] | b[1] << 8), n), flen = end - foff, plen;
++	uint16_t ptype = (uint16_t)(b[2] | b[3] << 8), status = (uint16_t)(b[10] | b[11] << 8), fc = 0, seq = 0;
++	const uint8_t *f = b + foff, *src;
++	uint8_t eth[14];
++	bzero(ri, sizeof(*ri));
++	wl.dataFrames++;
++	if (kind == PKT_DATA && (status & 0x001a)) {
++		ba.rxErr++;
++		return NULL;
++	}
++	if (b[6] & 0x80) {
++		if (flen < 14) {
++			return NULL;
++		}
++		if (ptype & (1u << 12)) {
++			fc = (uint16_t)(b[20] | b[21] << 8);
++			seq = (uint16_t)(b[28] | b[29] << 8);
++		}
++		ri->tid = b[9] & 0xf;
++		memcpy(eth, f, 14);
++		src = f + 14;
++		plen = flen - 14;
++	} else {
++
++		fc = (uint16_t)(f[0] | f[1] << 8);
++		uint32_t h = 24 + ((fc & 0x80) ? 2 : 0);
++		const uint8_t *l = f + h;
++		if (flen < h + 8 || l[0] != 0xaa || l[1] != 0xaa || l[2] != 0x03) {
++			return NULL;
++		}
++		seq = (uint16_t)(f[22] | f[23] << 8);
++		ri->tid = (fc & 0x80) ? (f[24] & 0xf) : 0;
++		memcpy(eth, f + 4, 6);
++		memcpy(eth + 6, f + 16, 6);
++		eth[12] = l[6];
++		eth[13] = l[7];
++		src = l + 8;
++		plen = flen - h - 8;
++	}
++	ri->eapol = eth[12] == 0x88 && eth[13] == 0x8e;
++	if ((!sj.link && !ri->eapol) || 14 + plen > 2048) {
++		sj.rxDrops++;
++		return NULL;
++	}
++
++	mbuf_t m = NULL;
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0) {
++		sj.rxDrops++;
++		return NULL;
++	}
++	if (mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || !(mbuf_flags(m) & MBUF_EXT) || mbuf_maxlen(m) < 14 + plen) {
++		mbuf_freem(m);
++		sj.rxDrops++;
++		return NULL;
++	}
++	uint8_t *d = mbuf_data(m);
++	memcpy(d, eth, 14);
++	memcpy(d + 14, src, plen);
++	mbuf_setlen(m, 14 + plen);
++	mbuf_pkthdr_setlen(m, 14 + plen);
++	ri->pf = b[7] & 3;
++	ri->sn = seq >> 4;
++	ri->ba = kind == PKT_DATA && vt.reorder && (fc & 0x00cc) == 0x0088 &&
++	    !(b[4] & 0x0c) && ri->tid < BA_TIDS && ba.t[ri->tid].on;
++	return m;
++}
++
++static void
++rx_data_up(mbuf_t m, const struct rxinfo *ri)
++{
++	if (ri->ba) {
++		ba_insert(&ba.t[ri->tid], ri->sn, ri->pf, ri->eapol ? NULL : m);
++	} else if (!ri->eapol) {
++		ba.plain++;
++		rx_up(m);
++	}
++	if (ri->eapol) {
++		sta_eapol(mbuf_data(m), (uint32_t)mbuf_len(m));
++		mbuf_freem(m);
++	}
++}
++
++static void
++wifi_frame(const uint8_t *b, uint32_t n, uint32_t foff, int kind)
++{
++	const uint8_t *f = b + foff;
++	uint32_t total = MIN((uint32_t)(b[0] | b[1] << 8), n), flen = total - foff;
++	if (rx_is_data(b, n, foff)) {
++		struct rxinfo ri;
++		mbuf_t m = rx_data_mbuf(b, n, foff, kind, &ri);
++		if (m != NULL) {
++			rx_data_up(m, &ri);
++		}
++		return;
++	}
++	if (kind != PKT_FRAME && kind != PKT_DATA) {
++		return;
++	}
++	if (flen < 24) {
++		return;
++	}
++	wl.frames++;
++	uint8_t fc = f[0];
++	if (fc == 0x80 || fc == 0x50) {
++		scan_frame(b, f, flen);
++		if (sj.state && memcmp(f + 16, sj.ap.bssid, 6) == 0) {
++			int r = rx_rssi(b);
++			if (r) {
++				sj.rssi = (int8_t)r;
++			}
++		}
++	} else if ((fc & 0x0c) == 0) {
++		join_frame(b, f, flen);
++	}
++}
++
++static const char *
++bss_security(const struct wl_bss *e)
++{
++	static const uint8_t wpa_oui[4] = { 0x00, 0x50, 0xf2, 0x01 };
++	const uint8_t *rsn = ie_find(e->ie, e->ie_len, 48, NULL);
++	if (rsn && rsn[1] >= 20) {
++
++		uint32_t pc = rsn[8] | rsn[9] << 8, a = 10 + 4 * pc;
++		bool psk = false, sae = false, eap = false;
++		if (a + 2 <= (uint32_t)rsn[1] + 2) {
++			uint32_t ac = rsn[a] | rsn[a + 1] << 8;
++			for (uint32_t i = 0; i < ac && a + 2 + 4 * i + 4 <= (uint32_t)rsn[1] + 2; i++) {
++				uint8_t t = rsn[a + 2 + 4 * i + 3];
++				psk |= (t == 2 || t == 6);
++				sae |= (t == 8);
++				eap |= (t == 1 || t == 5);
++			}
++		}
++		return psk && sae ? "WPA2/WPA3" : psk ? "WPA2-PSK" : sae ? "WPA3-SAE" : eap ? "WPA2-EAP" : "RSN?";
++	}
++	if (ie_find(e->ie, e->ie_len, 0xdd, wpa_oui)) {
++		return "WPA";
++	}
++	return (e->capinfo & 0x10) ? "WEP" : "open";
++}
++
++static void sta_scan_done_locked(void);
++
++static void
++wifi_event(const uint8_t *ev, uint32_t got)
++{
++	const uint8_t *e = ev + 20, *d = ev + 32;
++	wl.events++;
++	switch (e[4]) {
++	case EID_SCAN_DONE:
++		if (wl.scanBusy && got >= 38 && d[0] == wl.scanSeq) {
++			wl.scanBusy = false;
++			wl.scanStatus = 0;
++			sta_scan_done_locked();
++		}
++		break;
++	case EID_BSS_BEACON_TIMEOUT:
++		if (sj.link || sj.state) {
++			printf("VIVA WIFI: beacon timeout (bss %u, reason %u)\n", d[0], d[1]);
++			if (sj.link) {
++				vn.bits |= NOTE_DOWN;
++				vn.reason = 4;
++			}
++			sj.link = false;
++			sj.state = 0;
++		}
++		break;
++	case EID_RX_ADDBA:
++		if (got >= 40) {
++			uint16_t param = (uint16_t)(d[2] | d[3] << 8), ssc = (uint16_t)(d[6] | d[7] << 8);
++			uint8_t tid = (param >> 2) & 0xf;
++			if (tid < BA_TIDS) {
++				ba_start(tid, ssc >> 4, param >> 6);
++			}
++			printf("VIVA WIFI: RX block ack TID %u, window %u, SSN %u (sta %u)\n", tid, param >> 6, ssc >> 4, d[0]);
++		}
++		break;
++	case EID_RX_DELBA:
++		if (got >= 34 && d[1] < BA_TIDS) {
++			ba_stop(d[1]);
++			printf("VIVA WIFI: RX block ack TID %u ended\n", d[1]);
++		}
++		break;
++	case EID_CHECK_REORDER_BUBBLE:
++		if (got >= 34 && d[1] < BA_TIDS && ba.t[d[1]].on) {
++			ba.bubbles++;
++			ba_flush(&ba.t[d[1]]);
++		}
++		break;
++	default:
++		break;
++	}
++}
++
++static int
++scan_send(const uint8_t *ssid, uint32_t ssid_len, const uint8_t *chans, uint32_t nch, bool passive, char *out,
++    size_t len, size_t *po)
++{
++	static uint8_t req[1188];
++	bzero(req, sizeof(req));
++	req[0] = ++wl.scanSeq;
++	req[1] = 0;
++	req[2] = passive ? 0 : 1;
++	req[3] = 1;
++	if (ssid_len) {
++		uint32_t sl = MIN(ssid_len, 32u);
++		req[3] = 4;
++		req[4] = 1;
++		memcpy(req + 8, &sl, 4);
++		memcpy(req + 12, ssid, sl);
++	}
++	req[6] = 0x02;
++	req[7] = 1;
++	if (nch > 0 && nch <= 32) {
++		req[158] = 4;
++		req[159] = (uint8_t)nch;
++		for (uint32_t i = 0; i < nch; i++) {
++			req[160 + 2 * i] = chans[i] <= 14 ? 1 : 2;
++			req[161 + 2 * i] = chans[i];
++		}
++	}
++	memset(req + 1112, 0xff, 6);
++	wl.scanGen++;
++	if (wifi_cmd(CID_SCAN_REQ_V2, true, req, sizeof(req), 0, NULL, 0, 0, out, len, po) != 0) {
++		return -1;
++	}
++	wl.scanBusy = true;
++	wl.scanDeadline = mach_absolute_time() + ms_abs(12000);
++	return 0;
++}
++
++static int
++scan_wait(uint32_t ms)
++{
++	uint8_t *ev = wcmd_ev;
++	uint64_t end = mach_absolute_time() + ms_abs(ms);
++	while (wl.scanBusy && mach_absolute_time() < end) {
++		int kind;
++		(void)rx_next(ev, RX_BUF_LEN, 10000, &kind);
++	}
++	if (wl.scanBusy) {
++		wl.scanBusy = false;
++		wl.scanStatus = -1;
++		sta_scan_done_locked();
++		return -1;
++	}
++	return 0;
++}
++
++static void
++bss_to_vwl(const struct wl_bss *e, struct vwl_bss *v, uint64_t now)
++{
++	memcpy(v->bssid, e->bssid, 6);
++	memcpy(v->ssid, e->ssid, 32);
++	v->ssid_len = e->ssid_len;
++	v->ch = e->ch;
++	v->rssi = e->rssi;
++	v->capinfo = e->capinfo;
++	v->bintval = e->bintval;
++	v->ie_len = e->ie_len;
++	memcpy(v->ie, e->ie, e->ie_len);
++	uint64_t ns;
++	absolutetime_to_nanoseconds(now - e->when, &ns);
++	v->age_ms = (uint32_t)MIN(ns / NSEC_PER_MSEC, (uint64_t)UINT32_MAX);
++}
++
++static void
++sta_scan_done_locked(void)
++{
++	uint64_t now = mach_absolute_time(), old = ms_abs(30000);
++	uint8_t order[WL_MAX_BSS], m = 0;
++	for (uint32_t i = 0; i < wl.nbss; i++) {
++		if (wl.bss[i].ssid_len > 0 && now - wl.bss[i].when < old) {
++			order[m++] = (uint8_t)i;
++		}
++	}
++	for (uint32_t i = 1; i < m; i++) {
++		for (uint32_t j = i; j > 0 && wl.bss[order[j]].rssi > wl.bss[order[j - 1]].rssi; j--) {
++			uint8_t t = order[j];
++			order[j] = order[j - 1];
++			order[j - 1] = t;
++		}
++	}
++	lck_mtx_lock(&vs_mtx);
++	for (uint32_t i = 0; i < m; i++) {
++		bss_to_vwl(&wl.bss[order[i]], &vs.res[i], now);
++	}
++	vs.nres = m;
++	lck_mtx_unlock(&vs_mtx);
++	vn.bits |= NOTE_SCAN;
++}
++
++static int  hw_ch_privilege(bool get);
++static int  hw_sta_rec(uint8_t state);
++static void hw_sta_remove(void);
++static int  hw_bss_info(bool connected);
++static void hw_pm_connected(bool connected);
++static int  hw_key(bool pairwise, uint8_t keyid, const uint8_t *key, uint32_t klen, const uint8_t *rsc);
++static void hw_wmm(void);
++
++static const uint8_t rsn_psk_ccmp[] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
++	                                0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
++
++static bool
++rsn_choose(const struct wl_bss *e)
++{
++	const uint8_t *r = ie_find(e->ie, e->ie_len, 48, NULL);
++	if (r == NULL || r[1] < 18) {
++		return false;
++	}
++	uint32_t end = 2 + r[1], pc = r[8] | r[9] << 8, a = 10 + 4 * pc;
++	bool ccmp = false, psk = false;
++	for (uint32_t i = 0; i < pc && 10 + 4 * i + 4 <= end; i++) {
++		ccmp |= memcmp(r + 10 + 4 * i, "\x00\x0f\xac\x04", 4) == 0;
++	}
++	if (a + 2 > end) {
++		return false;
++	}
++	uint32_t ac = r[a] | r[a + 1] << 8;
++	for (uint32_t i = 0; i < ac && a + 2 + 4 * i + 4 <= end; i++) {
++		psk |= memcmp(r + a + 2 + 4 * i, "\x00\x0f\xac\x02", 4) == 0;
++	}
++	if (!ccmp || !psk) {
++		return false;
++	}
++	memcpy(sj.rsnie, rsn_psk_ccmp, sizeof(rsn_psk_ccmp));
++	memcpy(sj.rsnie + 4, r + 4, 4);
++	sj.rsnie_len = sizeof(rsn_psk_ccmp);
++	return true;
++}
++
++static struct wl_bss *
++bss_pick(const struct vwl_join *j)
++{
++	static const uint8_t zero[6];
++	struct wl_bss *best = NULL;
++	uint64_t now = mach_absolute_time(), old = ms_abs(60000);
++	for (uint32_t i = 0; i < wl.nbss; i++) {
++		struct wl_bss *e = &wl.bss[i];
++		if (now - e->when > old || e->ssid_len != j->ssid_len || memcmp(e->ssid, j->ssid, j->ssid_len) != 0) {
++			continue;
++		}
++		if (memcmp(j->bssid, zero, 6) != 0 && memcmp(j->bssid, e->bssid, 6) != 0) {
++			continue;
++		}
++		if (best == NULL || e->rssi > best->rssi) {
++			best = e;
++		}
++	}
++	return best;
++}
++
++static uint32_t
++wait_mgmt(uint8_t fc, uint32_t ms)
++{
++	uint8_t *ev = wcmd_ev;
++	uint64_t end = mach_absolute_time() + ms_abs(ms);
++	sj.mgmtLen = 0;
++	while (mach_absolute_time() < end && sj.state != 0) {
++		int kind;
++		(void)rx_next(ev, RX_BUF_LEN, 5000, &kind);
++		if (sj.mgmtLen && sj.mgmt[0] == fc) {
++			return sj.mgmtLen;
++		}
++	}
++	return 0;
++}
++
++static void
++sta_teardown(void)
++{
++	ba_reset();
++	if (sj.staRec) {
++		hw_pm_connected(false);
++		(void)hw_bss_info(false);
++		hw_sta_remove();
++		sj.staRec = false;
++	}
++	if (sj.chHeld) {
++		(void)hw_ch_privilege(false);
++		sj.chHeld = false;
++	}
++}
++
++static void
++sta_fail(uint8_t result, const char *why, char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	say("join: FAILED (%s), result %u\n", why, result);
++	sta_teardown();
++	sj.state = 0;
++	sj.link = false;
++	sj.result = result;
++	vn.bits |= NOTE_ASSOC;
++	vn.assoc = result;
++	*po = o;
++}
++
++static void
++sta_up(char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	if (sj.chHeld) {
++		(void)hw_ch_privilege(false);
++		sj.chHeld = false;
++	}
++	sj.state = 4;
++	sj.link = true;
++	sj.result = 1;
++	vn.bits |= NOTE_ASSOC;
++	vn.assoc = 1;
++	say("join: CONNECTED to \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x ch %u aid %u%s\n", sj.ap.ssid_len, sj.ap.ssid,
++	    sj.ap.bssid[0], sj.ap.bssid[1], sj.ap.bssid[2], sj.ap.bssid[3], sj.ap.bssid[4], sj.ap.bssid[5], sj.ap.ch,
++	    sj.aid, sj.rsn ? ", WPA2 keys installed" : " (open)");
++	*po = o;
++}
++
++static uint32_t
++assoc_req(uint8_t *f)
++{
++	mgmt_hdr(f, 0x00);
++	uint8_t *p = f + 24;
++	uint16_t cap = (uint16_t)(0x0001 | (sj.ap.capinfo & (0x0010 | 0x0020 | 0x0400)));
++	*p++ = (uint8_t)cap;
++	*p++ = (uint8_t)(cap >> 8);
++	*p++ = 10;
++	*p++ = 0;
++	*p++ = 0;
++	*p++ = sj.ap.ssid_len;
++	memcpy(p, sj.ap.ssid, sj.ap.ssid_len);
++	p += sj.ap.ssid_len;
++	uint32_t n1 = MIN(sj.nrates, 8u);
++	*p++ = 1;
++	*p++ = (uint8_t)n1;
++	memcpy(p, sj.rates, n1);
++	p += n1;
++	if (sj.nrates > 8) {
++		*p++ = 50;
++		*p++ = (uint8_t)(sj.nrates - 8);
++		memcpy(p, sj.rates + 8, sj.nrates - 8);
++		p += sj.nrates - 8;
++	}
++	if (sj.rsn) {
++		memcpy(p, sj.rsnie, sj.rsnie_len);
++		p += sj.rsnie_len;
++	}
++	if (sj.ht) {
++
++		static const uint8_t htcap[28] = { 45, 26, 0x2c, 0x01, 0x03, 0xff };
++		memcpy(p, htcap, sizeof(htcap));
++		p += sizeof(htcap);
++	}
++	if (sj.wmm) {
++		static const uint8_t wmm[9] = { 0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00 };
++		memcpy(p, wmm, sizeof(wmm));
++		p += sizeof(wmm);
++	}
++	return (uint32_t)(p - f);
++}
++
++static void
++sta_join(const struct vwl_join *j, char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	static uint8_t f[512];
++	if (sj.state != 0 || sj.link) {
++		sta_teardown();
++		sj.link = false;
++		vn.bits |= NOTE_DOWN;
++		vn.reason = 0;
++	}
++	bzero(&sj, sizeof(sj));
++	hw_reset();
++	sj.state = 2;
++	struct wl_bss *e = bss_pick(j);
++	for (int k = 0; e == NULL && k < 2; k++) {
++		say("join: \"%.*s\" not heard recently, scanning for it\n", j->ssid_len, j->ssid);
++		if (scan_send(j->ssid, j->ssid_len, NULL, 0, false, out, len, &o) == 0) {
++			(void)scan_wait(10000);
++		}
++		e = bss_pick(j);
++	}
++	if (e == NULL) {
++		sta_fail(2, "network not found", out, len, &o);
++		goto done;
++	}
++	sj.ap = *e;
++	sj.state = 2;
++	sj.rssi = e->rssi;
++	memcpy(sj.pmk, j->pmk, 32);
++	bool privacy = (e->capinfo & 0x10) != 0;
++	if (j->has_pmk) {
++		if (!rsn_choose(e)) {
++			sta_fail(2, "the AP does not offer WPA2-PSK with CCMP", out, len, &o);
++			goto done;
++		}
++		sj.rsn = true;
++	} else if (privacy) {
++		sta_fail(2, "the network needs a key", out, len, &o);
++		goto done;
++	}
++	static const uint8_t wmm_oui[4] = { 0x00, 0x50, 0xf2, 0x02 };
++	sj.ht = ie_find(e->ie, e->ie_len, 45, NULL) != NULL;
++	sj.wmm = ie_find(e->ie, e->ie_len, 0xdd, wmm_oui) != NULL;
++	for (int k = 0; k < 2; k++) {
++		const uint8_t *r = ie_find(e->ie, e->ie_len, k ? 50 : 1, NULL);
++		for (uint32_t i = 0; r && i < r[1] && sj.nrates < sizeof(sj.rates); i++) {
++			sj.rates[sj.nrates++] = r[2 + i];
++		}
++	}
++	say("join: \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm, %s%s%s\n", e->ssid_len, e->ssid, e->bssid[0],
++	    e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5], e->ch, e->rssi, sj.rsn ? "WPA2-PSK" : "open",
++	    sj.ht ? ", HT" : "", sj.wmm ? ", WMM" : "");
++
++	if (hw_ch_privilege(true) != 0) {
++		sta_fail(2, "no channel privilege", out, len, &o);
++		goto done;
++	}
++	sj.chHeld = true;
++	if (hw_sta_rec(1) != 0) {
++		sta_fail(2, "STA record not taken", out, len, &o);
++		goto done;
++	}
++	sj.staRec = true;
++
++	uint32_t n = 0;
++	for (int k = 0; k < 3 && n == 0; k++) {
++		mgmt_hdr(f, 0xb0);
++		bzero(f + 24, 6);
++		f[26] = 1;
++		if (hw_tx(f, 30, true, false) != 0) {
++			say("join: auth frame not taken by TX ring 0\n");
++		}
++		n = wait_mgmt(0xb0, 300);
++		if (n >= 30 && (sj.mgmt[26] != 2 || sj.mgmt[24] != 0)) {
++			n = 0;
++		}
++	}
++	if (n == 0) {
++		sta_fail(9, "no authentication response", out, len, &o);
++		goto done;
++	}
++	uint16_t status = (uint16_t)(sj.mgmt[28] | sj.mgmt[29] << 8);
++	if (status != 0) {
++		say("join: authentication refused, status %u\n", status);
++		sta_fail(2, "authentication refused", out, len, &o);
++		goto done;
++	}
++	sj.state = 3;
++
++	n = 0;
++	for (int k = 0; k < 3 && n == 0; k++) {
++		uint32_t flen = assoc_req(f);
++		(void)hw_tx(f, flen, true, false);
++		n = wait_mgmt(0x10, 500);
++	}
++	if (n < 30) {
++		sta_fail(9, "no association response", out, len, &o);
++		goto done;
++	}
++	status = (uint16_t)(sj.mgmt[26] | sj.mgmt[27] << 8);
++	if (status != 0) {
++		say("join: association refused, status %u\n", status);
++		sta_fail(2, "association refused", out, len, &o);
++		goto done;
++	}
++	sj.aid = (uint16_t)((sj.mgmt[28] | sj.mgmt[29] << 8) & 0x3fff);
++	{
++
++		static const uint8_t wmm_param[4] = { 0x00, 0x50, 0xf2, 0x02 };
++		const uint8_t *ies = sj.mgmt + 30;
++		uint32_t il = n - 30;
++		sj.ht = sj.ht && ie_find(ies, il, 45, NULL) != NULL;
++		sj.wmm = sj.wmm && ie_find(ies, il, 0xdd, wmm_param) != NULL;
++	}
++	hw_wmm();
++	if (hw_bss_info(true) != 0 || hw_sta_rec(3) != 0) {
++		sta_fail(2, "firmware refused the connected state", out, len, &o);
++		goto done;
++	}
++	hw_pm_connected(true);
++	say("join: associated, aid %u%s%s\n", sj.aid, sj.ht ? ", HT" : "", sj.wmm ? ", WMM" : "");
++	if (!sj.rsn) {
++		sta_up(out, len, &o);
++		goto done;
++	}
++	viva_wpa_start(&sj.wpa, sj.pmk, sj.ap.bssid, wl.mac, sj.rsnie, sj.rsnie_len);
++	sj.deadline = mach_absolute_time() + ms_abs(EAPOL_MS);
++	say("join: waiting for the 4-way handshake\n");
++done:
++	*po = o;
++}
++
++static void
++sta_eapol(const uint8_t *eth, uint32_t len)
++{
++	static bool inside;
++	sj.eapolRx++;
++	if (inside || !sj.rsn || sj.state < 3 || memcmp(eth + 6, sj.ap.bssid, 6) != 0) {
++		return;
++	}
++	inside = true;
++	int act = viva_wpa_rx(&sj.wpa, eth + 14, len - 14);
++	if (act & VIVA_WPA_SEND) {
++		(void)tx_eapol(sj.wpa.out, sj.wpa.out_len);
++		sj.sentMsg2 |= sj.wpa.state == 1;
++	}
++	if (act & VIVA_WPA_PTK) {
++		delay(30000);
++		int e = hw_key(true, 0, sj.wpa.ptk + 32, 16, NULL);
++		printf("VIVA WIFI: PTK %s\n", e == 0 ? "installed" : "NOT installed");
++	}
++	if (act & VIVA_WPA_GTK) {
++		int e = hw_key(false, sj.wpa.gtk_idx, sj.wpa.gtk, sj.wpa.gtk_len, sj.wpa.gtk_rsc);
++		printf("VIVA WIFI: GTK %u (%u bytes) %s\n", sj.wpa.gtk_idx, sj.wpa.gtk_len, e == 0 ? "installed" : "NOT installed");
++	}
++	if ((act & VIVA_WPA_PTK) && !sj.link) {
++		char buf[256];
++		size_t o = 0;
++		sta_up(buf, sizeof(buf), &o);
++		printf("VIVA WIFI: %s", buf);
++	}
++	inside = false;
++}
++
++static void
++sta_leave(char *out, size_t len, size_t *po)
++{
++	size_t o = *po;
++	if (sj.state == 0 && !sj.link) {
++		*po = o;
++		return;
++	}
++	if (sj.link || sj.state >= 3) {
++		uint8_t f[26];
++		mgmt_hdr(f, 0xc0);
++		f[24] = 3;
++		f[25] = 0;
++		(void)hw_tx(f, sizeof(f), true, sj.rsn && sj.link);
++	}
++	sta_teardown();
++	if (sj.link) {
++		vn.bits |= NOTE_DOWN;
++		vn.reason = 0;
++	}
++	say("leave: disconnected from \"%.*s\"\n", sj.ap.ssid_len, sj.ap.ssid);
++	bzero(&sj, sizeof(sj));
++	*po = o;
++}
++
++#define WTBL_AP                 5
++#define WTBL_BMC                4
++#define WTBL_DEFAULT            31
++#define STA_IDX_AP              0
++#define CID_POWER_SAVE_MODE     0x05
++#define CID_ADD_REMOVE_KEY      0x07
++#define CID_UPDATE_BSS_INFO     0x12
++#define CID_UPDATE_STA_RECORD   0x13
++#define CID_REMOVE_STA_RECORD   0x14
++#define CID_PM_BSS_CONNECTED    0x16
++#define CID_PM_BSS_ABORT        0x17
++#define CID_CH_PRIVILEGE        0x1c
++#define CID_UPDATE_WMM_PARMS    0x1d
++#define EID_ACTIVATE_STA_REC    0x0c
++#define EID_CH_PRIVILEGE        0x10
++#define EID_ADD_PKEY_DONE       0x24
++
++static struct {
++	uint32_t busy;
++	uint64_t when[TX0_N];
++	uint16_t sn;
++	uint8_t  chToken;
++	bool     ptk;
++	uint32_t ringFull, reused;
++	uint8_t  firstReport[16];
++	uint32_t reports, lost, full;
++} tx0;
++
++static void
++hw_reset(void)
++{
++	bzero(&tx0, sizeof(tx0));
++	ba_reset();
++}
++
++static inline void
++put16(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static inline void
++put32(uint8_t *p, uint32_t v)
++{
++	put16(p, v);
++	put16(p + 2, v >> 16);
++}
++
++static int
++rate_bit(uint8_t r)
++{
++	static const uint8_t v[14] = { 2, 4, 11, 22, 44, 66, 12, 18, 24, 36, 48, 72, 96, 108 };
++	for (int i = 0; i < 14; i++) {
++		if ((r & 0x7f) == v[i]) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static void
++rate_sets(uint16_t *oper, uint16_t *basic)
++{
++	*oper = *basic = 0;
++	for (uint32_t i = 0; i < sj.nrates; i++) {
++		int b = rate_bit(sj.rates[i]);
++		if (b >= 0) {
++			*oper |= (uint16_t)(1u << b);
++			if (sj.rates[i] & 0x80) {
++				*basic |= (uint16_t)(1u << b);
++			}
++		}
++	}
++}
++
++static uint16_t
++rate_code(void)
++{
++	uint16_t oper, basic;
++	rate_sets(&oper, &basic);
++	for (int b = 0; b < 4; b++) {
++		if (basic & (1u << b)) {
++			return (uint16_t)b;
++		}
++	}
++	return 0x004b;
++}
++
++static uint8_t
++phy_set(void)
++{
++	uint16_t oper, basic;
++	rate_sets(&oper, &basic);
++	uint8_t p = 0;
++	if (sj.ap.ch > 14) {
++		p = 0x08;
++	} else {
++		if (oper & 0x3fc0) {
++			p |= 0x02;
++		}
++		if ((oper & 0x000f) && !(basic & 0x3fc0)) {
++			p |= 0x01;
++		}
++	}
++	return p | (sj.ht ? 0x10 : 0);
++}
++
++static int
++cmd_set(uint8_t cid, const void *p, uint32_t n)
++{
++	static char junk[256];
++	size_t o = 0;
++	return wifi_cmd(cid, true, p, n, 0, NULL, 0, 0, junk, sizeof(junk), &o);
++}
++
++static void
++tx_report(const uint8_t *b, uint32_t n)
++{
++	uint32_t cnt = (uint32_t)(b[2] | b[3] << 8) & 0x7f;
++	for (uint32_t i = 0; i < cnt && 8 + 4 * i + 2 <= n; i++) {
++		uint32_t tok = (uint32_t)(b[8 + 4 * i] | b[9 + 4 * i] << 8) & 0x7fff;
++		if (tok < TX0_N) {
++			tx0.busy &= ~(1u << tok);
++		}
++	}
++	if (tx0.reports++ == 0) {
++		memcpy(tx0.firstReport, b, MIN(n, (uint32_t)sizeof(tx0.firstReport)));
++	}
++}
++
++static int
++tx_data(const uint8_t *eth, uint32_t len, bool protect, bool lowRate)
++{
++	if (len < 14 || len > TX0_BUF - 64) {
++		return -1;
++	}
++	uint32_t i = wd.txIdx[0];
++
++	for (int k = 0; k < 50 && (i + 1) % TX0_N == (rd(WF_TX_RING(0) + 12) & 0xfff); k++) {
++		delay(20);
++	}
++	if ((i + 1) % TX0_N == (rd(WF_TX_RING(0) + 12) & 0xfff)) {
++		tx0.ringFull++;
++		return -1;
++	}
++	if (tx0.busy & (1u << i)) {
++
++		for (int k = 0; k < 4 && (tx0.busy & (1u << i)); k++) {
++			int kind;
++			(void)rx_next(wcmd_ev, RX_BUF_LEN, 200, &kind);
++		}
++		if (tx0.busy & (1u << i)) {
++			if (mach_absolute_time() - tx0.when[i] < ms_abs(100)) {
++				tx0.full++;
++				return -1;
++			}
++			tx0.reused++;
++		}
++	}
++	uint32_t boff = OFF_TXBUF + TX0_BUF * i;
++	uint8_t *t = wd.va + boff;
++	uint64_t pa = wd.pa + boff, fpa = pa + 64;
++	uint16_t type = (uint16_t)(eth[12] << 8 | eth[13]);
++	bzero(t, 64);
++	put16(t + 0, 32 + len);
++	t[2] = 0x08;
++	t[3] = 0x04;
++	t[4] = WTBL_AP;
++	t[5] = type >= 0x600 ? 0x90 : 0x80;
++	t[7] = 0x04;
++	put16(t + 12, 0xf000 | (protect ? 0x0002 : 0));
++	if (lowRate) {
++		t[11] = 0x80;
++		put16(t + 26, rate_code());
++	}
++	put16(t + 32, i | 0x8000);
++	put32(t + 40, (uint32_t)fpa);
++	put16(t + 44, (len & 0xfff) | (uint32_t)((fpa >> 32) & 0x7) << 12 | 0x8000);
++	memcpy(t + 64, eth, len);
++	viva_wifi_dma_flush(boff, 64 + len);
++	uint32_t *d = desc(OFF_TX(0), i);
++	d[0] = (uint32_t)pa;
++	d[1] = (64u << 16) | DESC_LASTSEC0;
++	d[2] = 0;
++	d[3] = (uint32_t)(pa >> 32) & 0xf;
++	viva_wifi_dma_flush(OFF_TX(0) + 16 * i, 16);
++	tx0.busy |= 1u << i;
++	tx0.when[i] = mach_absolute_time();
++	wd.txIdx[0] = (i + 1) % TX0_N;
++	wr(WF_TX_RING(0) + 8, wd.txIdx[0]);
++	return 0;
++}
++
++static int
++tx_mgmt(const uint8_t *f, uint32_t len)
++{
++	static uint8_t pkt[32 + 512];
++	if (len > 512) {
++		return -1;
++	}
++	uint16_t sn = tx0.sn = (uint16_t)((tx0.sn + 1) & 0xfff);
++	bzero(pkt, 32);
++	put16(pkt + 0, 32 + len);
++	pkt[2] = 0x0e;
++	pkt[3] = 0x84;
++	pkt[4] = sj.staRec ? WTBL_AP : WTBL_DEFAULT;
++	pkt[5] = 0xcc;
++	pkt[7] = 0x06;
++	pkt[8] = (uint8_t)((f[0] >> 4) & 0xf);
++	pkt[10] = 0x3d;
++	pkt[11] = 0x80;
++	put16(pkt + 12, 0xf010);
++	put16(pkt + 14, 0x8000 | sn);
++	put16(pkt + 26, rate_code());
++	memcpy(pkt + 32, f, len);
++	return wfdma_tx(15, pkt, 32 + len) ? 0 : -1;
++}
++
++static int
++hw_tx(const uint8_t *frame, uint32_t len, bool mgmt, bool protect)
++{
++	if (mgmt) {
++		return tx_mgmt(frame, len);
++	}
++	bool eapol = len >= 14 && frame[12] == 0x88 && frame[13] == 0x8e;
++	if (eapol && len >= 14 + 7) {
++
++		uint16_t info = (uint16_t)(frame[14 + 5] << 8 | frame[14 + 6]);
++		protect = tx0.ptk && !(frame[14 + 1] == 3 && (info & 0x0008));
++	} else {
++		protect = protect && tx0.ptk;
++	}
++	return tx_data(frame, len, protect, eapol);
++}
++
++static int
++hw_ch_privilege(bool get)
++{
++	uint8_t p[24], ev[128];
++	static char junk[256];
++	size_t o = 0;
++	bzero(p, sizeof(p));
++	if (!get) {
++		p[1] = tx0.chToken;
++		p[2] = 1;
++		p[10] = 4;
++		return cmd_set(CID_CH_PRIVILEGE, p, sizeof(p));
++	}
++	p[1] = ++tx0.chToken;
++	p[3] = sj.ap.ch;
++	p[5] = sj.ap.ch > 14 ? 2 : 1;
++	p[10] = 4;
++	put32(p + 12, 4000);
++	int n = wifi_cmd(CID_CH_PRIVILEGE, true, p, sizeof(p), EID_CH_PRIVILEGE, ev, sizeof(ev), 1000, junk, sizeof(junk), &o);
++	if (n >= 32 + 3 && ev[33] == tx0.chToken && ev[34] == 0) {
++		return 0;
++	}
++	printf("VIVA WIFI: channel %u: no grant (%d bytes, token %u/%u, status %u)\n", sj.ap.ch, n, n > 33 ? ev[33] : 0,
++	    tx0.chToken, n > 34 ? ev[34] : 0);
++	return -1;
++}
++
++static int
++hw_sta_rec(uint8_t state)
++{
++	uint8_t p[168], ev[128];
++	static char junk[256];
++	size_t o = 0;
++	uint16_t oper, basic;
++	rate_sets(&oper, &basic);
++	bzero(p, sizeof(p));
++	p[0] = STA_IDX_AP;
++	p[1] = 0x41;
++	memcpy(p + 2, sj.ap.bssid, 6);
++	p[12] = 0;
++	p[13] = phy_set();
++	put16(p + 14, oper & 0x3fcf);
++	put16(p + 16, basic);
++	p[54] = WTBL_AP;
++	p[55] = 0xff;
++	p[68] = 3;
++	put16(p + 74, rate_code());
++	p[76] = vt.txba ? 1 : 0;
++	p[77] = vt.rxba ? 1 : 0;
++	put32(p + 88, 0x10);
++	p[92] = 0x40;
++	p[128] = 1;
++	p[129] = 1;
++	put32(p + 132, 8192);
++	if (state != 3) {
++		p[20] = 0;
++		return cmd_set(CID_UPDATE_STA_RECORD, p, sizeof(p));
++	}
++	p[20] = 2;
++	p[51] = 1;
++	put16(p + 8, sj.aid);
++	put16(p + 10, 10);
++	p[18] = (sj.wmm || sj.ht) ? 1 : 0;
++	if (sj.ht && sj.mgmtLen > 30) {
++		const uint8_t *h = ie_find(sj.mgmt + 30, sj.mgmtLen - 30, 45, NULL);
++		if (h && h[1] == 26) {
++			put16(p + 40, (uint32_t)(h[2] | h[3] << 8));
++			p[48] = h[4];
++			p[21] = h[5];
++			p[22] = h[9] & 1;
++			memcpy(p + 24, h + 5, 10);
++			put16(p + 34, (uint32_t)(h[15] | h[16] << 8) & 0x3ff);
++			p[36] = h[17];
++			put16(p + 42, (uint32_t)(h[21] | h[22] << 8));
++			memcpy(p + 44, h + 23, 4);
++			p[49] = h[27];
++		}
++	}
++	int n = wifi_cmd(CID_UPDATE_STA_RECORD, true, p, sizeof(p), EID_ACTIVATE_STA_REC, ev, sizeof(ev), 1000, junk,
++	    sizeof(junk), &o);
++	if (n < 0) {
++		printf("VIVA WIFI: STA record (state 3): no EVENT_ACTIVATE_STA_REC, going on\n");
++	}
++	return 0;
++}
++
++static void
++hw_sta_remove(void)
++{
++	uint8_t p[4] = { 1, 27, 0, 0 };
++	(void)cmd_set(CID_REMOVE_STA_RECORD, p, sizeof(p));
++}
++
++static void
++hw_wmm(void)
++{
++	static const uint8_t oui[4] = { 0x00, 0x50, 0xf2, 0x02 };
++	if (!sj.wmm || sj.mgmtLen <= 30) {
++		return;
++	}
++	const uint8_t *w = ie_find(sj.mgmt + 30, sj.mgmtLen - 30, 0xdd, oui);
++	if (w == NULL || w[1] < 24 || w[6] != 1) {
++		return;
++	}
++	uint8_t p[44];
++	bzero(p, sizeof(p));
++	for (int ac = 0; ac < 4; ac++) {
++		const uint8_t *r = w + 10 + 4 * ac;
++		uint8_t *q = p + 10 * ac;
++		put16(q + 0, (1u << (r[1] & 0xf)) - 1);
++		put16(q + 2, (1u << (r[1] >> 4)) - 1);
++		put16(q + 4, (uint32_t)(r[2] | r[3] << 8));
++		put16(q + 6, r[0] & 0xf);
++		q[9] = (r[0] >> 4) & 1;
++	}
++	p[41] = 1;
++	(void)cmd_set(CID_UPDATE_WMM_PARMS, p, sizeof(p));
++}
++
++static int
++hw_bss_info(bool connected)
++{
++	uint8_t p[116];
++	uint16_t oper, basic;
++	rate_sets(&oper, &basic);
++	bzero(p, sizeof(p));
++	p[1] = connected ? 0 : 1;
++	p[3] = sj.ap.ssid_len;
++	memcpy(p + 4, sj.ap.ssid, sj.ap.ssid_len);
++	memcpy(p + 36, sj.ap.bssid, 6);
++	p[42] = (sj.wmm || sj.ht) ? 1 : 0;
++	put16(p + 44, oper);
++	put16(p + 46, basic);
++	p[48] = STA_IDX_AP;
++	put16(p + 50, rate_code());
++	p[52] = sj.ap.ch > 14 ? 3 : (oper & 0x3fc0) ? 1 : 0;
++	p[53] = sj.rsn ? 7 : 0;
++	p[54] = sj.rsn ? 6 : 1;
++	p[55] = phy_set();
++	p[58] = WTBL_BMC;
++
++	p[69] = sj.ap.ch > 14 ? 2 : 1;
++	p[70] = sj.ap.ch;
++	if (connected) {
++		const uint8_t *erp = ie_find(sj.ap.ie, sj.ap.ie_len, 42, NULL);
++		const uint8_t *op = ie_find(sj.ap.ie, sj.ap.ie_len, 61, NULL);
++		p[72] = (erp && erp[1] >= 1 && (erp[2] & 0x02)) ? 1 : 0;
++		if (sj.ht && op && op[1] >= 22) {
++			uint16_t i2 = (uint16_t)(op[4] | op[5] << 8), i3 = (uint16_t)(op[6] | op[7] << 8);
++			p[73] = i2 & 0x3;
++			p[74] = (i2 & 0x4) ? 1 : 0;
++			p[75] = (op[3] & 0x08) ? 0 : 1;
++			put16(p + 76, i3);
++			put16(p + 78, i2);
++			p[80] = op[3] & (uint8_t)~0x07;
++		}
++		p[81] = (sj.ap.capinfo & 0x0020) ? 1 : 0;
++		p[82] = (sj.ap.ch > 14 || (sj.ap.capinfo & 0x0400)) ? 1 : 0;
++		put16(p + 86, basic);
++	}
++	p[88] = 1;
++	p[89] = 1;
++	p[90] = 4;
++	p[93] = 1;
++	return cmd_set(CID_UPDATE_BSS_INFO, p, sizeof(p));
++}
++
++static void
++hw_pm_connected(bool connected)
++{
++	uint8_t p[12];
++	bzero(p, sizeof(p));
++	if (!connected) {
++		(void)cmd_set(CID_PM_BSS_ABORT, p, 4);
++		return;
++	}
++	const uint8_t *tim = ie_find(sj.ap.ie, sj.ap.ie_len, 5, NULL);
++	p[1] = (tim && tim[1] >= 2 && tim[3]) ? tim[3] : 1;
++	put16(p + 2, sj.aid);
++	put16(p + 4, sj.ap.bintval ? sj.ap.bintval : 100);
++	(void)cmd_set(CID_PM_BSS_CONNECTED, p, sizeof(p));
++	uint8_t cam[4] = { 0, 0, 0, 0 };
++	(void)cmd_set(CID_POWER_SAVE_MODE, cam, sizeof(cam));
++}
++
++static int
++hw_key(bool pairwise, uint8_t keyid, const uint8_t *key, uint32_t klen, const uint8_t *rsc)
++{
++	uint8_t p[64], ev[128];
++	static char junk[256];
++	size_t o = 0;
++	(void)rsc;
++	if (klen != 16 && klen != 32) {
++		return -1;
++	}
++	bzero(p, sizeof(p));
++	p[0] = 1;
++	p[1] = pairwise ? 1 : 0;
++	p[2] = pairwise ? 1 : 0;
++	memcpy(p + 4, sj.ap.bssid, 6);
++	p[11] = klen == 32 ? 2 : 4;
++	p[12] = keyid;
++	p[13] = (uint8_t)klen;
++	p[14] = pairwise ? WTBL_AP : WTBL_BMC;
++	memcpy(p + 16, key, klen);
++	int n = wifi_cmd(CID_ADD_REMOVE_KEY, true, p, sizeof(p), pairwise ? EID_ADD_PKEY_DONE : 0, ev, sizeof(ev), 500, junk,
++	    sizeof(junk), &o);
++	bzero(p, sizeof(p));
++	if (pairwise) {
++		tx0.ptk = true;
++		if (n < 0) {
++			printf("VIVA WIFI: no ADD_PKEY_DONE for the PTK, going on\n");
++		}
++	}
++	return n < 0 && !pairwise ? -1 : 0;
++}
++
++static size_t
++wifi_up(char *out, size_t len, size_t o)
++{
++	if (!vw.on) {
++		o = wifi_on(out, len, o);
++		if (!vw.on || rd(CONN_MCU_COM_REG0) != CONN_IDLE_MAGIC) {
++			return o;
++		}
++	}
++	if (!vw.wmt) {
++		o = wifi_wmt(out, len, o);
++		if (!vw.wmt) {
++			return o;
++		}
++	}
++	if ((rd(WF_READY) & 0x6) != 0x6) {
++		o = wifi_fw(out, len, o);
++		if ((rd(WF_READY) & 0x6) != 0x6) {
++			return o;
++		}
++	}
++	if (!wl.init) {
++		o = wifi_init(out, len, o);
++	}
++	return o;
++}
++
++static void
++st_publish(void)
++{
++	struct vwl_status s;
++	bzero(&s, sizeof(s));
++	s.state = sj.state ? sj.state : (wl.scanBusy ? 1 : 0);
++	s.link = sj.link;
++	s.result = sj.result;
++	s.rsn = sj.rsn;
++	s.ch = sj.ap.ch;
++	s.rssi = sj.rssi;
++	s.rate = sj.ht ? 72 : 54;
++	memcpy(s.ssid, sj.ap.ssid, 32);
++	s.ssid_len = sj.ap.ssid_len;
++	memcpy(s.bssid, sj.ap.bssid, 6);
++	memcpy(s.mac, wl.mac, 6);
++	s.txFrames = sj.tx;
++	s.rxFrames = sj.rx;
++	s.txDrops = sj.txDrops;
++	lck_mtx_lock(&vs_mtx);
++	s.power = vs.want;
++	vs.st = s;
++	if (sj.state || sj.link) {
++		bss_to_vwl(&sj.ap, &vs.cur, mach_absolute_time());
++		vs.cur.rssi = sj.rssi;
++	}
++	lck_mtx_unlock(&vs_mtx);
++}
++
++#define WF_INT_RX               0x3u
++#define WIFI_INTID              (32 + 409)
++#define IRQ_SAFETY_MS           50
++#define HOT_MS                  100
++
++static struct {
++	volatile bool armed;
++	volatile bool masked;
++	volatile bool pending;
++	bool     mode;
++	bool     attached, gaveUp;
++	int      err;
++	uint32_t count, stray, missed;
++	uint32_t strayRun;
++	uint32_t wIrq, wTimer, wKick;
++	uint32_t passes, passRx, rx, maxRx, tx;
++	uint64_t last;
++} vi;
++
++bool
++viva_wifi_intr(void)
++{
++	if (!vi.armed) {
++		return false;
++	}
++	if (vi.masked) {
++		vi.stray++;
++		if (++vi.strayRun > 8) {
++			vi.armed = false;
++			return false;
++		}
++		return true;
++	}
++	wr(WF_INT_MSK, 0);
++	(void)rd(WF_INT_MSK);
++	vi.masked = true;
++	vi.strayRun = 0;
++	vi.count++;
++	vi.pending = true;
++	wakeup(&vw_chan);
++	return true;
++}
++
++static void
++irq_on(void)
++{
++	if (vi.mode || !vt.irq || !wl.init || vi.gaveUp) {
++		return;
++	}
++	if (!vi.attached) {
++		vi.err = viva_wifi_irq_attach(WIFI_INTID);
++		vi.attached = vi.err == 0;
++		if (!vi.attached) {
++			printf("VIVA WIFI: no WFDMA interrupt (error %d), polling\n", vi.err);
++			vi.gaveUp = true;
++			return;
++		}
++	}
++	wr(WF_INT_MSK, 0);
++	wr(WF_INT_STA, WF_INT_RX);
++	vi.masked = true;
++	vi.pending = false;
++	vi.armed = true;
++	vi.mode = true;
++	viva_wifi_irq_enable(true);
++}
++
++static void
++irq_off(void)
++{
++	bool was = vi.mode;
++	vi.armed = false;
++	vi.mode = false;
++	if (vi.attached) {
++		viva_wifi_irq_enable(false);
++	}
++	if (was && vw.on) {
++		wr(WF_INT_MSK, 0);
++	}
++	vi.masked = false;
++}
++
++static void
++irq_pass(bool timerWake)
++{
++	if (vi.mode && !vi.armed) {
++		printf("VIVA WIFI: WFDMA interrupt fired while masked (%u times), polling\n", vi.stray);
++		irq_off();
++		vi.gaveUp = true;
++	}
++	if (vi.mode && timerWake && vi.count == 0 && vi.missed >= 32) {
++		printf("VIVA WIFI: WFDMA interrupt never fired (%u frames found by the timer), polling\n", vi.missed);
++		irq_off();
++		vi.gaveUp = true;
++	}
++	if (vi.mode) {
++		wr(WF_INT_STA, WF_INT_RX);
++	}
++}
++
++static void
++irq_rearm(void)
++{
++	if (vi.mode && vi.armed && vw.on) {
++		vi.masked = false;
++		wr(WF_INT_MSK, WF_INT_RX);
++	}
++}
++
++static uint8_t rx_copy[RX_BUF_LEN];
++
++static uint32_t
++rx_drain(uint32_t budget)
++{
++	uint32_t got = 0;
++	for (uint32_t r = 2; r-- > 0;) {
++		uint32_t didx = rd(WF_RX_RING(r) + 12) & 0xfff;
++		uint32_t pend = (didx + wd.rxN[r] - wd.rxIdx[r]) % wd.rxN[r];
++		if (pend > wd.rxMaxPend[r]) {
++			wd.rxMaxPend[r] = pend;
++		}
++		while (got < budget) {
++			uint32_t n, foff = 0;
++			const uint8_t *p = rx_peek(r, &n);
++			if (p == NULL) {
++				rx_resync(r, 2);
++				break;
++			}
++			got++;
++			int kind = n ? rx_classify(p, n, &foff) : 0;
++			if (kind == PKT_DATA && rx_is_data(p, n, foff)) {
++				struct rxinfo ri;
++				mbuf_t m = rx_data_mbuf(p, n, foff, kind, &ri);
++				rx_pop(r);
++				if (m != NULL) {
++					rx_data_up(m, &ri);
++				}
++				continue;
++			}
++			memcpy(rx_copy, p, n);
++			rx_pop(r);
++			rx_handle(rx_copy, n, kind, foff);
++		}
++	}
++	return got;
++}
++
++static void
++vw_unlock(void)
++{
++	st_publish();
++	uint32_t bits = vn.bits;
++	int assoc = vn.assoc;
++	uint32_t reason = vn.reason;
++	bool power = vn.power;
++	mbuf_t rx = vn.rxHead;
++	bzero(&vn, sizeof(vn));
++	lck_mtx_unlock(&vw_mtx);
++
++	if (bits & NOTE_POWER) {
++		viva_wlan_power(power);
++	}
++	if (bits & NOTE_DOWN) {
++		viva_wlan_link(false, reason);
++	}
++	if (bits & NOTE_SCAN) {
++		viva_wlan_scan_done(0);
++	}
++	if (bits & NOTE_ASSOC) {
++		viva_wlan_assoc_done(assoc);
++	}
++	if (rx != NULL && vt.batch) {
++		viva_wlan_input_list(rx);
++		rx = NULL;
++	}
++	while (rx != NULL) {
++		mbuf_t next = mbuf_nextpkt(rx);
++		mbuf_setnextpkt(rx, NULL);
++		viva_wlan_input(rx);
++		rx = next;
++	}
++}
++
++static uint8_t tx_buf[2048];
++
++static bool
++sta_step(char *out, size_t len, size_t *po, bool timerWake, uint64_t *baNext)
++{
++	size_t o = *po;
++	lck_mtx_lock(&vs_mtx);
++	uint32_t req = vs.req;
++	bool want = vs.want;
++	struct vwl_scan sc = vs.scan;
++	struct vwl_join jn = vs.join;
++	vs.req = 0;
++	bzero(&vs.join, sizeof(vs.join));
++	lck_mtx_unlock(&vs_mtx);
++
++	if (req & (REQ_POWER | REQ_POWER_EVENT)) {
++		bool changed = false;
++		if (want && !wl.init) {
++			o = wifi_up(out, len, o);
++			say("power: radio %s\n", wl.init ? "UP" : "FAILED to come up");
++			if (!wl.init && vw.on) {
++				o = wifi_off(out, len, o);
++			}
++			changed = wl.init;
++		} else if (!want && vw.on) {
++			sta_leave(out, len, &o);
++			o = wifi_off(out, len, o);
++			say("power: radio off\n");
++			changed = true;
++		}
++		if (changed || (req & REQ_POWER_EVENT)) {
++			vn.bits |= NOTE_POWER;
++			vn.power = want;
++		}
++	}
++	if (wl.init && (req & REQ_LEAVE)) {
++		sta_leave(out, len, &o);
++	}
++	if (wl.init && (req & REQ_JOIN)) {
++		sta_join(&jn, out, len, &o);
++	} else if (req & REQ_JOIN) {
++		sj.result = 2;
++		vn.bits |= NOTE_ASSOC;
++		vn.assoc = 2;
++	}
++	bzero(&jn, sizeof(jn));
++	if (req & REQ_SCAN) {
++		if (!wl.init) {
++			vn.bits |= NOTE_SCAN;
++		} else if (!wl.scanBusy && sj.state != 2 && sj.state != 3) {
++			if (scan_send(sc.ssid, sc.ssid_len, sc.ch, sc.nch, sc.passive, out, len, &o) != 0) {
++				sta_scan_done_locked();
++			}
++		}
++	}
++	if (!wl.init) {
++		*po = o;
++		return false;
++	}
++
++	irq_pass(timerWake);
++	uint32_t got = rx_drain(4 * RX0_MAX), sent = 0;
++	vi.passes++;
++	if (got) {
++		vi.passRx++;
++		vi.rx += got;
++		vi.maxRx = MAX(vi.maxRx, got);
++		if (vi.mode && timerWake) {
++			vi.missed += got;
++		}
++	}
++
++	for (int k = 0; k < 64; k++) {
++		lck_mtx_lock(&vs_mtx);
++		mbuf_t m = vs.txHead;
++		if (m != NULL) {
++			vs.txHead = mbuf_nextpkt(m);
++			if (vs.txHead == NULL) {
++				vs.txTail = NULL;
++			}
++			vs.txn--;
++		}
++		lck_mtx_unlock(&vs_mtx);
++		if (m == NULL) {
++			break;
++		}
++		mbuf_setnextpkt(m, NULL);
++		size_t mlen = mbuf_pkthdr_len(m);
++		if (sj.link && mlen >= 14 && mlen <= sizeof(tx_buf) && mbuf_copydata(m, 0, mlen, tx_buf) == 0 &&
++		    hw_tx(tx_buf, (uint32_t)mlen, false, sj.rsn) == 0) {
++			sj.tx++;
++			sent++;
++		} else {
++			sj.txDrops++;
++		}
++		mbuf_freem(m);
++	}
++
++	uint64_t now = mach_absolute_time();
++	if (wl.scanBusy && now > wl.scanDeadline) {
++		wl.scanBusy = false;
++		wl.scanStatus = -1;
++		say("scan: no SCAN_DONE (timeout)\n");
++		sta_scan_done_locked();
++	}
++	if (sj.state == 3 && sj.rsn && !sj.link && sj.deadline && now > sj.deadline) {
++		sta_fail(sj.sentMsg2 && sj.wpa.state == 1 ? 21 : 22, sj.sentMsg2 ? "no message 3 (wrong password?)" :
++		    "no EAPOL from the AP", out, len, &o);
++	}
++	if (sj.state == 0 && (sj.staRec || sj.chHeld)) {
++		sta_teardown();
++	}
++	*baNext = ba_check(now);
++	if (got || sent) {
++		vi.last = now;
++		vi.tx += sent;
++	}
++	if (!vt.irq && vi.mode) {
++		irq_off();
++	}
++	irq_on();
++	irq_rearm();
++	*po = o;
++	return wl.scanBusy || (sj.state != 0 && !sj.link) || vs.txn;
++}
++
++static void
++vw_worker(__unused void *arg, __unused wait_result_t wr)
++{
++	static char log[2048];
++	bool timerWake = false;
++	vt_load();
++	for (;;) {
++		size_t o = 0;
++		uint64_t baNext = 0;
++		log[0] = 0;
++		lck_mtx_lock(&vw_mtx);
++		bool busy = sta_step(log, sizeof(log), &o, timerWake, &baNext);
++		bool up = wl.init;
++		vw_unlock();
++		if (log[0]) {
++			printf("VIVA WIFI: %s", log);
++		}
++		uint64_t now = mach_absolute_time(), deadline = 0, leeway = 0, t;
++		if (busy) {
++			deadline = now + ms_abs(1);
++		} else if (up) {
++			if (vi.mode) {
++				deadline = now + ms_abs(IRQ_SAFETY_MS);
++				leeway = ms_abs(IRQ_SAFETY_MS / 4);
++			} else if (now - vi.last < ms_abs(HOT_MS)) {
++				nanoseconds_to_absolutetime((uint64_t)vt.pollus * NSEC_PER_USEC, &t);
++				deadline = now + t;
++			} else {
++				deadline = now + ms_abs(vt.idlems);
++				leeway = ms_abs(vt.idlems) / 4;
++			}
++			if (baNext != 0 && baNext < deadline) {
++				deadline = MAX(baNext, now + 1);
++				leeway = 0;
++			}
++		}
++		wait_result_t w;
++		lck_mtx_lock(&vs_mtx);
++		if (deadline != 0) {
++			(void)assert_wait_deadline_with_leeway((event_t)&vw_chan, THREAD_UNINT,
++			    leeway ? TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL, deadline, leeway);
++		} else {
++			(void)assert_wait((event_t)&vw_chan, THREAD_UNINT);
++		}
++		if (vs.req != 0 || vs.txn != 0 || vi.pending) {
++			lck_mtx_unlock(&vs_mtx);
++			(void)clear_wait(current_thread(), THREAD_AWAKENED);
++			w = THREAD_AWAKENED;
++		} else {
++			lck_mtx_unlock(&vs_mtx);
++			w = thread_block(THREAD_CONTINUE_NULL);
++		}
++		timerWake = w == THREAD_TIMED_OUT;
++		if (vi.pending) {
++			vi.pending = false;
++			vi.wIrq++;
++		} else if (timerWake) {
++			vi.wTimer++;
++		} else {
++			vi.wKick++;
++		}
++	}
++}
++
++static void
++vw_kick_locked(uint32_t req)
++{
++	vs.req |= req;
++	if (!vs.worker) {
++		thread_t th;
++		if (kernel_thread_start(vw_worker, NULL, &th) == KERN_SUCCESS) {
++			vs.worker = true;
++			thread_deallocate(th);
++		}
++	}
++	wakeup(&vw_chan);
++}
++
++int
++viva_wifi_set_power(bool on)
++{
++	lck_mtx_lock(&vs_mtx);
++	vs.want = on;
++	vw_kick_locked(REQ_POWER | REQ_POWER_EVENT);
++	lck_mtx_unlock(&vs_mtx);
++	return 0;
++}
++
++int
++viva_wifi_scan(const struct vwl_scan *s)
++{
++	lck_mtx_lock(&vs_mtx);
++	if (!vs.want) {
++		lck_mtx_unlock(&vs_mtx);
++		return EPWROFF;
++	}
++	vs.scan = *s;
++	vw_kick_locked(REQ_SCAN | REQ_POWER);
++	lck_mtx_unlock(&vs_mtx);
++	return 0;
++}
++
++int
++viva_wifi_scan_result(uint32_t i, struct vwl_bss *out)
++{
++	int err = ENOENT;
++	lck_mtx_lock(&vs_mtx);
++	if (i < vs.nres) {
++		*out = vs.res[i];
++		err = 0;
++	}
++	lck_mtx_unlock(&vs_mtx);
++	return err;
++}
++
++int
++viva_wifi_current_bss(struct vwl_bss *out)
++{
++	lck_mtx_lock(&vs_mtx);
++	*out = vs.cur;
++	lck_mtx_unlock(&vs_mtx);
++	return 0;
++}
++
++int
++viva_wifi_join(const struct vwl_join *j)
++{
++	lck_mtx_lock(&vs_mtx);
++	if (!vs.want) {
++		lck_mtx_unlock(&vs_mtx);
++		return EPWROFF;
++	}
++	vs.join = *j;
++	vs.st.result = 0;
++	vs.st.state = 2;
++	vw_kick_locked(REQ_JOIN | REQ_POWER);
++	lck_mtx_unlock(&vs_mtx);
++	return 0;
++}
++
++void
++viva_wifi_leave(void)
++{
++	lck_mtx_lock(&vs_mtx);
++	vw_kick_locked(REQ_LEAVE);
++	lck_mtx_unlock(&vs_mtx);
++}
++
++void
++viva_wifi_get_status(struct vwl_status *s)
++{
++	lck_mtx_lock(&vs_mtx);
++	*s = vs.st;
++	s->power = vs.want;
++	lck_mtx_unlock(&vs_mtx);
++}
++
++void
++viva_wifi_output(mbuf_t m)
++{
++	lck_mtx_lock(&vs_mtx);
++	if (vs.txn >= 256) {
++		lck_mtx_unlock(&vs_mtx);
++		mbuf_freem(m);
++		return;
++	}
++	mbuf_setnextpkt(m, NULL);
++	if (vs.txTail) {
++		mbuf_setnextpkt(vs.txTail, m);
++	} else {
++		vs.txHead = m;
++	}
++	vs.txTail = m;
++	vs.txn++;
++	wakeup(&vw_chan);
++	lck_mtx_unlock(&vs_mtx);
++}
++
++static size_t
++wifi_scan(const char *args, char *out, size_t len, size_t o)
++{
++	if (!wl.init) {
++		say("scan: wifi init first (or wifi up)\n");
++		return o;
++	}
++	while (*args == ' ') {
++		args++;
++	}
++	bool only2g = strncmp(args, "2g", 2) == 0;
++	if (only2g) {
++		args += 2;
++		while (*args == ' ') {
++			args++;
++		}
++	}
++	static const uint8_t ch2g[13] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
++	uint32_t frames0 = wl.frames;
++	if (scan_send((const uint8_t *)args, (uint32_t)strlen(args), only2g ? ch2g : NULL, only2g ? 13 : 0, false, out,
++	    len, &o) != 0) {
++		return o;
++	}
++	int r = scan_wait(15000);
++	say("scan: %s (%u beacons/responses received)\n", r == 0 ? "done" : "no SCAN_DONE in 15 s", wl.frames - frames0);
++
++	uint8_t order[WL_MAX_BSS], m = 0;
++	for (uint32_t i = 0; i < wl.nbss; i++) {
++		if (wl.bss[i].seen == wl.scanGen) {
++			order[m++] = (uint8_t)i;
++		}
++	}
++	for (uint32_t i = 1; i < m; i++) {
++		for (uint32_t j = i; j > 0 && wl.bss[order[j]].rssi > wl.bss[order[j - 1]].rssi; j--) {
++			uint8_t t = order[j];
++			order[j] = order[j - 1];
++			order[j - 1] = t;
++		}
++	}
++	say("scan: %u networks\n", m);
++	for (uint32_t i = 0; i < m; i++) {
++		const struct wl_bss *e = &wl.bss[order[i]];
++		say("%4d dBm ch %3u %02x:%02x:%02x:%02x:%02x:%02x %-9s %.*s\n", e->rssi, e->ch, e->bssid[0], e->bssid[1],
++		    e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5], bss_security(e), e->ssid_len, e->ssid);
++	}
++	return o;
++}
++
++static size_t
++wifi_join_link(const char *args, char *out, size_t len, size_t o)
++{
++	if (!wl.init) {
++		say("join: wifi up first\n");
++		return o;
++	}
++	while (*args == ' ') {
++		args++;
++	}
++	struct vwl_join j;
++	bzero(&j, sizeof(j));
++	const char *sp = strchr(args, ' ');
++	size_t sl = sp ? (size_t)(sp - args) : strlen(args);
++	if (sl == 0 || sl > 32) {
++		say("join: usage wifi join SSID [PASSPHRASE] (SSID without spaces)\n");
++		return o;
++	}
++	memcpy(j.ssid, args, sl);
++	j.ssid_len = (uint8_t)sl;
++	if (sp) {
++		const char *pass = sp + 1;
++		size_t pl = strlen(pass);
++		if (pl < 8 || pl > 63) {
++			say("join: the passphrase must be 8..63 characters\n");
++			return o;
++		}
++		viva_wpa_pmk(pass, j.ssid, j.ssid_len, j.pmk);
++		j.has_pmk = 1;
++	}
++	sta_join(&j, out, len, &o);
++	bzero(&j, sizeof(j));
++
++	while (sj.state == 3 && !sj.link) {
++		int kind;
++		(void)rx_next(wcmd_ev, RX_BUF_LEN, 10000, &kind);
++		if (sj.deadline && mach_absolute_time() > sj.deadline) {
++			sta_fail(sj.sentMsg2 ? 21 : 22, sj.sentMsg2 ? "no message 3 (wrong password?)" : "no EAPOL from the AP",
++			    out, len, &o);
++		}
++	}
++	if (sj.link) {
++		say("join: link up (%u EAPOL frames in, %u out); en0 takes it from here\n", sj.eapolRx, sj.eapolTx);
++	}
++	return o;
++}
++
++static size_t
++wifi_sta(char *out, size_t len, size_t o)
++{
++	struct vwl_status s;
++	viva_wifi_get_status(&s);
++	say("sta: radio %s (asked %s), state %u, link %u, result %u, \"%.*s\" ch %u %d dBm, aid %u\n",
++	    wl.init ? "up" : "down", s.power ? "on" : "off", sj.state, sj.link, sj.result, sj.ap.ssid_len, sj.ap.ssid,
++	    sj.ap.ch, sj.rssi, sj.aid);
++	say("sta: data tx %u (drops %u) rx %u (drops %u), EAPOL in %u out %u (wpa state %u, drops %u, mic failures %u), "
++	    "%u events, %u frames, %u data\n", sj.tx, sj.txDrops, sj.rx, sj.rxDrops, sj.eapolRx, sj.eapolTx, sj.wpa.state,
++	    sj.wpa.drops, sj.wpa.mic_fail, wl.events, wl.frames, wl.dataFrames);
++	say("sta: tx ring 0: %u MSDU reports, slots in use 0x%08x, %u reused without report, %u waits for a report, %u ring "
++	    "full, cidx %u didx %u; first report %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", tx0.reports,
++	    tx0.busy, tx0.reused, tx0.full, tx0.ringFull, rd(WF_TX_RING(0) + 8), rd(WF_TX_RING(0) + 12),
++	    tx0.firstReport[0], tx0.firstReport[1], tx0.firstReport[2], tx0.firstReport[3], tx0.firstReport[4],
++	    tx0.firstReport[5], tx0.firstReport[6], tx0.firstReport[7], tx0.firstReport[8], tx0.firstReport[9],
++	    tx0.firstReport[10], tx0.firstReport[11]);
++	say("sta: rx path: %u passes (%u with RX, %u packets, max %u, %u.%u per pass with RX), wakeups irq %u timer %u "
++	    "kick %u; tx %u; interrupt %s (attach %d, %u fired, %u while masked, %u frames found by the timer)\n",
++	    vi.passes, vi.passRx, vi.rx, vi.maxRx, vi.passRx ? vi.rx / vi.passRx : 0,
++	    vi.passRx ? (vi.rx * 10 / vi.passRx) % 10 : 0, vi.wIrq, vi.wTimer, vi.wKick, vi.tx,
++	    vi.mode ? "on" : !vt.irq ? "off (opt)" : vi.gaveUp ? "gave up (polling)" : "off (radio)", vi.err, vi.count,
++	    vi.stray, vi.missed);
++	say("sta: rings: rx0 %u entries (max %u pending, %u resynced, %u segments), rx1 %u (max %u pending, %u resynced); "
++	    "%u rx errors dropped\n", wd.rxN[0], wd.rxMaxPend[0], wd.rxSkipped[0], wd.rxNoLast[0], wd.rxN[1],
++	    wd.rxMaxPend[1], wd.rxSkipped[1], ba.rxErr);
++	say("sta: block ack: rx %u tx %u reorder %u (%u ms); ADDBA %u DELBA %u bubbles %u; in order %u, held %u, released "
++	    "%u, dups %u, behind %u, lost SNs %u, timeouts %u, outside a session %u; TIDs:", vt.rxba, vt.txba, vt.reorder,
++	    vt.reorderms, ba.adds, ba.dels, ba.bubbles, ba.direct, ba.held, ba.released, ba.dups, ba.old, ba.lost,
++	    ba.timeouts, ba.plain);
++	for (unsigned i = 0; i < BA_TIDS; i++) {
++		if (ba.t[i].on) {
++			say(" %u (win %u head %u held %u%s)", i, ba.t[i].win, ba.t[i].head, ba.t[i].held, ba.t[i].wait ? " wait" : "");
++		}
++	}
++	say("\n");
++	if (o < len) {
++		o += viva_wlan_stats(out + o, len - o);
++	}
++	return o;
++}
++
++static size_t
++wifi_opt(const char *args, char *out, size_t len, size_t o)
++{
++	vt_load();
++	while (*args == ' ') {
++		args++;
++	}
++	for (unsigned k = 0; *args && k < sizeof(vt_names) / sizeof(vt_names[0]); k++) {
++		size_t nl = strlen(vt_names[k].name);
++		if (strncmp(args, vt_names[k].name, nl) != 0 || (args[nl] != ' ' && args[nl] != 0)) {
++			continue;
++		}
++		const char *v = args + nl;
++		while (*v == ' ') {
++			v++;
++		}
++		if (*v < '0' || *v > '9') {
++			say("opt: %s needs a number\n", vt_names[k].name);
++			return o;
++		}
++		uint32_t n = 0;
++		while (*v >= '0' && *v <= '9') {
++			n = n * 10 + (uint32_t)(*v++ - '0');
++		}
++		*vt_names[k].v = MIN(MAX(n, vt_names[k].min), vt_names[k].max);
++		if (vt_names[k].v == &vt.irq) {
++			vi.gaveUp = false;
++			vi.missed = 0;
++		}
++		if (!vt.reorder) {
++			for (unsigned i = 0; i < BA_TIDS; i++) {
++				ba_flush(&ba.t[i]);
++			}
++		}
++		break;
++	}
++	say("opt: rxba %u txba %u (next join), reorder %u reorderms %u, irq %u pollus %u idlems %u, batch %u, rxn %u (next "
++	    "wifi fw; now %u)\n", vt.rxba, vt.txba, vt.reorder, vt.reorderms, vt.irq, vt.pollus, vt.idlems, vt.batch, vt.rxn,
++	    wd.rxN[0]);
++	return o;
++}
++
++void
++viva_wifi_link(const char *args, char *out, size_t len)
++{
++	size_t o = 0;
++	if (len == 0) {
++		return;
++	}
++	out[0] = 0;
++	while (*args == ' ') {
++		args++;
++	}
++	lck_mtx_lock(&vw_mtx);
++	if (strncmp(args, "on", 2) == 0) {
++		printf("VIVA WIFI: power on\n");
++		o = wifi_on(out, len, o);
++	} else if (strncmp(args, "wmt", 3) == 0) {
++		printf("VIVA WIFI: WMT over STP/BTIF\n");
++		o = wifi_wmt(out, len, o);
++	} else if (strncmp(args, "init", 4) == 0) {
++		printf("VIVA WIFI: station init\n");
++		o = wifi_init(out, len, o);
++	} else if (strncmp(args, "up", 2) == 0) {
++		printf("VIVA WIFI: up (on, wmt, fw, init)\n");
++		o = wifi_up(out, len, o);
++		say("up: radio %s\n", wl.init ? "UP" : "NOT up");
++	} else if (strncmp(args, "scan", 4) == 0) {
++		o = wifi_scan(args + 4, out, len, o);
++	} else if (strncmp(args, "join", 4) == 0) {
++		printf("VIVA WIFI: join (link)\n");
++		o = wifi_join_link(args + 4, out, len, o);
++	} else if (strncmp(args, "leave", 5) == 0) {
++		sta_leave(out, len, &o);
++	} else if (strncmp(args, "sta", 3) == 0) {
++		o = wifi_sta(out, len, o);
++	} else if (strncmp(args, "opt", 3) == 0) {
++		o = wifi_opt(args + 3, out, len, o);
++	} else if (strncmp(args, "ring", 4) == 0 && wd.uva != NULL) {
++		for (uint32_t r = 0; r < 2; r++) {
++			uint32_t done = 0;
++			for (uint32_t i = 0; i < wd.rxN[r]; i++) {
++				done += (desc(wd.rxDesc[r], i)[1] & DESC_DMADONE) ? 1 : 0;
++			}
++			say("rx%u: %u entries, %u done, hw cidx %u didx %u, driver next %u, %u taken, %u skipped (last skipped d1 "
++			    "0x%08x); d1 from the driver's:", r, wd.rxN[r], done, rd(WF_RX_RING(r) + 8), rd(WF_RX_RING(r) + 12),
++			    wd.rxIdx[r], wd.rxGot[r], wd.rxSkipped[r], wd.rxSkipD1[r]);
++			for (uint32_t i = 0; i < MIN(wd.rxN[r], 16u); i++) {
++				say(" %08x", desc(wd.rxDesc[r], (wd.rxIdx[r] + i) % wd.rxN[r])[1]);
++			}
++			say("\n");
++		}
++		say("tx0: hw cidx %u didx %u, driver next %u; tx15: cidx %u didx %u; GLO_CFG 0x%08x INT_STA 0x%08x\n",
++		    rd(WF_TX_RING(0) + 8), rd(WF_TX_RING(0) + 12), wd.txIdx[0], rd(WF_TX_RING(15) + 8), rd(WF_TX_RING(15) + 12),
++		    rd(WF_GLO_CFG), rd(WF_INT_STA));
++	} else if (strncmp(args, "cap", 3) == 0) {
++		o = wifi_cap(out, len, o);
++	} else if (strncmp(args, "fw", 2) == 0) {
++		printf("VIVA WIFI: firmware download\n");
++		o = wifi_fw(out, len, o);
++	} else if (strncmp(args, "off", 3) == 0) {
++		sta_leave(out, len, &o);
++		o = wifi_off(out, len, o);
++	} else if (strncmp(args, "detect", 6) == 0) {
++		if (vw.on) {
++			say("detect: CONN is on (wifi off first)\n");
++		} else {
++			printf("VIVA WIFI: a-die detection\n");
++			o = wifi_detect(out, len, o);
++		}
++	} else {
++		o = wifi_status(out, len, o);
++	}
++	bool up = wl.init;
++	vw_unlock();
++	if (up) {
++		lck_mtx_lock(&vs_mtx);
++		vw_kick_locked(0);
++		lck_mtx_unlock(&vs_mtx);
++	}
++	printf("%s", out);
++	(void)o;
++}
++#endif
+diff --git a/bsd/dev/viva_wlan.c b/bsd/dev/viva_wlan.c
+new file mode 100644
+index 0000000..f9c1bb7
+--- /dev/null
++++ b/bsd/dev/viva_wlan.c
+@@ -0,0 +1,763 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/sockio.h>
++#include <sys/kern_event.h>
++#include <sys/kpi_mbuf.h>
++#include <kern/locks.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/ether_if_module.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <net/if_media.h>
++#include <net/bpf.h>
++#include <net/dlil.h>
++
++#include "viva_wpa.h"
++#include "viva_wlan.h"
++
++struct apple80211req {
++	char     req_if_name[IFNAMSIZ];
++	int32_t  req_type;
++	int32_t  req_val;
++	uint32_t req_len;
++	uint32_t req_pad;
++	uint64_t req_data;
++};
++_Static_assert(sizeof(struct apple80211req) == 40, "apple80211req");
++
++#define SIOCSA80211             _IOW('i', 200, struct apple80211req)
++#define SIOCGA80211             _IOWR('i', 201, struct apple80211req)
++
++#define IOC_SSID                1
++#define IOC_AUTH_TYPE           2
++#define IOC_CHANNEL             4
++#define IOC_POWERSAVE           5
++#define IOC_PROTMODE            6
++#define IOC_TXPOWER             7
++#define IOC_RATE                8
++#define IOC_BSSID               9
++#define IOC_SCAN_REQ            10
++#define IOC_SCAN_RESULT         11
++#define IOC_CARD_CAPABILITIES   12
++#define IOC_STATE               13
++#define IOC_PHY_MODE            14
++#define IOC_OP_MODE             15
++#define IOC_RSSI                16
++#define IOC_NOISE               17
++#define IOC_INT_MIT             18
++#define IOC_POWER               19
++#define IOC_ASSOCIATE           20
++#define IOC_ASSOCIATE_RESULT    21
++#define IOC_DISASSOCIATE        22
++#define IOC_SUPPORTED_CHANNELS  27
++#define IOC_LOCALE              28
++#define IOC_DEAUTH              29
++#define IOC_DRIVER_VERSION      43
++#define IOC_HARDWARE_VERSION    44
++#define IOC_BACKGROUND_SCAN     47
++#define IOC_ASSOCIATION_STATUS  50
++#define IOC_COUNTRY_CODE        51
++#define IOC_MCS                 57
++#define IOC_CURRENT_NETWORK     103
++#define IOC_RSSI_BOUNDS         106
++#define IOC_CHANNELS_INFO       207
++#define IOC_HW_SUPPORTED_CHANNELS 254
++#define IOC_ABORT_SCAN          382
++
++#define M_POWER_CHANGED         1
++#define M_SSID_CHANGED          2
++#define M_BSSID_CHANGED         3
++#define M_LINK_CHANGED          4
++#define M_ASSOC_DONE            9
++#define M_SCAN_DONE             10
++
++#define CH_20MHZ                0x2
++#define CH_2GHZ                 0x8
++#define CH_5GHZ                 0x10
++#define CH_ACTIVE               0x80
++#define CH_DFS                  0x100
++
++#define SCAN_DATA_SIZE          5456
++#define SCAN_RESULT_SIZE        1164
++#define ASSOC_DATA_SIZE         592
++#define SUP_CHANNELS_SIZE       4824
++#define CHANNELS_INFO_SIZE      10016
++
++static LCK_GRP_DECLARE(wn_lck_grp, "viva_wlan");
++static LCK_MTX_DECLARE(wn_mtx, &wn_lck_grp);
++
++static struct {
++	ifnet_t     ifp;
++	uint32_t    scanIdx;
++	bool        link;
++	uint8_t     logged[64];
++	uint32_t    gets, sets, unknown;
++} wn;
++
++static void
++wn_event(uint32_t code, const void *payload, uint32_t plen)
++{
++	struct kev_msg ev;
++	char name[IFNAMSIZ];
++
++	bzero(&ev, sizeof(ev));
++	bzero(name, sizeof(name));
++	strlcpy(name, "en0", sizeof(name));
++	ev.vendor_code = KEV_VENDOR_APPLE;
++	ev.kev_class = KEV_IEEE80211_CLASS;
++	ev.kev_subclass = 1;
++	ev.event_code = code;
++	ev.dv[0].data_length = IFNAMSIZ;
++	ev.dv[0].data_ptr = name;
++	if (plen) {
++		ev.dv[1].data_length = plen;
++		ev.dv[1].data_ptr = (void *)(uintptr_t)payload;
++	}
++	(void)kev_post_msg(&ev);
++}
++
++static void
++wn_log_once(bool set, int32_t type, uint32_t len)
++{
++	wn.unknown++;
++	if (type >= 0 && type < 512) {
++		uint8_t bit = (uint8_t)(1u << (type & 7));
++		if (wn.logged[type >> 3] & bit) {
++			return;
++		}
++		wn.logged[type >> 3] |= bit;
++	}
++	printf("VIVA WLAN: %s type %d len %u not supported\n", set ? "SET" : "GET", type, len);
++}
++
++static errno_t
++wn_output(ifnet_t ifp, mbuf_t m)
++{
++	bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
++	if (!wn.link) {
++		mbuf_freem(m);
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++		return 0;
++	}
++	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
++	viva_wifi_output(m);
++	return 0;
++}
++
++void
++viva_wlan_input(mbuf_t m)
++{
++	ifnet_t ifp = wn.ifp;
++	if (ifp == NULL || mbuf_pkthdr_len(m) < ETHER_HDR_LEN || mbuf_len(m) < ETHER_HDR_LEN) {
++		mbuf_freem(m);
++		return;
++	}
++	struct ifnet_stat_increment_param stats = {};
++	stats.packets_in = 1;
++	stats.bytes_in = mbuf_pkthdr_len(m);
++	mbuf_pkthdr_setrcvif(m, ifp);
++	bpf_tap_in(ifp, DLT_EN10MB, m, NULL, 0);
++	void *frame_header = mbuf_data(m);
++	mbuf_pkthdr_setheader(m, frame_header);
++	mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++	(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++	ifnet_input(ifp, m, &stats);
++}
++
++void
++viva_wlan_input_list(mbuf_t m)
++{
++	ifnet_t ifp = wn.ifp;
++	mbuf_t head = NULL, tail = NULL;
++	struct ifnet_stat_increment_param stats = {};
++	while (m != NULL) {
++		mbuf_t next = mbuf_nextpkt(m);
++		mbuf_setnextpkt(m, NULL);
++		if (ifp == NULL || mbuf_pkthdr_len(m) < ETHER_HDR_LEN || mbuf_len(m) < ETHER_HDR_LEN) {
++			mbuf_freem(m);
++			m = next;
++			continue;
++		}
++		stats.packets_in++;
++		stats.bytes_in += (uint32_t)mbuf_pkthdr_len(m);
++		mbuf_pkthdr_setrcvif(m, ifp);
++		bpf_tap_in(ifp, DLT_EN10MB, m, NULL, 0);
++		void *frame_header = mbuf_data(m);
++		mbuf_pkthdr_setheader(m, frame_header);
++		mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++		(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++		if (tail != NULL) {
++			mbuf_setnextpkt(tail, m);
++		} else {
++			head = m;
++		}
++		tail = m;
++		m = next;
++	}
++	if (head != NULL) {
++		ifnet_input(ifp, head, &stats);
++	}
++}
++
++void
++viva_wlan_power(bool on)
++{
++	(void)on;
++	wn_event(M_POWER_CHANGED, NULL, 0);
++}
++
++void
++viva_wlan_scan_done(int status)
++{
++	lck_mtx_lock(&wn_mtx);
++	wn.scanIdx = 0;
++	lck_mtx_unlock(&wn_mtx);
++	(void)status;
++	wn_event(M_SCAN_DONE, NULL, 0);
++}
++
++static void
++wn_link_event(bool up, uint32_t reason)
++{
++	struct vwl_status s;
++	uint8_t d[32];
++	viva_wifi_get_status(&s);
++	bzero(d, sizeof(d));
++	d[0] = up ? 0 : 1;
++	int32_t rssi = s.rssi;
++	uint16_t snr = (uint16_t)MAX(0, MIN(90, s.rssi + 95)), nf = (uint16_t)-95;
++	memcpy(d + 4, &rssi, 4);
++	memcpy(d + 8, &snr, 2);
++	memcpy(d + 0xa, &nf, 2);
++	if (!up) {
++		d[0x10] = reason != 0;
++		memcpy(d + 0x14, &reason, 4);
++	}
++	wn_event(M_LINK_CHANGED, d, sizeof(d));
++}
++
++void
++viva_wlan_assoc_done(int result)
++{
++	if (result == 1) {
++		wn.link = true;
++		if (wn.ifp != NULL) {
++			dlil_post_msg(wn.ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_ON, NULL, 0, FALSE);
++		}
++		viva_wlan_registry_link(true);
++		wn_event(M_ASSOC_DONE, NULL, 0);
++		wn_event(M_SSID_CHANGED, NULL, 0);
++		wn_event(M_BSSID_CHANGED, NULL, 0);
++		wn_link_event(true, 0);
++	} else {
++		wn_event(M_ASSOC_DONE, NULL, 0);
++	}
++}
++
++void
++viva_wlan_link(bool up, uint32_t reason)
++{
++	if (up || !wn.link) {
++		return;
++	}
++	wn.link = false;
++	if (wn.ifp != NULL) {
++		dlil_post_msg(wn.ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_OFF, NULL, 0, FALSE);
++	}
++	viva_wlan_registry_link(false);
++	wn_link_event(false, reason);
++	wn_event(M_SSID_CHANGED, NULL, 0);
++	wn_event(M_BSSID_CHANGED, NULL, 0);
++}
++
++static const uint8_t wn_ch5[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136,
++	                          140, 144, 149, 153, 157, 161, 165 };
++
++static uint32_t
++wn_nch(void)
++{
++	return 13 + sizeof(wn_ch5);
++}
++
++static uint32_t
++wn_ch(uint32_t i)
++{
++	return i < 13 ? i + 1 : wn_ch5[i - 13];
++}
++
++static uint32_t
++wn_ch_flags(uint32_t ch)
++{
++	if (ch <= 14) {
++		return CH_2GHZ | CH_20MHZ | CH_ACTIVE;
++	}
++	return CH_5GHZ | CH_20MHZ | ((ch >= 52 && ch <= 144) ? CH_DFS : CH_ACTIVE);
++}
++
++static void
++wn_scan_result(uint8_t *r, const struct vwl_bss *b, uint16_t room)
++{
++	static const uint8_t rate_ie[2] = { 1, 50 };
++	bzero(r, SCAN_RESULT_SIZE);
++	uint32_t v = 1, ch = b->ch, fl = wn_ch_flags(b->ch);
++	memcpy(r + 0x00, &v, 4);
++	memcpy(r + 0x04, &v, 4);
++	memcpy(r + 0x08, &ch, 4);
++	memcpy(r + 0x0c, &fl, 4);
++	int16_t noise = -95, rssi = b->rssi, snr = (int16_t)MAX(0, MIN(90, b->rssi + 95));
++	uint16_t one = 1;
++	memcpy(r + 0x10, &one, 2);
++	memcpy(r + 0x12, &noise, 2);
++	memcpy(r + 0x14, &snr, 2);
++	memcpy(r + 0x16, &rssi, 2);
++	memcpy(r + 0x18, &b->bintval, 2);
++	memcpy(r + 0x1a, &b->capinfo, 2);
++	memcpy(r + 0x1c, b->bssid, 6);
++
++	uint32_t n = 0;
++	for (int k = 0; k < 2; k++) {
++		for (uint32_t i = 0; i + 2 <= b->ie_len && i + 2 + b->ie[i + 1] <= b->ie_len; i += 2 + b->ie[i + 1]) {
++			if (b->ie[i] != rate_ie[k]) {
++				continue;
++			}
++			for (uint32_t j = 0; j < b->ie[i + 1] && n < 15; j++) {
++				uint32_t mbps = (b->ie[i + 2 + j] & 0x7f) / 2;
++				if (mbps) {
++					memcpy(r + 0x24 + 4 * n++, &mbps, 4);
++				}
++			}
++		}
++	}
++	r[0x22] = (uint8_t)n;
++	r[0x60] = b->ssid_len;
++	memcpy(r + 0x61, b->ssid, b->ssid_len);
++	memcpy(r + 0x84, &b->age_ms, 4);
++	uint16_t ielen = b->ie_len <= room ? b->ie_len : 0;
++	memcpy(r + 0x8a, &ielen, 2);
++	memcpy(r + 0x8c, b->ie, ielen);
++}
++
++static int
++wn_out(struct apple80211req *req, const void *buf, uint32_t n)
++{
++	if (req->req_data == 0) {
++		return EINVAL;
++	}
++	n = MIN(n, req->req_len);
++	int err = copyout(buf, (user_addr_t)req->req_data, n);
++	req->req_len = n;
++	return err;
++}
++
++static int
++wn_get(struct apple80211req *req)
++{
++	struct vwl_status s;
++	viva_wifi_get_status(&s);
++	bool assoc = s.link;
++	uint8_t b[64];
++	uint32_t *w = (uint32_t *)(void *)b;
++	bzero(b, sizeof(b));
++	wn.gets++;
++
++	switch (req->req_type) {
++	case IOC_SSID:
++		if (!assoc) {
++			return ENXIO;
++		}
++		return wn_out(req, s.ssid, s.ssid_len);
++	case IOC_BSSID:
++		if (!assoc) {
++			return ENXIO;
++		}
++		return wn_out(req, s.bssid, 6);
++	case IOC_AUTH_TYPE:
++		if (!assoc) {
++			return ENXIO;
++		}
++		w[0] = 1;
++		w[1] = 1;
++		w[2] = s.rsn ? 0x8 : 0;
++		return wn_out(req, b, 16);
++	case IOC_CHANNEL:
++		if (!assoc) {
++			return ENXIO;
++		}
++		w[0] = 1;
++		w[1] = 1;
++		w[2] = s.ch;
++		w[3] = wn_ch_flags(s.ch);
++		return wn_out(req, b, 16);
++	case IOC_RSSI:
++	case IOC_NOISE: {
++
++		if (req->req_type == IOC_RSSI && !assoc) {
++			return ENXIO;
++		}
++		int32_t v = req->req_type == IOC_RSSI ? s.rssi : -95;
++		w[0] = 1;
++		w[1] = 1;
++		w[2] = 0;
++		memcpy(b + 12, &v, 4);
++		memcpy(b + 28, &v, 4);
++		memcpy(b + 32, &v, 4);
++		memcpy(b + 48, &v, 4);
++		return wn_out(req, b, 52);
++	}
++	case IOC_RSSI_BOUNDS: {
++
++		int32_t rb[4] = { 1, -95, -20, -85 };
++		return wn_out(req, rb, sizeof(rb));
++	}
++	case IOC_STATE:
++		req->req_val = s.state;
++		req->req_len = 0;
++		return 0;
++	case IOC_OP_MODE:
++		req->req_val = 1;
++		req->req_len = 0;
++		return 0;
++	case IOC_ASSOCIATE_RESULT:
++		req->req_val = s.result;
++		req->req_len = 0;
++		return 0;
++	case IOC_POWER:
++		w[0] = 1;
++		w[1] = 1;
++		w[2] = s.power;
++		return wn_out(req, b, 24);
++	case IOC_CARD_CAPABILITIES: {
++
++		static const uint8_t bits[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		for (unsigned i = 0; i < sizeof(bits); i++) {
++			b[bits[i] >> 3] |= (uint8_t)(1u << (bits[i] & 7));
++		}
++		return wn_out(req, b, 13);
++	}
++	case IOC_DRIVER_VERSION:
++	case IOC_HARDWARE_VERSION: {
++		char v[256];
++		bzero(v, sizeof(v));
++		strlcpy(v, "VivaWLAN: MT6789 CONNSYS (CONNAC1) + MT6631", sizeof(v));
++		return wn_out(req, v, sizeof(v));
++	}
++	case IOC_SUPPORTED_CHANNELS:
++	case IOC_HW_SUPPORTED_CHANNELS: {
++		uint8_t *c = kalloc_data(SUP_CHANNELS_SIZE, Z_WAITOK | Z_ZERO);
++		if (c == NULL) {
++			return ENOMEM;
++		}
++		uint32_t n = 0, v = 1;
++		memcpy(c, &v, 4);
++		for (uint32_t i = 0; i < wn_nch(); i++, n++) {
++			uint32_t ch = wn_ch(i), e[3] = { 1, ch, wn_ch_flags(ch) };
++			memcpy(c + 8 + 12 * n, e, 12);
++		}
++		memcpy(c + 4, &n, 4);
++		int err = wn_out(req, c, SUP_CHANNELS_SIZE);
++		kfree_data(c, SUP_CHANNELS_SIZE);
++		return err;
++	}
++	case IOC_CHANNELS_INFO: {
++
++		uint8_t *c = kalloc_data(CHANNELS_INFO_SIZE, Z_WAITOK | Z_ZERO);
++		if (c == NULL) {
++			return ENOMEM;
++		}
++		uint16_t n = (uint16_t)wn_nch();
++		memcpy(c + 0xc, &n, 2);
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t ch = wn_ch(i), fl = wn_ch_flags(ch);
++			c[0x32e + i] = (uint8_t)ch;
++			c[0x64e + i] = (fl & CH_DFS) ? 1 : 0;
++			c[0x7de + i] = (fl & CH_ACTIVE) ? 0 : 1;
++			memcpy(c + 0x12d0 + 4 * i, &fl, 4);
++		}
++		int err = wn_out(req, c, CHANNELS_INFO_SIZE);
++		kfree_data(c, CHANNELS_INFO_SIZE);
++		return err;
++	}
++	case IOC_SCAN_RESULT:
++	case IOC_CURRENT_NETWORK: {
++		if (req->req_type == IOC_CURRENT_NETWORK && !assoc) {
++			return ENXIO;
++		}
++		struct vwl_bss *bss = kalloc_type(struct vwl_bss, Z_WAITOK | Z_ZERO);
++		uint8_t *r = kalloc_data(SCAN_RESULT_SIZE, Z_WAITOK);
++		int err = ENOMEM;
++		if (bss != NULL && r != NULL) {
++			if (req->req_type == IOC_CURRENT_NETWORK) {
++				err = viva_wifi_current_bss(bss);
++			} else {
++				lck_mtx_lock(&wn_mtx);
++				uint32_t i = wn.scanIdx++;
++				lck_mtx_unlock(&wn_mtx);
++				err = viva_wifi_scan_result(i, bss) == 0 ? 0 : EIO;
++			}
++			if (err == 0) {
++
++				uint16_t room = 1024;
++				if (req->req_data != 0 && req->req_len >= 0x8c) {
++					(void)copyin((user_addr_t)req->req_data + 0x8a, &room, 2);
++				}
++				wn_scan_result(r, bss, MIN(room, (uint16_t)1024));
++				err = wn_out(req, r, SCAN_RESULT_SIZE);
++			}
++		}
++		if (r != NULL) {
++			kfree_data(r, SCAN_RESULT_SIZE);
++		}
++		if (bss != NULL) {
++			kfree_type(struct vwl_bss, bss);
++		}
++		return err;
++	}
++	default:
++		wn_log_once(false, req->req_type, req->req_len);
++		return EOPNOTSUPP;
++	}
++}
++
++static int
++wn_in(const struct apple80211req *req, void *buf, uint32_t n)
++{
++	if (req->req_data == 0 || req->req_len < n) {
++		return EINVAL;
++	}
++	return copyin((user_addr_t)req->req_data, buf, n);
++}
++
++static int
++wn_set_scan(const struct apple80211req *req)
++{
++	if (req->req_len != SCAN_DATA_SIZE) {
++		return EINVAL;
++	}
++	uint8_t *d = kalloc_data(SCAN_DATA_SIZE, Z_WAITOK | Z_ZERO);
++	if (d == NULL) {
++		return ENOMEM;
++	}
++	int err = wn_in(req, d, SCAN_DATA_SIZE);
++	if (err == 0) {
++		struct vwl_scan s;
++		bzero(&s, sizeof(s));
++		uint32_t sl, type, nch;
++		memcpy(&sl, d + 0x10, 4);
++		memcpy(&type, d + 0x34, 4);
++		memcpy(&nch, d + 0x44, 4);
++		if (sl > 0 && sl <= 32) {
++			s.ssid_len = (uint8_t)sl;
++			memcpy(s.ssid, d + 0x14, sl);
++		}
++		s.passive = type == 2;
++		if (nch <= sizeof(s.ch)) {
++			for (uint32_t i = 0; i < nch; i++) {
++				uint32_t ch;
++				memcpy(&ch, d + 0x48 + 12 * i + 4, 4);
++				if (ch > 0 && ch <= 196) {
++					s.ch[s.nch++] = (uint8_t)ch;
++				}
++			}
++		}
++		lck_mtx_lock(&wn_mtx);
++		wn.scanIdx = 0;
++		lck_mtx_unlock(&wn_mtx);
++		err = viva_wifi_scan(&s);
++	}
++	kfree_data(d, SCAN_DATA_SIZE);
++	return err;
++}
++
++static int
++wn_set_assoc(const struct apple80211req *req)
++{
++	uint8_t *d = kalloc_data(ASSOC_DATA_SIZE, Z_WAITOK | Z_ZERO);
++	if (d == NULL) {
++		return ENOMEM;
++	}
++	int err = req->req_len >= 0x88 ? wn_in(req, d, MIN(req->req_len, (uint32_t)ASSOC_DATA_SIZE)) : EINVAL;
++	if (err == 0) {
++		struct vwl_join j;
++		bzero(&j, sizeof(j));
++		uint32_t sl, klen, cipher;
++		memcpy(&sl, d + 0xc, 4);
++		memcpy(&klen, d + 0x3c, 4);
++		memcpy(&cipher, d + 0x40, 4);
++		if (sl == 0 || sl > 32) {
++			err = EINVAL;
++			goto done;
++		}
++		j.ssid_len = (uint8_t)sl;
++		memcpy(j.ssid, d + 0x10, sl);
++		memcpy(j.bssid, d + 0x30, 6);
++		if (klen == 0) {
++			j.has_pmk = 0;
++		} else if (cipher == 10 && klen >= 8 && klen <= 63) {
++			char pass[64];
++			memcpy(pass, d + 0x48, klen);
++			pass[klen] = 0;
++			viva_wpa_pmk(pass, j.ssid, j.ssid_len, j.pmk);
++			bzero(pass, sizeof(pass));
++			j.has_pmk = 1;
++		} else if (cipher == 6 && klen == 32) {
++			memcpy(j.pmk, d + 0x48, 32);
++			j.has_pmk = 1;
++		} else {
++			err = EINVAL;
++			goto done;
++		}
++		printf("VIVA WLAN: ASSOCIATE \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x %s\n", j.ssid_len, j.ssid, j.bssid[0],
++		    j.bssid[1], j.bssid[2], j.bssid[3], j.bssid[4], j.bssid[5], !j.has_pmk ? "open" :
++		    cipher == 10 ? "passphrase" : "PMK");
++		err = viva_wifi_join(&j);
++done:
++		bzero(&j, sizeof(j));
++	}
++	bzero(d, ASSOC_DATA_SIZE);
++	kfree_data(d, ASSOC_DATA_SIZE);
++	return err;
++}
++
++static int
++wn_set(struct apple80211req *req)
++{
++	wn.sets++;
++	switch (req->req_type) {
++	case IOC_POWER: {
++		uint32_t p[6];
++		int err = wn_in(req, p, sizeof(p));
++		if (err != 0) {
++			return err;
++		}
++		bool on = p[2] != 0;
++		printf("VIVA WLAN: SET POWER %s\n", on ? "on" : "off");
++		return viva_wifi_set_power(on);
++	}
++	case IOC_SCAN_REQ:
++		return wn_set_scan(req);
++	case IOC_ASSOCIATE:
++		return wn_set_assoc(req);
++	case IOC_DISASSOCIATE:
++		printf("VIVA WLAN: DISASSOCIATE\n");
++		viva_wifi_leave();
++		return 0;
++	default:
++		wn_log_once(true, req->req_type, req->req_len);
++		return EOPNOTSUPP;
++	}
++}
++
++static errno_t
++wn_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCGA80211:
++		return wn_get((struct apple80211req *)data);
++	case SIOCSA80211:
++		return wn_set((struct apple80211req *)data);
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		struct ifmediareq *ifmr = (struct ifmediareq *)data;
++		user_addr_t list = (cmd == SIOCGIFMEDIA64) ? ((struct ifmediareq64 *)ifmr)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)ifmr)->ifmu_ulist);
++		int media = IFM_IEEE80211 | IFM_AUTO;
++		ifmr->ifm_current = media;
++		ifmr->ifm_active = media;
++		ifmr->ifm_mask = 0;
++		ifmr->ifm_status = IFM_AVALID | (wn.link ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
++			ifmr->ifm_count = 1;
++			return copyout(&media, list, sizeof(media));
++		}
++		ifmr->ifm_count = 1;
++		return 0;
++	}
++	case SIOCSIFADDR:
++	case SIOCAIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		return 0;
++	case SIOCSIFFLAGS:
++		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++		return 0;
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static void
++wn_detach(ifnet_t ifp __unused)
++{
++}
++
++void
++viva_wlan_attach(void)
++{
++	struct ifnet_init_eparams init;
++	uint8_t mac[6];
++
++	if (wn.ifp != NULL) {
++		return;
++	}
++	viva_wifi_mac(mac);
++
++	bzero(&init, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	init.uniqueid = "viva-wlan";
++	init.uniqueid_len = sizeof("viva-wlan") - 1;
++	init.name = "en";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.subfamily = IFNET_SUBFAMILY_WIFI;
++	init.type = IFT_ETHER;
++	init.output = wn_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = wn_ioctl;
++	init.detach = wn_detach;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++	if (ifnet_allocate_extended(&init, &wn.ifp) != 0) {
++		printf("VIVA WLAN: ifnet_allocate failed\n");
++		wn.ifp = NULL;
++		return;
++	}
++	ifnet_set_addrlen(wn.ifp, ETHER_ADDR_LEN);
++	ifnet_set_hdrlen(wn.ifp, sizeof(struct ether_header));
++	ifnet_set_mtu(wn.ifp, ETHERMTU);
++	ifnet_set_baudrate(wn.ifp, 150000000);
++	ifnet_set_flags(wn.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	if (ifnet_attach(wn.ifp, NULL) != 0) {
++		printf("VIVA WLAN: ifnet_attach failed\n");
++		ifnet_release(wn.ifp);
++		wn.ifp = NULL;
++		return;
++	}
++	ifnet_set_lladdr(wn.ifp, mac, ETHER_ADDR_LEN);
++	bpfattach(wn.ifp, DLT_EN10MB, ETHER_HDR_LEN);
++	printf("VIVA WLAN: en0 %02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++}
++
++size_t
++viva_wlan_stats(char *out, size_t len)
++{
++	size_t o = 0;
++	if (len) {
++		o = (size_t)snprintf(out, len, "wlan: en0 %s, link %u, %u GETs, %u SETs, %u unsupported\n",
++		    wn.ifp ? "attached" : "MISSING", wn.link, wn.gets, wn.sets, wn.unknown);
++	}
++	return MIN(o, len);
++}
++#endif
+diff --git a/bsd/dev/viva_wlan.h b/bsd/dev/viva_wlan.h
+new file mode 100644
+index 0000000..4ef3f60
+--- /dev/null
++++ b/bsd/dev/viva_wlan.h
+@@ -0,0 +1,67 @@
++#ifndef _VIVA_WLAN_H_
++#define _VIVA_WLAN_H_
++
++#include <sys/kpi_mbuf.h>
++
++#define VWL_IE_MAX      512
++
++struct vwl_bss {
++	uint8_t  bssid[6], ssid[32], ssid_len, ch;
++	int8_t   rssi;
++	uint8_t  rsvd;
++	uint16_t capinfo, bintval;
++	uint16_t ie_len;
++	uint8_t  ie[VWL_IE_MAX];
++	uint32_t age_ms;
++};
++
++struct vwl_scan {
++	uint8_t  ssid[32], ssid_len;
++	uint8_t  passive;
++	uint8_t  nch;
++	uint8_t  ch[64];
++};
++
++struct vwl_join {
++	uint8_t  ssid[32], ssid_len;
++	uint8_t  bssid[6];
++	uint8_t  has_pmk;
++	uint8_t  pmk[32];
++	uint8_t  rsnie[64], rsnie_len;
++};
++
++struct vwl_status {
++	uint8_t  power;
++	uint8_t  state;
++	uint8_t  link;
++	uint8_t  result;
++	uint8_t  ssid[32], ssid_len, ch;
++	uint8_t  bssid[6], mac[6];
++	uint8_t  rsn;
++	int8_t   rssi;
++	uint16_t rate;
++	uint32_t txFrames, rxFrames, txDrops;
++};
++
++int  viva_wifi_set_power(bool on);
++int  viva_wifi_scan(const struct vwl_scan *s);
++int  viva_wifi_scan_result(uint32_t i, struct vwl_bss *out);
++int  viva_wifi_current_bss(struct vwl_bss *out);
++int  viva_wifi_join(const struct vwl_join *j);
++void viva_wifi_leave(void);
++void viva_wifi_get_status(struct vwl_status *s);
++void viva_wifi_output(mbuf_t m);
++void viva_wifi_mac(uint8_t mac[6]);
++
++void viva_wlan_attach(void);
++void viva_wlan_scan_done(int status);
++void viva_wlan_assoc_done(int result);
++void viva_wlan_link(bool up, uint32_t reason);
++void viva_wlan_power(bool on);
++void viva_wlan_input(mbuf_t m);
++void viva_wlan_input_list(mbuf_t m);
++size_t viva_wlan_stats(char *out, size_t len);
++
++void viva_wlan_registry_link(bool up);
++
++#endif
+diff --git a/bsd/dev/viva_wpa.c b/bsd/dev/viva_wpa.c
+new file mode 100644
+index 0000000..380d1d4
+--- /dev/null
++++ b/bsd/dev/viva_wpa.c
+@@ -0,0 +1,333 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/random.h>
++#include <libkern/crypto/sha1.h>
++#include <libkern/crypto/aes.h>
++
++#include "viva_wpa.h"
++
++#define KI_VER_MASK     0x0007
++#define KI_PAIRWISE     0x0008
++#define KI_INSTALL      0x0040
++#define KI_ACK          0x0080
++#define KI_MIC          0x0100
++#define KI_SECURE       0x0200
++#define KI_ERROR        0x0400
++#define KI_REQUEST      0x0800
++#define KI_ENCDATA      0x1000
++
++#define EK_DESC         4
++#define EK_INFO         5
++#define EK_KEYLEN       7
++#define EK_REPLAY       9
++#define EK_NONCE        17
++#define EK_IV           49
++#define EK_RSC          65
++#define EK_MIC          81
++#define EK_DATALEN      97
++#define EK_DATA         99
++
++static void
++hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *const *parts, const size_t *lens, int n, uint8_t out[20])
++{
++	uint8_t k[64], pad[64], inner[20];
++	SHA1_CTX c;
++
++	bzero(k, sizeof(k));
++	if (klen > 64) {
++		SHA1Init(&c);
++		SHA1Update(&c, key, klen);
++		SHA1Final(k, &c);
++	} else {
++		memcpy(k, key, klen);
++	}
++	for (int i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x36;
++	}
++	SHA1Init(&c);
++	SHA1Update(&c, pad, 64);
++	for (int i = 0; i < n; i++) {
++		SHA1Update(&c, parts[i], lens[i]);
++	}
++	SHA1Final(inner, &c);
++	for (int i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x5c;
++	}
++	SHA1Init(&c);
++	SHA1Update(&c, pad, 64);
++	SHA1Update(&c, inner, 20);
++	SHA1Final(out, &c);
++	bzero(k, sizeof(k));
++	bzero(pad, sizeof(pad));
++}
++
++void
++viva_wpa_pmk(const char *pass, const uint8_t *ssid, size_t ssid_len, uint8_t pmk[32])
++{
++	size_t plen = strlen(pass);
++	for (uint32_t block = 1; block <= 2; block++) {
++		uint8_t cnt[4] = { 0, 0, 0, (uint8_t)block }, u[20], t[20];
++		const uint8_t *p1[2] = { ssid, cnt };
++		size_t l1[2] = { ssid_len, 4 };
++		hmac_sha1((const uint8_t *)pass, plen, p1, l1, 2, u);
++		memcpy(t, u, 20);
++		for (int i = 1; i < 4096; i++) {
++			const uint8_t *p[1] = { u };
++			size_t l[1] = { 20 };
++			hmac_sha1((const uint8_t *)pass, plen, p, l, 1, u);
++			for (int j = 0; j < 20; j++) {
++				t[j] ^= u[j];
++			}
++		}
++		memcpy(pmk + (block - 1) * 20, t, block == 1 ? 20 : 12);
++	}
++}
++
++static void
++prf_sha1(const uint8_t *key, size_t klen, const char *label, const uint8_t *data, size_t dlen, uint8_t *out, size_t olen)
++{
++	uint8_t zero = 0, h[20];
++	for (uint8_t i = 0; olen > 0; i++) {
++		const uint8_t *p[4] = { (const uint8_t *)label, &zero, data, &i };
++		size_t l[4] = { strlen(label), 1, dlen, 1 };
++		hmac_sha1(key, klen, p, l, 4, h);
++		size_t n = MIN(olen, (size_t)20);
++		memcpy(out, h, n);
++		out += n;
++		olen -= n;
++	}
++}
++
++static int
++aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t n, uint8_t *out)
++{
++	aes_decrypt_ctx ctx[1];
++	uint8_t a[8], b[16], iv[16];
++
++	if (n < 2 || n > 64) {
++		return -1;
++	}
++	bzero(iv, sizeof(iv));
++	aes_decrypt_key128(kek, ctx);
++	memcpy(a, in, 8);
++	memcpy(out, in + 8, n * 8);
++	for (int j = 5; j >= 0; j--) {
++		for (size_t i = n; i >= 1; i--) {
++			uint64_t t = (uint64_t)n * (uint64_t)j + i;
++			for (int k = 0; k < 8; k++) {
++				a[7 - k] ^= (uint8_t)(t >> (8 * k));
++			}
++			memcpy(b, a, 8);
++			memcpy(b + 8, out + (i - 1) * 8, 8);
++			aes_decrypt_cbc(b, iv, 1, b, ctx);
++			memcpy(a, b, 8);
++			memcpy(out + (i - 1) * 8, b + 8, 8);
++		}
++	}
++	bzero(ctx, sizeof(ctx));
++	for (int k = 0; k < 8; k++) {
++		if (a[k] != 0xa6) {
++			return -1;
++		}
++	}
++	return 0;
++}
++
++static uint16_t
++be16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] << 8 | p[1]);
++}
++
++static void
++mic(const uint8_t kck[16], uint8_t *frame, size_t len, uint8_t out[16])
++{
++	uint8_t saved[16], h[20];
++	memcpy(saved, frame + EK_MIC, 16);
++	bzero(frame + EK_MIC, 16);
++	const uint8_t *p[1] = { frame };
++	size_t l[1] = { len };
++	hmac_sha1(kck, 16, p, l, 1, h);
++	memcpy(frame + EK_MIC, saved, 16);
++	memcpy(out, h, 16);
++}
++
++static int
++cmp6(const uint8_t *a, const uint8_t *b, size_t n)
++{
++	return memcmp(a, b, n);
++}
++
++static void
++derive_ptk(struct viva_wpa *w)
++{
++	uint8_t data[6 + 6 + 32 + 32];
++	const uint8_t *lo = cmp6(w->aa, w->spa, 6) < 0 ? w->aa : w->spa, *hi = lo == w->aa ? w->spa : w->aa;
++	memcpy(data, lo, 6);
++	memcpy(data + 6, hi, 6);
++	const uint8_t *nlo = memcmp(w->anonce, w->snonce, 32) < 0 ? w->anonce : w->snonce;
++	const uint8_t *nhi = nlo == w->anonce ? w->snonce : w->anonce;
++	memcpy(data + 12, nlo, 32);
++	memcpy(data + 44, nhi, 32);
++	prf_sha1(w->pmk, 32, "Pairwise key expansion", data, sizeof(data), w->ptk, 48);
++	bzero(data, sizeof(data));
++}
++
++static void
++build(struct viva_wpa *w, uint16_t info, const uint8_t *replay, const uint8_t *nonce, const uint8_t *kd, size_t kdlen)
++{
++	uint8_t *f = w->out;
++	size_t body = EK_DATA - 4 + kdlen;
++	bzero(f, EK_DATA + kdlen);
++	f[0] = 1;
++	f[1] = 3;
++	f[2] = (uint8_t)(body >> 8);
++	f[3] = (uint8_t)body;
++	f[EK_DESC] = 2;
++	f[EK_INFO] = (uint8_t)(info >> 8);
++	f[EK_INFO + 1] = (uint8_t)info;
++	memcpy(f + EK_REPLAY, replay, 8);
++	if (nonce) {
++		memcpy(f + EK_NONCE, nonce, 32);
++	}
++	f[EK_DATALEN] = (uint8_t)(kdlen >> 8);
++	f[EK_DATALEN + 1] = (uint8_t)kdlen;
++	if (kdlen) {
++		memcpy(f + EK_DATA, kd, kdlen);
++	}
++	w->out_len = EK_DATA + kdlen;
++	mic(w->ptk, f, w->out_len, f + EK_MIC);
++}
++
++static int
++find_gtk(struct viva_wpa *w, const uint8_t *kd, size_t len)
++{
++	for (size_t i = 0; i + 2 <= len;) {
++		uint8_t id = kd[i], l = kd[i + 1];
++		if (id == 0xdd && l == 0 && i + 2 == len) {
++			break;
++		}
++		if (i + 2 + l > len) {
++			break;
++		}
++		if (id == 0xdd && l >= 6 + 16 && kd[i + 2] == 0x00 && kd[i + 3] == 0x0f && kd[i + 4] == 0xac &&
++		    kd[i + 5] == 1) {
++			size_t glen = l - 6;
++			if (glen > sizeof(w->gtk)) {
++				return -1;
++			}
++			w->gtk_idx = kd[i + 6] & 3;
++			w->gtk_len = (uint8_t)glen;
++			memcpy(w->gtk, kd + i + 8, glen);
++			return 0;
++		}
++		i += 2 + l;
++	}
++	return -1;
++}
++
++void
++viva_wpa_start(struct viva_wpa *w, const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6],
++    const uint8_t *rsnie, size_t rsnie_len)
++{
++	bzero(w, sizeof(*w));
++	memcpy(w->pmk, pmk, 32);
++	memcpy(w->aa, aa, 6);
++	memcpy(w->spa, spa, 6);
++	if (rsnie_len > sizeof(w->rsnie)) {
++		rsnie_len = sizeof(w->rsnie);
++	}
++	memcpy(w->rsnie, rsnie, rsnie_len);
++	w->rsnie_len = (uint8_t)rsnie_len;
++}
++
++int
++viva_wpa_rx(struct viva_wpa *w, const uint8_t *frame, size_t len)
++{
++	uint8_t f[512], m[16], kd[256];
++	int act = 0;
++
++	if (len < EK_DATA || len > sizeof(f) || frame[1] != 3 || (frame[EK_DESC] != 2 && frame[EK_DESC] != 254)) {
++		w->drops++;
++		return 0;
++	}
++	memcpy(f, frame, len);
++	uint16_t info = be16(f + EK_INFO), kdlen = be16(f + EK_DATALEN);
++	size_t eapol_len = 4u + (size_t)be16(f + 2);
++	if ((info & KI_VER_MASK) != 2 || !(info & KI_ACK) || eapol_len < EK_DATA || eapol_len > len ||
++	    EK_DATA + (size_t)kdlen > eapol_len) {
++		w->drops++;
++		return 0;
++	}
++
++	if (w->replay_ok && memcmp(f + EK_REPLAY, w->replay, 8) <= 0) {
++		w->drops++;
++		return 0;
++	}
++	if (info & KI_MIC) {
++		if (!w->have_ptk) {
++			w->drops++;
++			return 0;
++		}
++		mic(w->ptk, f, eapol_len, m);
++		if (memcmp(m, f + EK_MIC, 16) != 0) {
++			w->mic_fail++;
++			return 0;
++		}
++	}
++	size_t kdl = kdlen;
++	const uint8_t *kdp = f + EK_DATA;
++	if ((info & KI_ENCDATA) && kdlen) {
++		if (!(info & KI_MIC) || kdlen % 8 || kdlen < 24 || kdlen - 8 > sizeof(kd) ||
++		    aes_unwrap(w->ptk + 16, f + EK_DATA, kdlen / 8 - 1, kd) != 0) {
++			w->drops++;
++			return 0;
++		}
++		kdp = kd;
++		kdl = kdlen - 8;
++	}
++
++	if ((info & KI_PAIRWISE) && !(info & KI_MIC)) {
++
++		memcpy(w->anonce, f + EK_NONCE, 32);
++		read_random(w->snonce, 32);
++		derive_ptk(w);
++		w->have_ptk = 1;
++		build(w, 2 | KI_PAIRWISE | KI_MIC, f + EK_REPLAY, w->snonce, w->rsnie, w->rsnie_len);
++		w->state = 1;
++		act |= VIVA_WPA_SEND;
++	} else if ((info & KI_PAIRWISE) && (info & KI_INSTALL)) {
++
++		if (w->state < 1 || memcmp(w->anonce, f + EK_NONCE, 32) != 0) {
++			w->drops++;
++			return 0;
++		}
++		memcpy(w->replay, f + EK_REPLAY, 8);
++		w->replay_ok = 1;
++		if ((info & KI_ENCDATA) && find_gtk(w, kdp, kdl) == 0) {
++			memcpy(w->gtk_rsc, f + EK_RSC, 8);
++			act |= VIVA_WPA_GTK;
++		}
++		build(w, 2 | KI_PAIRWISE | KI_MIC | KI_SECURE, f + EK_REPLAY, NULL, NULL, 0);
++		w->state = 2;
++		act |= VIVA_WPA_SEND | VIVA_WPA_PTK;
++	} else if (!(info & KI_PAIRWISE) && (info & KI_MIC) && w->state == 2) {
++
++		memcpy(w->replay, f + EK_REPLAY, 8);
++		w->replay_ok = 1;
++		if (find_gtk(w, kdp, kdl) != 0) {
++			w->drops++;
++			return 0;
++		}
++		memcpy(w->gtk_rsc, f + EK_RSC, 8);
++		build(w, 2 | KI_MIC | KI_SECURE, f + EK_REPLAY, NULL, NULL, 0);
++		act |= VIVA_WPA_SEND | VIVA_WPA_GTK;
++	} else {
++		w->drops++;
++	}
++	bzero(f, sizeof(f));
++	bzero(kd, sizeof(kd));
++	return act;
++}
++#endif
+diff --git a/bsd/dev/viva_wpa.h b/bsd/dev/viva_wpa.h
+new file mode 100644
+index 0000000..549d918
+--- /dev/null
++++ b/bsd/dev/viva_wpa.h
+@@ -0,0 +1,27 @@
++#ifndef _VIVA_WPA_H_
++#define _VIVA_WPA_H_
++
++#define VIVA_WPA_SEND   1
++#define VIVA_WPA_PTK    2
++#define VIVA_WPA_GTK    4
++
++struct viva_wpa {
++	uint8_t  pmk[32];
++	uint8_t  aa[6], spa[6];
++	uint8_t  anonce[32], snonce[32];
++	uint8_t  ptk[48];
++	uint8_t  replay[8];
++	uint8_t  rsnie[64], rsnie_len;
++	uint8_t  gtk[32], gtk_len, gtk_idx, gtk_rsc[8];
++	uint8_t  have_ptk, replay_ok, state;
++	uint32_t drops, mic_fail;
++	uint8_t  out[256];
++	uint32_t out_len;
++};
++
++void viva_wpa_pmk(const char *pass, const uint8_t *ssid, size_t ssid_len, uint8_t pmk[32]);
++void viva_wpa_start(struct viva_wpa *w, const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6],
++    const uint8_t *rsnie, size_t rsnie_len);
++int  viva_wpa_rx(struct viva_wpa *w, const uint8_t *frame, size_t len);
++
++#endif
+diff --git a/iokit/Kernel/arm/VivaPwrap.cpp b/iokit/Kernel/arm/VivaPwrap.cpp
+index 70f8567..c098fc8 100644
+--- a/iokit/Kernel/arm/VivaPwrap.cpp
++++ b/iokit/Kernel/arm/VivaPwrap.cpp
+@@ -7,6 +7,7 @@
+ 
+ extern "C" void viva_usb_set_pwrap_read(int (*fn)(uint32_t, uint32_t *));
+ extern "C" void viva_cpufreq_start(void);
++extern "C" void viva_wifi_reserve(void);
+ 
+ #define PWRAP_SWINF_2_ACC       0x880u
+ #define PWRAP_SWINF_2_WDATA     0x884u
+@@ -78,6 +79,16 @@ static const struct {
+ 	{ 0x1526u, 0x007fu, 0x40u },
+ 	{ 0x1bc8u, 0x0001u, 0x01u },
+ 	{ 0x1bf4u, 0x007fu, 0x50u },
++	{ 0x1c58u, 0x0003u, 0x03u },
++	{ 0x1c5au, 0x0003u, 0x03u },
++	{ 0x1c60u, 0x0002u, 0x01u },
++	{ 0x1d1cu, 0x0003u, 0x03u },
++	{ 0x1d1eu, 0x0003u, 0x03u },
++	{ 0x1d24u, 0x0002u, 0x01u },
++	{ 0x1e28u, 0x0300u, 0x01u },
++	{ 0x1d88u, 0x0001u, 0x01u },
++	{ 0x1d8au, 0x0002u, 0x01u },
++	{ 0x1d90u, 0x0002u, 0x01u },
+ };
+ 
+ extern "C" IOReturn
+@@ -318,6 +329,7 @@ VivaPwrap::start(IOService *provider)
+ 	gVivaPwrap = this;
+ 	viva_usb_set_pwrap_read(viva_pwrap_usb_read);
+ 	viva_cpufreq_start();
++	viva_wifi_reserve();
+ 	IOLog("VIVA PWRAP: MT6789 ARB SWINF_2 ready (sta 0x%08x hwcid 0x%04x top 0x%04x)\n",
+ 	    sta, hwcid, top);
+ 	registerService();
+diff --git a/iokit/Kernel/arm/VivaWLAN.cpp b/iokit/Kernel/arm/VivaWLAN.cpp
+new file mode 100644
+index 0000000..b057892
+--- /dev/null
++++ b/iokit/Kernel/arm/VivaWLAN.cpp
+@@ -0,0 +1,179 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++
++extern "C" void viva_wifi_mac(uint8_t mac[6]);
++extern "C" void viva_wlan_attach(void);
++
++class IONetworkController : public IOService {
++	OSDeclareDefaultStructors(IONetworkController);
++};
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController {
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController {
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
++
++class IONetworkInterface : public IOService {
++	OSDeclareDefaultStructors(IONetworkInterface);
++};
++OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
++
++class VivaWLANInterface : public IONetworkInterface {
++	OSDeclareDefaultStructors(VivaWLANInterface);
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(VivaWLANInterface, IONetworkInterface);
++
++IOReturn
++VivaWLANInterface::newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **)
++{
++	static bool logged;
++	if (!logged) {
++		logged = true;
++		IOLog("VIVA WLAN: user client type %u refused (IO80211.framework falls back to the ioctls)\n", (unsigned)type);
++	}
++	return kIOReturnUnsupported;
++}
++
++class VivaWLAN : public IO80211Controller {
++	OSDeclareDefaultStructors(VivaWLAN);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(VivaWLAN, IO80211Controller);
++
++static VivaWLANInterface *gVivaWLANInterface;
++
++static void
++setNumber(IOService *s, const char *key, uint32_t v)
++{
++	OSNumber *n = OSNumber::withNumber(v, 32);
++	if (n != NULL) {
++		s->setProperty(key, n);
++		n->release();
++	}
++}
++
++bool
++VivaWLAN::start(IOService *provider)
++{
++	uint32_t enable = 1;
++	PE_parse_boot_argn("vivawlan", &enable, sizeof(enable));
++	if (enable == 0) {
++		IOLog("VIVA WLAN: off (vivawlan=0)\n");
++		return false;
++	}
++
++	OSDictionary *bsd = IOService::resourceMatching("IOBSD");
++	IOService *ready = bsd != NULL ? IOService::waitForMatchingService(bsd, 120000000000ull) : NULL;
++	OSSafeReleaseNULL(bsd);
++	if (ready == NULL) {
++		IOLog("VIVA WLAN: BSD networking not up after 120 s, no en0\n");
++		return false;
++	}
++	ready->release();
++	if (!IO80211Controller::start(provider)) {
++		return false;
++	}
++	uint8_t mac[6];
++	viva_wifi_mac(mac);
++	OSData *m = OSData::withBytes(mac, sizeof(mac));
++	if (m != NULL) {
++		setProperty("IOMACAddress", m);
++		provider->setProperty("local-mac-address", m);
++		m->release();
++	}
++	setProperty("IOBuiltin", kOSBooleanTrue);
++
++	viva_wlan_attach();
++
++	VivaWLANInterface *ifc = OSTypeAlloc(VivaWLANInterface);
++	if (ifc == NULL || !ifc->init()) {
++		OSSafeReleaseNULL(ifc);
++		return false;
++	}
++	ifc->setName("en0");
++	ifc->setProperty("IOInterfaceName", "en0");
++	ifc->setProperty("BSD Name", "en0");
++	ifc->setProperty("IOInterfaceNamePrefix", "en");
++	setNumber(ifc, "IOInterfaceType", 6);
++	setNumber(ifc, "IOInterfaceUnit", 0);
++	ifc->setProperty("IOBuiltin", kOSBooleanTrue);
++	ifc->setProperty("IOPrimaryInterface", kOSBooleanTrue);
++	ifc->setProperty("IO80211InterfaceRole", "Infrastructure");
++	if (!ifc->attach(this) || !ifc->start(this)) {
++		ifc->release();
++		return false;
++	}
++	registerService();
++	ifc->registerService();
++	gVivaWLANInterface = ifc;
++	IOLog("VIVA WLAN: IO80211Controller + en0 interface registered, MAC %02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1],
++	    mac[2], mac[3], mac[4], mac[5]);
++	return true;
++}
++
++extern "C" void
++viva_wlan_registry_link(bool up)
++{
++	if (gVivaWLANInterface != NULL) {
++		setNumber(gVivaWLANInterface, "IOLinkStatus", up ? 3 : 1);
++	}
++}
++
++class IONetworkStack : public IOService {
++	OSDeclareDefaultStructors(IONetworkStack);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++bool
++IONetworkStack::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty("IOUserClientClass", "IONetworkStackUserClient");
++	setName("IONetworkStack");
++	registerService();
++	return true;
++}
++
++class IONetworkStackUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IONetworkStackUserClient);
++public:
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++IOReturn
++IONetworkStackUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IONetworkStackUserClient::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++#endif
+diff --git a/iokit/Kernel/arm/VivaWiFi.cpp b/iokit/Kernel/arm/VivaWiFi.cpp
+new file mode 100644
+index 0000000..342b175
+--- /dev/null
++++ b/iokit/Kernel/arm/VivaWiFi.cpp
+@@ -0,0 +1,217 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <pexpert/pexpert.h>
++
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++
++#define VIVA_WIFI_EMI_CARVEOUT_PA 0x7e000000ull
++#define VIVA_WIFI_DMA_CARVEOUT_PA 0xbf000000ull
++#define VIVA_WIFI_EMI_SIZE        0x500000u
++#define VIVA_WIFI_DMA_SIZE        0x148000u
++
++static IOMemoryDescriptor *gVivaWiFiEMIDesc;
++static IOMemoryMap *gVivaWiFiEMIMap;
++static uint64_t gVivaWiFiEMIPA;
++static vm_offset_t gVivaWiFiEMIVA;
++static uint32_t gVivaWiFiEMISize;
++
++extern "C" void *
++viva_wifi_emi_alloc(uint32_t size, uint64_t *pa)
++{
++	if (gVivaWiFiEMIDesc == NULL) {
++		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
++		    (IOPhysicalAddress)VIVA_WIFI_EMI_CARVEOUT_PA, size, kIODirectionInOut);
++		IOMemoryMap *map = desc != NULL ? desc->createMappingInTask(kernel_task, 0,
++		    kIOMapAnywhere | kIOMapCopybackCache, 0, 0) : NULL;
++		if (desc != NULL && map != NULL) {
++			gVivaWiFiEMIDesc = desc;
++			gVivaWiFiEMIMap = map;
++			gVivaWiFiEMIPA = VIVA_WIFI_EMI_CARVEOUT_PA;
++			gVivaWiFiEMIVA = (vm_offset_t)map->getVirtualAddress();
++			gVivaWiFiEMISize = size;
++		} else {
++			OSSafeReleaseNULL(map);
++			OSSafeReleaseNULL(desc);
++			static const uint64_t masks[] = { 0x00000000ff000000ull, 0x00000000ffff0000ull };
++			IOBufferMemoryDescriptor *buf = NULL;
++			for (unsigned i = 0; i < 2 && buf == NULL; i++) {
++				buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, masks[i]);
++			}
++			if (buf == NULL) {
++				return NULL;
++			}
++			gVivaWiFiEMIDesc = buf;
++			gVivaWiFiEMIPA = buf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++			gVivaWiFiEMIVA = (vm_offset_t)buf->getBytesNoCopy();
++			gVivaWiFiEMISize = size;
++		}
++		bzero((void *)gVivaWiFiEMIVA, size);
++		FlushPoC_DcacheRegion(gVivaWiFiEMIVA, size);
++	}
++	if (gVivaWiFiEMISize < size) {
++		return NULL;
++	}
++	*pa = gVivaWiFiEMIPA;
++	return (void *)gVivaWiFiEMIVA;
++}
++
++static IOMemoryDescriptor *gVivaWiFiDMADesc;
++static IOMemoryMap *gVivaWiFiDMAMap;
++static IOMemoryMap *gVivaWiFiDMAUncached;
++static uint64_t gVivaWiFiDMAPA;
++static vm_offset_t gVivaWiFiDMAVA;
++static uint32_t gVivaWiFiDMASize;
++
++extern "C" void *
++viva_wifi_dma_alloc(uint32_t size, uint64_t *pa)
++{
++	if (gVivaWiFiDMADesc == NULL) {
++		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
++		    (IOPhysicalAddress)VIVA_WIFI_DMA_CARVEOUT_PA, size, kIODirectionInOut);
++		IOMemoryMap *map = desc != NULL ? desc->createMappingInTask(kernel_task, 0,
++		    kIOMapAnywhere | kIOMapCopybackCache, 0, 0) : NULL;
++		if (desc != NULL && map != NULL) {
++			gVivaWiFiDMADesc = desc;
++			gVivaWiFiDMAMap = map;
++			gVivaWiFiDMAPA = VIVA_WIFI_DMA_CARVEOUT_PA;
++			gVivaWiFiDMAVA = (vm_offset_t)map->getVirtualAddress();
++			gVivaWiFiDMASize = size;
++		} else {
++			OSSafeReleaseNULL(map);
++			OSSafeReleaseNULL(desc);
++			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0x00000000fffff000ull);
++			if (buf == NULL) {
++				return NULL;
++			}
++			gVivaWiFiDMADesc = buf;
++			gVivaWiFiDMAPA = buf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++			gVivaWiFiDMAVA = (vm_offset_t)buf->getBytesNoCopy();
++			gVivaWiFiDMASize = size;
++		}
++		bzero((void *)gVivaWiFiDMAVA, size);
++		FlushPoC_DcacheRegion(gVivaWiFiDMAVA, size);
++	}
++	if (gVivaWiFiDMASize < size) {
++		return NULL;
++	}
++	*pa = gVivaWiFiDMAPA;
++	return (void *)gVivaWiFiDMAVA;
++}
++
++extern "C" void
++viva_wifi_reserve(void)
++{
++	uint32_t enable = 1;
++	uint64_t emi = 0, dma = 0;
++	PE_parse_boot_argn("vivawifi", &enable, sizeof(enable));
++	if (enable == 0) {
++		return;
++	}
++	void *e = viva_wifi_emi_alloc(VIVA_WIFI_EMI_SIZE, &emi);
++	void *d = viva_wifi_dma_alloc(VIVA_WIFI_DMA_SIZE, &dma);
++	IOLog("VIVA WIFI: reserved EMI %s 0x%llx, DMA %s 0x%llx\n", e ? "at" : "FAILED", emi, d ? "at" : "FAILED", dma);
++}
++
++extern "C" void *
++viva_wifi_dma_uncached(void)
++{
++	if (gVivaWiFiDMAUncached == NULL && gVivaWiFiDMADesc != NULL) {
++		gVivaWiFiDMAUncached = gVivaWiFiDMADesc->createMappingInTask(kernel_task, 0,
++		    kIOMapAnywhere | kIOMapWriteCombineCache, 0, 0);
++	}
++	return gVivaWiFiDMAUncached ? (void *)gVivaWiFiDMAUncached->getVirtualAddress() : NULL;
++}
++
++extern "C" void
++viva_wifi_dma_flush(uint32_t offset, uint32_t len)
++{
++	if (gVivaWiFiDMAVA != 0 && len != 0 && (uint64_t)offset + len <= gVivaWiFiDMASize) {
++		FlushPoC_DcacheRegion(gVivaWiFiDMAVA + offset, len);
++	}
++}
++
++extern "C" void
++viva_wifi_emi_flush(uint32_t offset, uint32_t len)
++{
++	if (gVivaWiFiEMIVA != 0 && len != 0 && (uint64_t)offset + len <= gVivaWiFiEMISize) {
++		FlushPoC_DcacheRegion(gVivaWiFiEMIVA + offset, len);
++	}
++}
++
++extern "C" bool viva_wifi_intr(void);
++
++static IOService *gVivaWiFiIrqNub;
++
++static void
++vivaWiFiInterrupt(OSObject *target __unused, void *refCon __unused, IOService *nub, int source)
++{
++	if (!viva_wifi_intr()) {
++		nub->disableInterrupt(source);
++	}
++}
++
++extern "C" int
++viva_wifi_irq_attach(uint32_t intid)
++{
++	if (gVivaWiFiIrqNub != NULL) {
++		return 0;
++	}
++	IORegistryEntry *e = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
++	IOService *nub = OSDynamicCast(IOService, e);
++	if (nub == NULL) {
++		OSSafeReleaseNULL(e);
++		return 2;
++	}
++	OSDictionary *match = IOService::serviceMatching("SweetGIC");
++	IOService *gic = match != NULL ? IOService::copyMatchingService(match) : NULL;
++	OSSafeReleaseNULL(match);
++	const OSSymbol *name = (gic != NULL && gic->getProvider() != NULL) ? IODTInterruptControllerName(gic->getProvider()) : NULL;
++	OSSafeReleaseNULL(gic);
++	if (name == NULL) {
++		nub->release();
++		return 19;
++	}
++	if (nub->getProperty(gIOInterruptControllersKey) == NULL) {
++		uint32_t cells[2] = { intid, 4 };
++		OSData *spec = OSData::withBytes(cells, sizeof(cells));
++		OSArray *ctls = OSArray::withObjects((const OSObject **)&name, 1);
++		OSArray *specs = spec != NULL ? OSArray::withObjects((const OSObject **)&spec, 1) : NULL;
++		if (ctls != NULL && specs != NULL) {
++			nub->setProperty(gIOInterruptControllersKey, ctls);
++			nub->setProperty(gIOInterruptSpecifiersKey, specs);
++		}
++		OSSafeReleaseNULL(spec);
++		OSSafeReleaseNULL(ctls);
++		OSSafeReleaseNULL(specs);
++	}
++	name->release();
++	IOReturn ret = nub->registerInterrupt(0, nub, vivaWiFiInterrupt, NULL);
++	if (ret != kIOReturnSuccess) {
++		IOLog("VIVA WIFI: interrupt INTID %u not registered (0x%x)\n", intid, (unsigned)ret);
++		nub->release();
++		return 5;
++	}
++	IOLog("VIVA WIFI: WFDMA interrupt INTID %u on %s\n", intid, nub->getName());
++	gVivaWiFiIrqNub = nub;
++	return 0;
++}
++
++extern "C" void
++viva_wifi_irq_enable(bool on)
++{
++	if (gVivaWiFiIrqNub != NULL) {
++		if (on) {
++			gVivaWiFiIrqNub->enableInterrupt(0);
++		} else {
++			gVivaWiFiIrqNub->disableInterrupt(0);
++		}
++	}
++}
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 30d6d59..a8d6633 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -143,6 +143,16 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = VivaWLAN;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'mediatek,mt6789-wlan';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IONetworkStack;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IONetworkStack;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 62e129d..6dcc7d9 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -23,6 +23,8 @@ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/VivaGPU.cpp                                     optional iokitcpp
+ iokit/Kernel/arm/VivaGPUUserClient.cpp                           optional iokitcpp
++iokit/Kernel/arm/VivaWiFi.cpp                                    optional iokitcpp
++iokit/Kernel/arm/VivaWLAN.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/MindOneCST66xx.cpp                          optional iokitcpp

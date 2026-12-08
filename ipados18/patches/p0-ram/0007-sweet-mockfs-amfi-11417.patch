@@ -1,0 +1,269 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ef67361..730b984 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -396,6 +396,7 @@ bsd/kern/kern_core.c			optional config_coredump
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/sweet_amfi.c			standard
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+new file mode 100644
+index 0000000..405dd5a
+--- /dev/null
++++ b/bsd/kern/sweet_amfi.c
+@@ -0,0 +1,159 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/debug.h>
++#include <kern/startup.h>
++#include <libkern/amfi/amfi.h>
++#include <mach/kern_return.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++
++static void
++sweet_amfi_entitlements_invalidate(__unused void *os_entitlements)
++{
++
++}
++
++static void *
++sweet_amfi_entitlements_as_dict(__unused void *os_entitlements)
++{
++	return NULL;
++}
++
++static CEError_t
++sweet_amfi_entitlements_query(__unused void *os_entitlements,
++    __unused uint8_t cdhash[CS_CDHASH_LEN], __unused CEQuery_t query,
++    __unused size_t query_length)
++{
++	panic("SWEET AMFI: CoreEntitlements queries are not implemented");
++}
++
++static bool
++sweet_amfi_entitlements_get_transmuted(__unused void *os_entitlements,
++    __unused const CS_GenericBlob **blob)
++{
++	return false;
++}
++
++static bool
++sweet_amfi_entitlements_get_xml(__unused void *os_entitlements,
++    __unused CS_GenericBlob **blob)
++{
++	return false;
++}
++
++static bool
++sweet_amfi_get_legacy_profile_exemptions(__unused const uint8_t **profile,
++    __unused size_t *profile_length)
++{
++	return false;
++}
++
++static bool
++sweet_amfi_get_udid(__unused const uint8_t **udid, __unused size_t *udid_length)
++{
++	return false;
++}
++
++static void *
++sweet_amfi_query_context_to_object(__unused CEQueryContext_t ctx)
++{
++	panic("SWEET AMFI: CoreEntitlements query contexts are not implemented");
++}
++
++static kern_return_t
++sweet_amfi_adjust_with_monitor(__unused void *os_entitlements,
++    __unused const CEQueryContext_t ce_ctx, __unused const void *monitor_sig_obj,
++    __unused const char *identity, __unused const uint32_t code_signing_flags)
++{
++
++	return KERN_NOT_SUPPORTED;
++}
++
++static kern_return_t
++sweet_amfi_adjust_without_monitor(__unused void *os_entitlements,
++    __unused struct cs_blob *code_signing_blob)
++{
++
++	return KERN_SUCCESS;
++}
++
++static kern_return_t
++sweet_amfi_query_boolean(__unused const void *os_entitlements,
++    __unused const char *entitlement_name)
++{
++	return KERN_DENIED;
++}
++
++static kern_return_t
++sweet_amfi_query_boolean_with_proc(__unused const proc_t proc,
++    __unused const char *entitlement_name)
++{
++	return KERN_DENIED;
++}
++
++static kern_return_t
++sweet_amfi_query_string(__unused const void *os_entitlements,
++    __unused const char *entitlement_name, __unused const char *entitlement_value)
++{
++	return KERN_DENIED;
++}
++
++static kern_return_t
++sweet_amfi_query_string_with_proc(__unused const proc_t proc,
++    __unused const char *entitlement_name, __unused const char *entitlement_value)
++{
++	return KERN_DENIED;
++}
++
++static kern_return_t
++sweet_amfi_copy_object(__unused const void *os_entitlements,
++    __unused const char *entitlement_name, void **entitlement_object)
++{
++	if (entitlement_object) {
++		*entitlement_object = NULL;
++	}
++	return KERN_NOT_FOUND;
++}
++
++static kern_return_t
++sweet_amfi_copy_object_with_proc(__unused const proc_t proc,
++    __unused const char *entitlement_name, void **entitlement_object)
++{
++	if (entitlement_object) {
++		*entitlement_object = NULL;
++	}
++	return KERN_NOT_FOUND;
++}
++
++static const amfi_t sweet_amfi = {
++	.OSEntitlements_invalidate = sweet_amfi_entitlements_invalidate,
++	.OSEntitlements_asdict = sweet_amfi_entitlements_as_dict,
++	.OSEntitlements_query = sweet_amfi_entitlements_query,
++	.OSEntitlements_get_transmuted = sweet_amfi_entitlements_get_transmuted,
++	.OSEntitlements_get_xml = sweet_amfi_entitlements_get_xml,
++
++	.get_legacy_profile_exemptions = sweet_amfi_get_legacy_profile_exemptions,
++	.get_udid = sweet_amfi_get_udid,
++	.query_context_to_object = sweet_amfi_query_context_to_object,
++
++	.OSEntitlements = {
++		.version = OSENTITLEMENTS_INTERFACE_VERSION,
++		.adjustContextWithMonitor = sweet_amfi_adjust_with_monitor,
++		.adjustContextWithoutMonitor = sweet_amfi_adjust_without_monitor,
++		.queryEntitlementBoolean = sweet_amfi_query_boolean,
++		.queryEntitlementBooleanWithProc = sweet_amfi_query_boolean_with_proc,
++		.queryEntitlementString = sweet_amfi_query_string,
++		.queryEntitlementStringWithProc = sweet_amfi_query_string_with_proc,
++		.copyEntitlementAsOSObject = sweet_amfi_copy_object,
++		.copyEntitlementAsOSObjectWithProc = sweet_amfi_copy_object_with_proc,
++	},
++};
++
++__startup_func
++static void
++sweet_amfi_register(void)
++{
++	amfi_interface_register(&sweet_amfi);
++	printf("SWEET AMFI: built-in interface registered (no entitlements)\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
++#endif
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+index e000126..55c851c 100644
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -85,7 +85,7 @@ mockfs_fsnode_create(mount_t mp, uint8_t type, mockfs_fsnode_t * fsnpp)
+ 		goto done;
+ 	}
+ 
+-	*fsnpp = kalloc_type(mockfs_fsnode_t, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	*fsnpp = kalloc_type(struct mockfs_fsnode, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 	(*fsnpp)->size = new_size;
+ 	(*fsnpp)->type = type;
+ 	(*fsnpp)->mnt = mp;
+@@ -154,7 +154,7 @@ mockfs_fsnode_destroy(mockfs_fsnode_t fsnp)
+ 		}
+ 	}
+ 
+-	kfree_type(mockfs_fsnode_t, fsnp);
++	kfree_type(struct mockfs_fsnode, fsnp);
+ done:
+ 	return rvalue;
+ }
+@@ -345,7 +345,8 @@ mockfs_fsnode_vnode(mockfs_fsnode_t fsnp, vnode_t * vpp)
+ 				panic("mockfs_fsvnode failed to get ubc_mem_object for a new vnode");
+ 			}
+ 
+-			rvalue = pager_map_to_phys_contiguous(ubc_mem_object, 0, (mockfs_mnt->mockfs_memdev_base << PAGE_SHIFT), fsnp->size);
++			/* memdev counts in 4K pages, independent of the kernel's PAGE_SHIFT. */
++			rvalue = pager_map_to_phys_contiguous(ubc_mem_object, 0, ((uint64_t)mockfs_mnt->mockfs_memdev_base << 12), fsnp->size);
+ 
+ 			if (rvalue) {
+ 				panic("mockfs_fsnode_vnode failed to create fictitious pages for a memory-backed device; rvalue = %d", rvalue);
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+index 325bb06..9b8429b 100644
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -102,7 +102,12 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 		 * For the moment, we won't try to optimize when mi_phys is true.
+ 		 */
+ 		if (!mockfs_mount_data->mockfs_physical_memory) {
+-			mockfs_mount_data->mockfs_memory_backed = memdev_info.mi_mdev;
++			/*
++			 * Only a physical memory device has an address the pager can map
++			 * directly; a virtual one (IOKit's RAMDisk) goes through normal
++			 * device I/O. mi_base is a physical page number only when mi_phys.
++			 */
++			mockfs_mount_data->mockfs_memory_backed = memdev_info.mi_mdev && memdev_info.mi_phys;
+ 			mockfs_mount_data->mockfs_physical_memory = memdev_info.mi_phys;
+ 			mockfs_mount_data->mockfs_memdev_base = memdev_info.mi_base;
+ 			mockfs_mount_data->mockfs_memdev_size = memdev_info.mi_size;
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 39f62c7..4e7fadf 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5245,7 +5245,9 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if !defined(ARM64_BOARD_CONFIG_SWEET)
+ 	assert(iomediaClass);
++#endif
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5254,6 +5256,13 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	}
+ 	UNLOCKNOTIFY();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* SWEET has no IOStorageFamily: without the IOMedia class no media exists to unhide. */
++	if (!iomediaClass) {
++		wasHiding = false;
++	}
++#endif
++
+ 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
+ 
+ 	if (wasHiding) {
+@@ -5298,7 +5307,13 @@ IOService::setRootMedia(IOService * root)
+ 	bool unhide;
+ 
+ 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (!ioblockstoragedriverClass) {
++		root = NULL;
++	}
++#else
+ 	assert(ioblockstoragedriverClass);
++#endif
+ 
+ 	while (root) {
+ 		if (root->metaCast(ioblockstoragedriverClass)) {

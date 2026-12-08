@@ -1,0 +1,917 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -55,19 +55,59 @@
+ extern void sweet_usb_probe(void);
+ 
+ #define REG_CAP         0x00
++#define REG_VER         0x08
++#define REG_AHIT        0x18
+ #define REG_IS          0x20
+ #define REG_IE          0x24
+ #define REG_HCS         0x30
+ #define REG_HCE         0x34
++#define REG_UECPA       0x38
++#define REG_UECDL       0x3c
+ #define REG_UTRLBA      0x50
+ #define REG_UTRLBAU     0x54
+ #define REG_UTRLDBR     0x58
+ #define REG_UTRLCLR     0x5c
+ #define REG_UTRLRSR     0x60
++#define REG_UICCMD      0x90
++#define REG_UICCMDARG1  0x94
++#define REG_UICCMDARG2  0x98
++#define REG_UICCMDARG3  0x9c
++#define REG_XOUFS_CTRL  0x140
++#define REG_REFCLK_CTRL 0x144
++#define REG_MTK_IP_VER  0x2240
++#define REG_DBG_SEL     0x22c0
++#define REG_PROBE       0x22c8
++#define REG_DBG_SEL_B0  0x22d0
++#define REG_DBG_SEL_B1  0x22d4
++#define REG_DBG_SEL_B2  0x22d8
++#define REG_DBG_SEL_B3  0x22dc
+ 
+ #define HCS_DP          (1u << 0)
+ #define HCS_UTRLRDY     (1u << 1)
+-#define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
++#define HCS_UCRDY       (1u << 3)
++#define HCS_UPMCRS_SHIFT 8u
++#define HCS_UPMCRS_MASK  0x7u
++#define PWR_LOCAL       1u
++#define IS_UHXS         (1u << 5)
++#define IS_UCCS         (1u << 10)
++#define CAP_64AS        (1u << 24)
++#define CAP_LSDBS_BIT29 (1u << 29)
++#define DME_GET         0x01u
++#define DME_SET         0x02u
++#define DME_LINKSTARTUP 0x16u
++#define DME_HIBERNATE_EXIT 0x18u
++#define PA_LOCAL_TX_LCC_ENABLE 0x155eu
++#define VS_SAVEPOWERCONTROL 0xd0a6u
++#define VS_UNIPROPOWERDOWNCONTROL 0xd0a8u
++#define REFCLK_REQUEST  (1u << 0)
++#define REFCLK_ACK      (1u << 1)
++#define VS_LINK_UP      2u
++#define VS_LINK_HIBERN8 3u
++#define MTK_SIP_UFS_CONTROL 0xc2000276ull
++#define UFS_MTK_SIP_DEVICE_RESET (1ull << 1)
++#define UFS_MTK_SIP_REF_CLK_NOTIFICATION (1ull << 3)
++#define MT6789_INFRACFG_AO_PA 0x10001000ull
++#define UFS_MAX_LUNS    8u
+ 
+ #define UFS_BLOCK       4096u
+ #define BOUNCE_SIZE     (1u << 20)
+@@ -100,15 +140,24 @@
+ 
+ static struct {
+ 	vm_offset_t regs;
+-	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
++	uint64_t regs_pa;
++	vm_offset_t dma;
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+ 	uint8_t tag;
+-	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
+-	uint32_t secsize;                       /* logical sector size for the BSD layer */
+-	bool writable;                          /* boot-arg ufsrw=1 */
+-	bool cache;                             /* boot-arg ufscache=1 */
+-	bool wait;                              /* boot-arg ufswait=1 */
++	uint64_t lun_blocks;
++	uint64_t expected_lun_blocks;
++	uint32_t expected_block_size;
++	uint32_t irq_intid;
++	uint64_t first_block, nblocks;
++	uint32_t secsize;
++	bool quirk_lsdbs_cap_bit29;
++	bool dt_read_only;
++	bool probe_only;
++	bool writable;
++	bool cache;
++	bool wait;
++	bool host_ready;
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
+@@ -249,8 +298,9 @@
+ 
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+ 	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
+-		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+-		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		printf("SWEET UFS: cmd 0x%02x failed: ocs 0x%x upiu 0x%x rsp 0x%x st 0x%x hcs 0x%x is 0x%x uec 0x%x/0x%x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7],
++		    ufs_rd(REG_HCS), ufs_rd(REG_IS), ufs_rd(REG_UECPA), ufs_rd(REG_UECDL));
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -278,7 +328,8 @@
+ static int
+ ufs_write_blocks(uint64_t lba, uint32_t count)
+ {
+-	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	if (!su.writable || su.probe_only || su.dt_read_only || !su.nblocks ||
++	    count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+ 		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+@@ -295,12 +346,30 @@
+ static int
+ ufs_sync_cache(void)
+ {
+-	static const uint8_t cdb[10] = { 0x35 };       /* SYNCHRONIZE CACHE(10), whole LUN */
++	static const uint8_t cdb[10] = { 0x35 };
+ 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
+ }
+ 
+ static int
+-ufs_find_partition(const char *want)
++ufs_read_capacity10(uint64_t *out_blocks, uint32_t *out_blklen)
++{
++	static const uint8_t cdb[10] = { 0x25 };
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = ufs_scsi(cdb, sizeof(cdb), 8, false);
++	if (error) {
++		return error;
++	}
++	uint32_t last_lba = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
++	    ((uint32_t)b[2] << 8) | b[3];
++	uint32_t blk_len = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
++	    ((uint32_t)b[6] << 8) | b[7];
++	*out_blocks = (uint64_t)last_lba + 1ull;
++	*out_blklen = blk_len;
++	return 0;
++}
++
++static int
++ufs_find_partition(const char *want, bool log_parts)
+ {
+ 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+ 	int error = ufs_read_blocks(1, 1);
+@@ -324,8 +393,20 @@
+ 	if (error) {
+ 		return error;
+ 	}
++	bool found = false;
++	uint32_t logged = 0;
+ 	for (uint32_t i = 0; i < nent; i++) {
+ 		const uint8_t *e = b + i * esz;
++		bool empty = true;
++		for (unsigned k = 0; k < 16; k++) {
++			if (e[k] != 0) {
++				empty = false;
++				break;
++			}
++		}
++		if (empty) {
++			continue;
++		}
+ 		char name[37];
+ 		unsigned c;
+ 		for (c = 0; c < 36; c++) {
+@@ -336,54 +417,363 @@
+ 			name[c] = (char)ch;
+ 		}
+ 		name[c] = 0;
+-		if (strcmp(name, want) != 0) {
+-			continue;
+-		}
+ 		uint64_t first, last;
+ 		memcpy(&first, e + 32, 8);
+ 		memcpy(&last, e + 40, 8);
+-		if (last < first) {
+-			return ENXIO;
+-		}
+-		su.first_block = first;
+-		su.nblocks = last - first + 1;
++		if (log_parts && logged < 16) {
++			printf("SWEET UFS: GPT[%u] \"%s\" lba 0x%llx..0x%llx (%llu blks)\n",
++			    i, name, first, last, last >= first ? (last - first + 1) : 0ull);
++			logged++;
++		}
++		if (!found && strcmp(name, want) == 0) {
++			if (last < first || (su.lun_blocks && last >= su.lun_blocks)) {
++				printf("SWEET UFS: partition \"%s\" bounds invalid (0x%llx..0x%llx vs %llu)\n",
++				    want, first, last, su.lun_blocks);
++				return ENXIO;
++			}
++			su.first_block = first;
++			su.nblocks = last - first + 1;
++			found = true;
++			if (!log_parts) {
++				return 0;
++			}
++		}
++	}
++	if (found) {
+ 		return 0;
+ 	}
+-	printf("SWEET UFS: no GPT partition named \"%s\"\n", want);
++	printf("SWEET UFS: LUN %u has no GPT partition named \"%s\"\n", su.lun, want);
+ 	return ENOENT;
+ }
+ 
+-static int
+-ufs_take_over_host(void)
+-{
+-	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
+-	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
+-		printf("SWEET UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
+-		return ENXIO;
+-	}
+-	if (ufs_rd(REG_UTRLDBR)) {
+-		printf("SWEET UFS: requests outstanding from the bootloader\n");
++static uint32_t
++ufs_mtk_probe(void)
++{
++	uint32_t ip_ver = ufs_rd(REG_MTK_IP_VER);
++	if (((ip_ver >> 16) & 0xffu) >= 0x36u) {
++		ufs_wr(REG_DBG_SEL, 0x00820820u);
++		ufs_wr(REG_DBG_SEL_B0, 0x00000000u);
++		ufs_wr(REG_DBG_SEL_B1, 0x55555555u);
++		ufs_wr(REG_DBG_SEL_B2, 0xaaaaaaaau);
++		ufs_wr(REG_DBG_SEL_B3, 0xffffffffu);
++	} else {
++		ufs_wr(REG_DBG_SEL, 0x20u);
++	}
++	return ufs_rd(REG_PROBE);
++}
++
++static int
++ufs_send_uic(uint32_t cmd, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t wait_mask)
++{
++	if (!(ufs_rd(REG_HCS) & HCS_UCRDY)) {
+ 		return EBUSY;
+ 	}
+-	/* With RAM above 4 GiB (mkadt.py --highmem) the DMA memory can be there too. */
+-	if (((su.dma_pa + DMA_SIZE - 1) >> 32) && !(ufs_rd(REG_CAP) & CAP_64AS)) {
+-		printf("SWEET UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
+-		    su.dma_pa);
+-		return ENXIO;
+-	}
+-	ufs_wr(REG_IE, 0);                      /* polled operation */
++	ufs_wr(REG_IS, wait_mask);
++	ufs_wr(REG_UICCMDARG1, arg1);
++	ufs_wr(REG_UICCMDARG2, arg2);
++	ufs_wr(REG_UICCMDARG3, arg3);
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_UICCMD, cmd);
++	uint32_t seen = 0;
++	for (uint32_t i = 0; i < 2000; i++) {
++		seen |= ufs_rd(REG_IS) & wait_mask;
++		if (seen == wait_mask) {
++			ufs_wr(REG_IS, wait_mask);
++			uint32_t res = ufs_rd(REG_UICCMDARG2) & 0xffu;
++			if (res != 0) {
++				printf("SWEET UFS: UIC 0x%x error 0x%x\n", cmd, res);
++				return EIO;
++			}
++			return 0;
++		}
++		delay(100);
++	}
++	printf("SWEET UFS: UIC 0x%x timed out (seen 0x%x want 0x%x)\n", cmd, seen, wait_mask);
++	return ETIMEDOUT;
++}
++
++static int
++ufs_exit_hibern8(void)
++{
++	(void)ufs_send_uic(DME_SET, VS_UNIPROPOWERDOWNCONTROL << 16, 0, 0, IS_UCCS);
++	int err = ufs_send_uic(DME_HIBERNATE_EXIT, 0, 0, 0, IS_UCCS | IS_UHXS);
++	if (err) {
++		return err;
++	}
++	uint32_t upmcrs = (ufs_rd(REG_HCS) >> HCS_UPMCRS_SHIFT) & HCS_UPMCRS_MASK;
++	if (upmcrs != PWR_LOCAL) {
++		printf("SWEET UFS: hibern8 exit upmcrs 0x%x\n", upmcrs);
++		return EIO;
++	}
++	for (uint32_t j = 0; j < 1000; j++) {
++		if ((ufs_mtk_probe() >> 28) == VS_LINK_UP) {
++			return 0;
++		}
++		delay(100);
++	}
++	return ETIMEDOUT;
++}
++
++static bool ufs_is_mtk_board(void);
++
++static int64_t
++ufs_mtk_smc(uint64_t cmd, uint64_t v1, uint64_t v2)
++{
++	register uint64_t x0 __asm__("x0") = MTK_SIP_UFS_CONTROL;
++	register uint64_t x1 __asm__("x1") = cmd;
++	register uint64_t x2 __asm__("x2") = v1;
++	register uint64_t x3 __asm__("x3") = v2;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "memory");
++	return (int64_t)x0;
++}
++
++static int
++ufs_nop_out(uint32_t *out_ocs)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = 0x00;
++	ucd->cmd[3] = ++su.tag;
++	utrd->dw0 = (1u << 28) | (1u << 24);
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	__builtin_arm_dsb(0xf);
++
++	ufs_wr(REG_UTRLDBR, 1);
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	while (ufs_rd(REG_UTRLDBR) & 1) {
++		if (mach_absolute_time() > deadline) {
++			ufs_wr(REG_UTRLCLR, ~1u);
++			if (out_ocs) {
++				*out_ocs = 0xffu;
++			}
++			return ETIMEDOUT;
++		}
++		delay(10);
++	}
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	uint32_t ocs = utrd->dw2 & 0xffu;
++	if (out_ocs) {
++		*out_ocs = ocs;
++	}
++	if (ocs != 0 || ucd->resp[0] != 0x20 || ucd->resp[6] != 0) {
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_install_utrl(void)
++{
++	ufs_wr(REG_IE, 0);
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));
+ 	ufs_wr(REG_UTRLRSR, 0);
+ 	uint64_t list = su.dma_pa + DMA_UTRL;
+ 	ufs_wr(REG_UTRLBA, (uint32_t)list);
+ 	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
+ 	ufs_wr(REG_UTRLRSR, 1);
+-	/* Never ring a doorbell unless the host uses our list. */
+ 	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+ 	    !(ufs_rd(REG_UTRLRSR) & 1)) {
+ 		printf("SWEET UFS: host did not take our request list\n");
+ 		return EIO;
+ 	}
++	return 0;
++}
++
++static int
++ufs_mtk_cold_reinit(void)
++{
++	static vm_offset_t infra_va;
++	if (infra_va == 0) {
++		infra_va = ml_io_map((vm_offset_t)MT6789_INFRACFG_AO_PA, 0x1000);
++	}
++	int64_t r0 = ufs_mtk_smc(UFS_MTK_SIP_DEVICE_RESET, 0, 0);
++	ufs_wr(REG_HCE, 0);
++	for (uint32_t i = 0; i < 500; i++) {
++		if ((ufs_rd(REG_HCE) & 1u) == 0) {
++			break;
++		}
++		delay(100);
++	}
++	delay(15);
++	int64_t r1 = ufs_mtk_smc(UFS_MTK_SIP_DEVICE_RESET, 1, 0);
++	delay(15000);
++
++	if (infra_va != 0) {
++		*(volatile uint32_t *)(infra_va + 0x130) = (1u << 15);
++		*(volatile uint32_t *)(infra_va + 0x150) = (1u << 21);
++		*(volatile uint32_t *)(infra_va + 0x140) = (1u << 7);
++		__builtin_arm_dsb(0xf);
++		delay(110);
++		*(volatile uint32_t *)(infra_va + 0x144) = (1u << 7);
++		*(volatile uint32_t *)(infra_va + 0x154) = (1u << 21);
++		*(volatile uint32_t *)(infra_va + 0x134) = (1u << 15);
++		__builtin_arm_dsb(0xf);
++	}
++
++	ufs_wr(REG_AHIT, 0);
++	ufs_wr(REG_XOUFS_CTRL, ufs_rd(REG_XOUFS_CTRL) | 0x80u);
++	(void)ufs_mtk_smc(UFS_MTK_SIP_REF_CLK_NOTIFICATION, 1, 0);
++	ufs_wr(REG_REFCLK_CTRL, REFCLK_REQUEST);
++	for (uint32_t i = 0; i < 1000; i++) {
++		uint32_t rc = ufs_rd(REG_REFCLK_CTRL);
++		if (((rc & REFCLK_ACK) >> 1) == (rc & REFCLK_REQUEST)) {
++			break;
++		}
++		delay(10);
++	}
++	delay(32);
++	(void)ufs_mtk_smc(UFS_MTK_SIP_REF_CLK_NOTIFICATION, 1, 1);
++
++	ufs_wr(REG_HCE, 1);
++	for (uint32_t i = 0; i < 1000; i++) {
++		if (ufs_rd(REG_HCE) & 1u) {
++			break;
++		}
++		delay(100);
++	}
++	delay(600);
++	for (uint32_t i = 0; i < 500; i++) {
++		if (ufs_rd(REG_HCS) & HCS_UCRDY) {
++			break;
++		}
++		delay(100);
++	}
++	if (!(ufs_rd(REG_HCE) & 1u) || !(ufs_rd(REG_HCS) & HCS_UCRDY)) {
++		printf("SWEET UFS: cold-reinit HCE failed (r0=%lld r1=%lld hce=0x%x hcs=0x%x)\n",
++		    r0, r1, ufs_rd(REG_HCE), ufs_rd(REG_HCS));
++		return EIO;
++	}
++
++	(void)ufs_send_uic(DME_SET, VS_UNIPROPOWERDOWNCONTROL << 16, 0, 0, IS_UCCS);
++	(void)ufs_send_uic(DME_SET, PA_LOCAL_TX_LCC_ENABLE << 16, 0, 0, IS_UCCS);
++	if (ufs_send_uic(DME_GET, VS_SAVEPOWERCONTROL << 16, 0, 0, IS_UCCS) == 0) {
++		uint32_t spc = ufs_rd(REG_UICCMDARG3) & ~(1u << 6);
++		(void)ufs_send_uic(DME_SET, VS_SAVEPOWERCONTROL << 16, 0, spc, IS_UCCS);
++	}
++
++	int lerr = EIO;
++	for (int tries = 0; tries < 3; tries++) {
++		lerr = ufs_send_uic(DME_LINKSTARTUP, 0, 0, 0, IS_UCCS);
++		if (lerr == 0 && (ufs_rd(REG_HCS) & HCS_DP)) {
++			break;
++		}
++		delay(5000);
++	}
++	for (uint32_t i = 0; i < 1000; i++) {
++		if ((ufs_rd(REG_HCS) & (HCS_DP | HCS_UTRLRDY)) == (HCS_DP | HCS_UTRLRDY)) {
++			break;
++		}
++		delay(100);
++	}
++	uint32_t hcs = ufs_rd(REG_HCS);
++	printf("SWEET UFS: mtk cold-reinit smc=%lld/%lld link=%d hcs=0x%x probe=0x%x uec=0x%x/0x%x\n",
++	    r0, r1, lerr, hcs, ufs_mtk_probe(), ufs_rd(REG_UECPA), ufs_rd(REG_UECDL));
++	if (lerr != 0 || (hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY)) {
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_take_over_host(void)
++{
++	uint32_t cap = ufs_rd(REG_CAP);
++	uint32_t ver = ufs_rd(REG_VER);
++	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	uint32_t ahit = ufs_rd(REG_AHIT);
++
++	if ((cap & CAP_LSDBS_BIT29) && !su.quirk_lsdbs_cap_bit29) {
++		printf("SWEET UFS: CAP bit 29 set (cap 0x%x ver 0x%x) without quirk-lsdbs-cap-bit29\n",
++		    cap, ver);
++		return ENXIO;
++	}
++	if (((su.dma_pa + DMA_SIZE - 1) >> 32) && !(cap & CAP_64AS)) {
++		printf("SWEET UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
++		    su.dma_pa);
++		return ENXIO;
++	}
++	if (hce & 1) {
++		ufs_wr(REG_AHIT, 0);
++		ufs_wr(REG_REFCLK_CTRL, REFCLK_REQUEST);
++		for (uint32_t i = 0; i < 1000; i++) {
++			uint32_t rc = ufs_rd(REG_REFCLK_CTRL);
++			if (((rc & REFCLK_ACK) >> 1) == (rc & REFCLK_REQUEST)) {
++				break;
++			}
++			delay(10);
++		}
++		uint32_t probe = ufs_mtk_probe();
++		printf("SWEET UFS: pre-takeover ipver 0x%x ahit 0x%x refclk 0x%x probe 0x%x hcs 0x%x is 0x%x\n",
++		    ufs_rd(REG_MTK_IP_VER), ahit, ufs_rd(REG_REFCLK_CTRL), probe, hcs, ufs_rd(REG_IS));
++		if (((probe >> 28) == VS_LINK_HIBERN8 || !(hcs & HCS_DP)) && (hcs & HCS_UCRDY)) {
++			(void)ufs_exit_hibern8();
++			hcs = ufs_rd(REG_HCS);
++		}
++	}
++	bool need_reinit = (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY));
++	if (!need_reinit) {
++		if (ufs_rd(REG_UTRLDBR)) {
++			printf("SWEET UFS: requests outstanding from the bootloader\n");
++			return EBUSY;
++		}
++		int err = ufs_install_utrl();
++		if (err) {
++			return err;
++		}
++		uint32_t ocs = 0;
++		if (ufs_nop_out(&ocs) != 0) {
++			printf("SWEET UFS: initial NOP OUT failed (ocs 0x%x hcs 0x%x uec 0x%x/0x%x)\n",
++			    ocs, ufs_rd(REG_HCS), ufs_rd(REG_UECPA), ufs_rd(REG_UECDL));
++			need_reinit = true;
++		}
++	}
++	if (need_reinit) {
++		if (!ufs_is_mtk_board()) {
++			printf("SWEET UFS: host not ready (ver 0x%x cap 0x%x hce 0x%x hcs 0x%x)\n",
++			    ver, cap, hce, hcs);
++			return ENXIO;
++		}
++		int rerr = ufs_mtk_cold_reinit();
++		if (rerr) {
++			return rerr;
++		}
++		int err = ufs_install_utrl();
++		if (err) {
++			return err;
++		}
++		uint32_t ocs = 0;
++		int nerr = EIO;
++		for (int i = 0; i < 10; i++) {
++			nerr = ufs_nop_out(&ocs);
++			if (nerr == 0) {
++				break;
++			}
++			delay(20000);
++		}
++		if (nerr) {
++			printf("SWEET UFS: post-reinit NOP OUT failed (ocs 0x%x hcs 0x%x uec 0x%x/0x%x)\n",
++			    ocs, ufs_rd(REG_HCS), ufs_rd(REG_UECPA), ufs_rd(REG_UECDL));
++			return nerr;
++		}
++		hcs = ufs_rd(REG_HCS);
++	}
++	printf("SWEET UFS: host ready at 0x%llx ver 0x%x cap 0x%x hcs 0x%x irq %u%s\n",
++	    su.regs_pa, ver, cap, hcs, su.irq_intid,
++	    (cap & CAP_LSDBS_BIT29) ? " (lsdbs-bit29-quirk)" : "");
+ 	return 0;
+ }
+ 
+@@ -583,56 +973,277 @@
+ 	.d_type       = D_DISK,
+ };
+ 
+-static int
+-sweet_ufs_init(void)
++static bool
++ufs_dt_u32(DTEntry node, const char *prop, uint32_t *out)
++{
++	void const *val = NULL;
++	unsigned int sz = 0;
++	if (SecureDTGetProperty(node, prop, &val, &sz) != kSuccess || sz < sizeof(uint32_t)) {
++		return false;
++	}
++	uint32_t v;
++	memcpy(&v, val, sizeof(v));
++	*out = v;
++	return true;
++}
++
++static bool
++ufs_dt_u64(DTEntry node, const char *prop, uint64_t *out)
++{
++	void const *val = NULL;
++	unsigned int sz = 0;
++	if (SecureDTGetProperty(node, prop, &val, &sz) != kSuccess) {
++		return false;
++	}
++	if (sz >= sizeof(uint64_t)) {
++		uint64_t v;
++		memcpy(&v, val, sizeof(v));
++		*out = v;
++		return true;
++	}
++	if (sz >= sizeof(uint32_t)) {
++		uint32_t v;
++		memcpy(&v, val, sizeof(v));
++		*out = v;
++		return true;
++	}
++	return false;
++}
++
++static bool
++ufs_dt_bool(DTEntry node, const char *prop)
++{
++	void const *val = NULL;
++	unsigned int sz = 0;
++	if (SecureDTGetProperty(node, prop, &val, &sz) != kSuccess) {
++		return false;
++	}
++	if (sz == 0) {
++		return true;
++	}
++	if (sz >= sizeof(uint32_t)) {
++		uint32_t v;
++		memcpy(&v, val, sizeof(v));
++		return v != 0;
++	}
++	return *(const uint8_t *)val != 0;
++}
++
++static bool
++ufs_is_mtk_board(void)
++{
++	DTEntry n;
++	if (SecureDTLookupEntry(NULL, "/arm-io/eint", &n) == kSuccess ||
++	    SecureDTLookupEntry(NULL, "/arm-io/pwrap", &n) == kSuccess ||
++	    SecureDTLookupEntry(NULL, "/arm-io/usb", &n) == kSuccess) {
++		return true;
++	}
++	if (SecureDTLookupEntry(NULL, "/", &n) == kSuccess) {
++		void const *compat = NULL;
++		unsigned int csz = 0;
++		if (SecureDTGetProperty(n, "compatible", &compat, &csz) == kSuccess && csz > 0) {
++			const char *p = (const char *)compat;
++			const char *end = p + csz;
++			while (p < end && *p) {
++				size_t rem = strnlen(p, (size_t)(end - p));
++				if (strnstr(p, "mt6789", rem) != NULL || strnstr(p, "mindone", rem) != NULL ||
++				    strnstr(p, "mt6781", rem) != NULL || strnstr(p, "viva", rem) != NULL) {
++					return true;
++				}
++				p += rem + 1;
++			}
++		}
++	}
++	return false;
++}
++
++static uint64_t
++ufs_translate_armio(uint64_t child_addr)
++{
++	DTEntry armio;
++	void const *ranges = NULL;
++	unsigned int rsz = 0;
++	if (SecureDTLookupEntry(NULL, "/arm-io", &armio) != kSuccess ||
++	    SecureDTGetProperty(armio, "ranges", &ranges, &rsz) != kSuccess ||
++	    rsz < 3 * sizeof(uint64_t)) {
++		return child_addr;
++	}
++	const uint8_t *p = (const uint8_t *)ranges;
++	for (unsigned int off = 0; off + 3 * sizeof(uint64_t) <= rsz; off += 3 * sizeof(uint64_t)) {
++		uint64_t cbase, pbase, len;
++		memcpy(&cbase, p + off, 8);
++		memcpy(&pbase, p + off + 8, 8);
++		memcpy(&len, p + off + 16, 8);
++		if (child_addr >= cbase && (child_addr - cbase) < len) {
++			return pbase + (child_addr - cbase);
++		}
++	}
++	return child_addr;
++}
++
++static bool
++ufs_lookup_node(DTEntry *out_node, uint64_t *out_pa, uint64_t *out_size)
+ {
+ 	DTEntry node;
+-	uintptr_t const *reg = NULL;
+-	unsigned int size = 0;
++	void const *reg = NULL;
++	unsigned int sz = 0;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/ufs", &node) == kSuccess &&
++	    SecureDTGetProperty(node, "reg", &reg, &sz) == kSuccess &&
++	    sz >= 2 * sizeof(uint64_t)) {
++		uint64_t base, len;
++		memcpy(&base, (const uint8_t *)reg, 8);
++		memcpy(&len, (const uint8_t *)reg + 8, 8);
++		*out_node = node;
++		*out_pa = ufs_translate_armio(base);
++		*out_size = len;
++		return true;
++	}
++	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) == kSuccess &&
++	    SecureDTGetProperty(node, "reg", &reg, &sz) == kSuccess &&
++	    sz >= 2 * sizeof(uintptr_t)) {
++		uintptr_t const *r = (uintptr_t const *)reg;
++		*out_node = node;
++		*out_pa = (uint64_t)r[0];
++		*out_size = (uint64_t)r[1];
++		return true;
++	}
++	return false;
++}
++
++static int
++ufs_probe_lun(uint8_t lun, const char *want, bool log_parts)
++{
++	static const uint8_t tur[6] = { 0x00 };
++	int error = 0;
++	uint64_t blocks = 0;
++	uint32_t blklen = 0;
++
++	su.lun = lun;
++	for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++	}
++	if (error) {
++		return error;
++	}
++	error = ufs_read_capacity10(&blocks, &blklen);
++	if (error) {
++		return error;
++	}
++	if (blklen != UFS_BLOCK || (su.expected_block_size && blklen != su.expected_block_size)) {
++		printf("SWEET UFS: LUN %u block size %u unsupported (expected %u)\n",
++		    lun, blklen, su.expected_block_size ? su.expected_block_size : UFS_BLOCK);
++		return ENXIO;
++	}
++	su.lun_blocks = blocks;
++	if (su.expected_lun_blocks && blocks != su.expected_lun_blocks) {
++		printf("SWEET UFS: LUN %u capacity %llu blocks differs from ADT %llu\n",
++		    lun, blocks, su.expected_lun_blocks);
++	} else {
++		printf("SWEET UFS: LUN %u capacity %llu x %u bytes (%llu MiB)\n",
++		    lun, blocks, blklen, (blocks * blklen) >> 20);
++	}
++	return ufs_find_partition(want, log_parts);
++}
++
++static int
++sweet_ufs_init_internal(bool force_probe_only)
++{
++	DTEntry node;
++	uint64_t pa = 0, rsize = 0;
+ 	char want[64] = "userdata";
+-	int error;
+-
+-	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+-	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+-	    size < 2 * sizeof(uintptr_t)) {
+-		printf("SWEET UFS: no /sweet-ufs node in the device tree\n");
++	int error = ENOENT;
++	int32_t explicit_lun = -1;
++
++	if (!ufs_lookup_node(&node, &pa, &rsize)) {
++		printf("SWEET UFS: no /arm-io/ufs or /sweet-ufs node in the device tree\n");
+ 		return ENXIO;
+ 	}
++	{
++		void const *rp = NULL;
++		unsigned int rpsz = 0;
++		if (SecureDTGetProperty(node, "root-partition", &rp, &rpsz) == kSuccess && rpsz > 0) {
++			strlcpy(want, (const char *)rp, sizeof(want));
++		}
++	}
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
+-	uint32_t rw = 0;
++
++	uint32_t dt_lun = 0;
++	if (ufs_dt_u32(node, "user-lun", &dt_lun) && dt_lun < UFS_MAX_LUNS) {
++		explicit_lun = (int32_t)dt_lun;
++	}
++	uint32_t arg_lun = 0;
++	if (PE_parse_boot_argn("ufslun", &arg_lun, sizeof(arg_lun)) && arg_lun < UFS_MAX_LUNS) {
++		explicit_lun = (int32_t)arg_lun;
++	}
++	if (!ufs_dt_u32(node, "lun-block-size", &su.expected_block_size)) {
++		(void)ufs_dt_u32(node, "block-size", &su.expected_block_size);
++	}
++	(void)ufs_dt_u64(node, "lun-blocks", &su.expected_lun_blocks);
++	su.quirk_lsdbs_cap_bit29 = ufs_dt_bool(node, "quirk-lsdbs-cap-bit29");
++	su.dt_read_only = ufs_dt_bool(node, "read-only");
++	(void)ufs_dt_u32(node, "interrupts", &su.irq_intid);
++
++	uint32_t rw = 0, probe_arg = 0;
+ 	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++	PE_parse_boot_argn("ufsprobe", &probe_arg, sizeof(probe_arg));
++	su.probe_only = force_probe_only || (probe_arg != 0);
++	if (su.probe_only || su.dt_read_only) {
++		rw = 0;
++	}
++
+ 	uint32_t cache = 0, wait = 0;
+ 	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
+ 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
+ 	su.cache = (cache == 1);
+ 	su.wait = (wait == 1);
+ 
+-	su.regs = ml_io_map(reg[0], reg[1]);
+-	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("SWEET UFS: no contiguous DMA memory\n");
+-		return ENOMEM;
+-	}
+-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
+-	if (!pn) {
+-		return ENOMEM;
+-	}
+-	su.dma_pa = ptoa_64(pn);
+-	su.lun = 0;
+-	su.secsize = DEV_BSIZE;
++	if (!su.host_ready) {
++		su.regs_pa = pa;
++		su.regs = ml_io_map((vm_offset_t)pa, (vm_size_t)rsize);
++		if (!su.regs) {
++			printf("SWEET UFS: cannot map 0x%llx\n", pa);
++			return ENXIO;
++		}
++		ppnum_t max_pnum = (ufs_rd(REG_CAP) & CAP_64AS) ? 0 : (ppnum_t)(atop_64(1ULL << 32) - 1);
++		if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, max_pnum, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			printf("SWEET UFS: no contiguous DMA memory\n");
++			return ENOMEM;
++		}
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
++		if (!pn) {
++			return ENOMEM;
++		}
++		su.dma_pa = ptoa_64(pn);
++		su.secsize = DEV_BSIZE;
++
++		lck_mtx_lock(&sweet_ufs_lock);
++		error = ufs_take_over_host();
++		lck_mtx_unlock(&sweet_ufs_lock);
++		if (error) {
++			return error;
++		}
++		su.host_ready = true;
++	}
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+-	error = ufs_take_over_host();
+-	if (!error) {
+-		static const uint8_t tur[6] = { 0x00 };
+-		/* The first command after the bootloader may report a unit attention. */
+-		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+-		}
+-	}
+-	if (!error) {
+-		error = ufs_find_partition(want);
++	if (explicit_lun >= 0) {
++		error = ufs_probe_lun((uint8_t)explicit_lun, want, su.probe_only);
++	} else {
++		for (uint8_t lun = 0; lun < UFS_MAX_LUNS; lun++) {
++			error = ufs_probe_lun(lun, want, su.probe_only);
++			if (error == 0) {
++				break;
++			}
++		}
+ 	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
++
++	if (force_probe_only) {
++		printf("SWEET UFS: read-only probe done (lun %u want \"%s\" status %d first 0x%llx blocks %llu)\n",
++		    su.lun, want, error, su.first_block, su.nblocks);
++		return 0;
++	}
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -648,19 +1259,37 @@
+ 	su.bdev = makedev(su.bmajor, 0);
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+-	/* Only now, with the partition bounds known, can writes be allowed. */
+-	su.writable = (rw != 0);
++	su.writable = (rw != 0 && !su.dt_read_only && !su.probe_only);
+ 	su.ready = true;
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_sample_start();
+-	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+-	sweet_keys_init();
+-	sweet_touch_init();
+-	sweet_usb_probe();
++	if (!ufs_is_mtk_board()) {
++		sweet_keys_init();
++		sweet_touch_init();
++		sweet_usb_probe();
++	}
+ 	return 0;
++}
++
++static int
++sweet_ufs_init(void)
++{
++	return sweet_ufs_init_internal(false);
++}
++
++void sweet_ufs_early_probe(void);
++
++void
++sweet_ufs_early_probe(void)
++{
++	uint32_t probe_arg = 0;
++	PE_parse_boot_argn("ufsprobe", &probe_arg, sizeof(probe_arg));
++	if (probe_arg != 0 && !su.ready) {
++		(void)sweet_ufs_init_internal(true);
++	}
+ }
+ 
+ /*

@@ -1,0 +1,42 @@
+Third-Party Notices for ipados18 (xnu-mindone)
+
+1. Apple Open Source Components (APSL-2.0)
+   xnu-11417.140.69, hfs-683.120.3, libpthread-536, bootstrap_cmds-138,
+   dtrace-411, AvailabilityVersions-151, Libsystem-1351,
+   libplatform-349.140.6, libdispatch-1521.140.2 (distribution-macOS macos-156),
+   and IOHIDFamily headers included in kernel patches.
+
+2. dipa-studio/ios-sweet and Nik300/ios-viva (dipa-studio/ios-viva) (MIT License)
+   Copyright (c) 2026 dipa-studio and contributors.
+   Upstream research port infrastructure and XNU adaptation references; XNU
+   kernel patches extend APSL-2.0 XNU.
+
+3. pwn0sec/darwin-xnu-build (blacktop/darwin-xnu-build) (MIT License)
+   Host XNU build reference pinned in upstream.lock.json.
+
+4. viva-gpu (GNU General Public License v3.0 or later, with Section 7(b)
+   additional attribution term)
+   Attribution:
+
+       viva-gpu by Nicola Leone Ciardi - https://github.com/Nik300/viva-gpu
+
+   viva-gpu is built strictly as a separate userspace Metal plug-in bundle
+   (VivaMTLDriver.bundle) communicating across the MIT-licensed IOKit UAPI
+   boundary (viva_gpu_uapi.h) and never statically linked into APSL-2.0 XNU.
+   Third-party moraea-glass* shaders are stripped and excluded.
+   The patches in gpu/patches/ modify viva-gpu for iPadOS 18 / MT6789 and
+   produce a modified version of viva-gpu (marked as modified, not the
+   unmodified original). Original copyright notices, Section 7(b) attribution,
+   and third-party credits from viva-gpu NOTICE (Mesa 3D / Gallium Panfrost,
+   libdrm headers, and Arm Ltd. Valhall ISA XML) are preserved unchanged; see
+   the repository root NOTICE for the complete text.
+
+5. BearSSL (MIT License)
+   Copyright (c) 2016 Thomas Pornin.
+
+6. SplitMix64 (Public Domain)
+   Sebastiano Vigna, 2015.
+
+7. Proprietary Apple firmware, IPSW, DMG, AEA, DeviceTree, and
+   dyld_shared_cache files (and MediaTek vendor Wi-Fi firmware) are external
+   user-supplied inputs and are never committed or exported.

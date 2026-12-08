@@ -1,0 +1,684 @@
+--- a/iokit/IOKit/IOTimerEventSource.h
++++ b/iokit/IOKit/IOTimerEventSource.h
+@@ -94,6 +94,7 @@
+ enum{
+ 	kIOTimeOptionsWithLeeway = 0x00000020,
+ 	kIOTimeOptionsContinuous = 0x00000100,
++	kIOTimeOptionsSysCritical = 0x00000200,
+ };
+ 
+ /*!
+--- a/iokit/Kernel/IOTimerEventSource.cpp
++++ b/iokit/Kernel/IOTimerEventSource.cpp
+@@ -559,6 +559,9 @@
+ 		if (kIOTimeOptionsContinuous & options) {
+ 			tcoptions |= THREAD_CALL_CONTINUOUS;
+ 		}
++		if (kIOTimeOptionsSysCritical & options) {
++			tcoptions |= THREAD_CALL_DELAY_SYS_CRITICAL;
++		}
+ 
+ 		if (reserved) {
+ 			if (kPassive & flags) {
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -150,6 +150,8 @@
+ 	IOLock       *fLock;
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
++	uint64_t      fSwapWaitBusy, fSwapWaitSlept;
++	uint64_t      fTickPresents, fTickWidePolls;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];
+ 	bool          fDirty;
+@@ -187,7 +189,9 @@
+ 		uint32_t      addr, pitch, pitchMsb;
+ 		int           buf;
+ 		SweetSurface *surface;
++		uint32_t      swap;
+ 	};
++	volatile uint32_t fShownSwap, fNextSwap;
+ 	Target        fShown, fNext;
+ 	bool          fNextValid;
+ 	uintptr_t     fBufKVA[2];
+@@ -217,6 +221,7 @@
+ 	void layerApply(const Target &t);
+ 	void show(const Target &t);
+ 	void dropNext(void);
++	bool swapDone(uint32_t swap, uint32_t op);
+ 	bool flipSetup(char **out, char *end);
+ 	bool vblankCalibrate(char **out, char *end);
+ 	uint64_t vblankPoll(uint64_t budget, const Target *t, bool *applied);
+@@ -496,13 +501,24 @@
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
++	uint64_t count = ++fb->fVsyncCount;
++	bool tickFirst = fb->fShown.buf < 0 && fb->fFlipReady && !fb->fPowerOff;
++	if (tickFirst) {
++		uint64_t shownBefore = fb->fScanFrames;
++		fb->flushFrames(false, count);
++		fb->fTickPresents += fb->fScanFrames != shownBefore;
++	}
+ 	fb->vblankTick();
+ 	uint64_t now = mach_absolute_time();
+-	uint64_t count = ++fb->fVsyncCount;
++	uint64_t period = fb->fPeriod;
++	if (period == 0) {
++		nanoseconds_to_absolutetime(fb->fPanelHz ? (1000000000ull / fb->fPanelHz) : 16666667ull, &period);
++	}
++	uint64_t stepPeriod = period * MAX(fb->fTickFrames, 1u);
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+-		0, 0,
++		(uint32_t)stepPeriod, (uint32_t)(stepPeriod >> 32),
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
+@@ -536,7 +552,9 @@
+ 		return;
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	fb->flushFrames(false, count);
++	if (!tickFirst) {
++		fb->flushFrames(false, count);
++	}
+ 	fb->rearm(sender);
+ }
+ 
+@@ -655,7 +673,7 @@
+ 	if (next < now + lead + min) {
+ 		next += ((now + lead + min - next) / step + 1) * step;
+ 	}
+-	timer->wakeAtTime(next - lead);
++	timer->wakeAtTime(kIOTimeOptionsSysCritical, next - lead, 0);
+ }
+ 
+ void
+@@ -1253,6 +1271,7 @@
+ 	t.pitch = (fLkPitch & ~0xffffu) | (s->bytesPerRow & 0xffffu);
+ 	t.buf = -1;
+ 	t.surface = s;
++	t.swap = get32(rec, 0x50);
+ 	if (fShown.buf >= 0 || fScanWhy != NULL) {
+ 		IOLog("SWEET FB: scanout: %s reads surface %u at 0x%08x (pitch %u)%s\n", fScanLayer, s->id, t.addr,
+ 		    s->bytesPerRow, fFlipReady ? " from the next frame end" : "");
+@@ -1281,6 +1300,7 @@
+ 	t.pitchMsb = (fLkPitchMsb & ~0xfu) | ((fRowBytes >> 16) & 0xfu);
+ 	t.buf = buf;
+ 	t.surface = NULL;
++	t.swap = 0;
+ 	return t;
+ }
+ 
+@@ -1302,6 +1322,10 @@
+ 	layerWrite(t);
+ 	SweetSurface *old = fShown.surface;
+ 	fShown = t;
++	fShownSwap = t.swap;
++	if (fNextValid && fNext.swap == t.swap) {
++		fNextSwap = 0;
++	}
+ 	OSSafeReleaseNULL(old);
+ }
+ 
+@@ -1315,6 +1339,7 @@
+ 	dropNext();
+ 	fNext = t;
+ 	fNextValid = true;
++	fNextSwap = t.swap;
+ }
+ 
+ void
+@@ -1324,9 +1349,38 @@
+ 		OSSafeReleaseNULL(fNext.surface);
+ 		fNextValid = false;
+ 	}
++	fNextSwap = 0;
+ }
+ 
+ bool
++AppleCLCD::swapDone(uint32_t swap, uint32_t op)
++{
++	bool queued = false;
++	IOLockLock(fLock);
++	for (uint32_t i = 0; i < fQueueCount; i++) {
++		if (op == 2 || get32(fQueue[i], 0x50) == swap) {
++			queued = true;
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	uint32_t next = fNextSwap, shown = fShownSwap;
++	if (queued) {
++		return false;
++	}
++	switch (op) {
++	case 0:
++		return swap == 0 || (next != swap && shown != swap);
++	case 1:
++		return next != swap;
++	case 2:
++		return next == 0;
++	default:
++		return true;
++	}
++}
++
++bool
+ AppleCLCD::layerReads(uint64_t lo, uint64_t hi)
+ {
+ 	for (int o = 0; o < 2; o++) {
+@@ -1518,11 +1572,15 @@
+ 	if (next < now) {
+ 		next += ((now - next) / fPeriod + 1) * fPeriod;
+ 	}
+-	uint64_t budget;
++	uint64_t budget, wide;
++	nanoseconds_to_absolutetime(3000 * 1000, &wide);
+ 	if (fResync) {
+ 		budget = fPeriod + fPeriod / 4;
+ 	} else if (next - now <= fLead + margin) {
+ 		budget = next - now + margin;
++	} else if (next - now <= wide) {
++		budget = next - now + margin;
++		fTickWidePolls++;
+ 	} else {
+ 		fFlipEarly++;
+ 		IOLockUnlock(fScanLock);
+@@ -1538,8 +1596,10 @@
+ 	if (applied) {
+ 		SweetSurface *old = fShown.surface;
+ 		fShown = fNext;
++		fShownSwap = fShown.swap;
+ 		OSSafeReleaseNULL(old);
+ 		fNextValid = false;
++		fNextSwap = 0;
+ 		fFlips++;
+ 	} else if (at != 0) {
+ 		fFlipUnsure++;
+@@ -1552,6 +1612,7 @@
+ 			IOLog("SWEET FB: double buffer off: no frame end in 8 tries\n");
+ 			layerApply(fNext);
+ 			fNextValid = false;
++			fNextSwap = 0;
+ 		}
+ 	}
+ 	IOLockUnlock(fScanLock);
+@@ -1664,8 +1725,10 @@
+ 		    fScanWhy ? ", last reason: " : "", fScanWhy ? fScanWhy : "");
+ 		disp_say(&p, end, "copies: %llu, avg %llu us, refresh %s%u\n", fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0,
+ 		    fFlushTicks ? "every N vsyncs, N = " : "adaptive, CPU duty % = ", fFlushTicks ? fFlushTicks : fDuty);
+-		disp_say(&p, end, "GPU sync: %llu waits, %llu recopies, %llu forced (sweetfb_gpuwait=%u); early %s (%llu tries, %llu shown)\n",
+-		    fGpuWaits, fGpuRecopies, fGpuForced, fGpuWaitMax, fEarly ? "on" : "off", fEarlyRuns, fEarlyShown);
++		disp_say(&p, end, "GPU sync: %llu waits, %llu recopies, %llu forced (sweetfb_gpuwait=%u); early %s (%llu tries, %llu shown, %llu tick)\n",
++		    fGpuWaits, fGpuRecopies, fGpuForced, fGpuWaitMax, fEarly ? "on" : "off", fEarlyRuns, fEarlyShown, fTickPresents);
++		disp_say(&p, end, "SwapWait: %llu busy, %llu blocking; shown swap %u, next swap %u; wide polls %llu\n",
++		    fSwapWaitBusy, fSwapWaitSlept, fShownSwap, fNextSwap, fTickWidePolls);
+ 		uint64_t pns = 0, polls = fPolls ? fPolls : 1, pollNs = 0;
+ 		absolutetime_to_nanoseconds(fPeriod, &pns);
+ 		absolutetime_to_nanoseconds(fPollAbs / polls, &pollNs);
+@@ -1850,7 +1913,31 @@
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+-	case kSweetFBSwapWait:
++	case kSweetFBSwapWait: {
++		uint32_t swap = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++		uint32_t opts = args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 0;
++		uint32_t ms = args->scalarInputCount > 2 ? (uint32_t)args->scalarInput[2] : 0;
++		uint32_t op = opts & 7;
++		if (fFB->swapDone(swap, op)) {
++			break;
++		}
++		if (opts & 0x80000000u) {
++			ret = kIOReturnBusy;
++			fFB->fSwapWaitBusy++;
++			break;
++		}
++		ms = (ms == 0 || ms > 5000) ? 5000 : ms;
++		ret = kIOReturnTimeout;
++		for (uint32_t t = 0; t < ms; t++) {
++			IOSleep(1);
++			if (fFB->swapDone(swap, op)) {
++				ret = kIOReturnSuccess;
++				break;
++			}
++		}
++		fFB->fSwapWaitSlept++;
++		break;
++	}
+ 	default:
+ 		break;
+ 	}
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -39,6 +39,7 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -69,6 +70,7 @@
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USE         0x18
+ #define SWEET_SURFACE_STATE_VALUE_GEN   0x20
+ #define SWEET_SURFACE_STATE_VALUE_SIZE  0x28
+ #define SWEET_SURFACE_STATE_BULK        0x30
+@@ -517,6 +519,22 @@
+ 	}
+ 
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++	static int sweet_surface_pitch64 = -1;
++	if (sweet_surface_pitch64 < 0) {
++		int on = 1;
++		PE_parse_boot_argn("vivasurfpitch", &on, sizeof(on));
++		sweet_surface_pitch64 = on;
++	}
++	if (sweet_surface_pitch64 && planes == NULL && s->offset == 0 && s->parentID == 0 &&
++	    (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 && props->getObject("IOSurfaceBytesPerRow") != NULL) {
++		uint64_t row = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++		uint64_t rend = row * sweet_div_up(s->height, s->elementHeight);
++		bool ok = row <= UINT32_MAX && (alloc == 0 || rend <= alloc || sweet_surface_pitch64 == 2);
++		if (ok) {
++			s->bytesPerRow = (uint32_t)row;
++			end = rend;
++		}
++	}
+ 	if (alloc < end) {
+ 		alloc = end;
+ 	}
+@@ -537,11 +555,20 @@
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      use[2];
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { use[0] = use[1] = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
++static void
++sweet_surface_use(SweetSurface *s, uint32_t category, int delta)
++{
++	volatile SInt32 *c = (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE +
++	    4 * (category & 1));
++	OSAddAtomic(delta, c);
++}
++
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ 
+ void
+@@ -550,6 +577,11 @@
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		for (uint32_t c = 0; c < 2; c++) {
++			if (use[c] != 0) {
++				sweet_surface_use(surface, c, -(int)use[c]);
++			}
++		}
+ 		sweet_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -602,6 +634,8 @@
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+ 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUseCountDown(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uintptr_t id, uintptr_t category, int delta);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1199,12 +1233,33 @@
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
++IOSurfaceRootUserClient::useCount(uintptr_t id, uintptr_t category, int delta)
++{
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef((uint32_t)id, NULL);
++	uint32_t c = (uint32_t)category & 1;
++	if (ref != NULL && (delta > 0 || ref->use[c] != 0)) {
++		ref->use[c] += delta > 0 ? 1 : -1;
++		sweet_surface_use(ref->surface, c, delta > 0 ? 1 : -1);
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseCount(void *id, void *category,
+     void *, void *, void *, void *)
+ {
+-	return kIOReturnSuccess;
++	return useCount((uintptr_t)id, (uintptr_t)category, 1);
+ }
+ 
++IOReturn
++IOSurfaceRootUserClient::trapUseCountDown(void *id, void *category,
++    void *, void *, void *, void *)
++{
++	return useCount((uintptr_t)id, (uintptr_t)category, -1);
++}
++
+ static IOReturn
+ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+ {
+@@ -1290,7 +1345,7 @@
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+ 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCountDown },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -376,7 +376,35 @@
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
+ static SweetHIDKeyboard *gSweetKeyboard;
++static IOLock *gSweetKeyboardLock;
+ 
++static void
++sweet_kbd_init_lock(void)
++{
++	if (gSweetKeyboardLock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (lock && !OSCompareAndSwapPtr(NULL, lock, &gSweetKeyboardLock)) {
++			IOLockFree(lock);
++		}
++	}
++}
++
++static SweetHIDKeyboard *
++sweet_kbd_retain(void)
++{
++	sweet_kbd_init_lock();
++	if (gSweetKeyboardLock == NULL) {
++		return NULL;
++	}
++	IOLockLock(gSweetKeyboardLock);
++	SweetHIDKeyboard *kbd = gSweetKeyboard;
++	if (kbd != NULL) {
++		kbd->retain();
++	}
++	IOLockUnlock(gSweetKeyboardLock);
++	return kbd;
++}
++
+ bool
+ SweetHIDKeyboard::start(IOService *provider)
+ {
+@@ -412,9 +440,6 @@
+ 		pairs->release();
+ 	}
+ 
+-	gSweetKeyboard = this;
+-	registerService();
+-	IOLog("SWEET HID: external USB keyboard registered\n");
+ 	return true;
+ }
+ 
+@@ -773,38 +798,104 @@
+ extern "C" void
+ sweet_hid_keyboard_key(UInt32 usagePage, UInt32 usage, int down)
+ {
+-	if (gSweetKeyboard && usage != 0) {
+-		gSweetKeyboard->key(usagePage, usage, down != 0);
++	if (usage == 0) {
++		return;
+ 	}
++	SweetHIDKeyboard *kbd = sweet_kbd_retain();
++	if (kbd != NULL) {
++		kbd->key(usagePage, usage, down != 0);
++		kbd->release();
++	}
+ }
+ 
+ extern "C" void
+ sweet_hid_keyboard_report(const uint8_t *buf, uint32_t len, int is_boot)
+ {
+-	if (!gSweetKeyboard || buf == NULL || len == 0) {
++	if (buf == NULL || len == 0) {
+ 		return;
+ 	}
++	SweetHIDKeyboard *kbd = sweet_kbd_retain();
++	if (kbd == NULL) {
++		return;
++	}
+ 	if (is_boot) {
+ 		if (len >= 8) {
+-			gSweetKeyboard->reportBoot(buf);
++			kbd->reportBoot(buf);
+ 		}
++		kbd->release();
+ 		return;
+ 	}
+ 	uint8_t rid = buf[0];
+ 	if ((rid == 1u || rid == 4u) && len >= 9u) {
+-		gSweetKeyboard->reportBoot(buf + 1);
++		kbd->reportBoot(buf + 1);
+ 	} else if ((rid == 2u || rid == 3u) && len >= 3u) {
+ 		uint16_t u = (uint16_t)(buf[1] | ((uint16_t)buf[2] << 8));
+-		gSweetKeyboard->reportConsumer(u);
++		kbd->reportConsumer(u);
+ 	} else if (len == 8u) {
+-		gSweetKeyboard->reportBoot(buf);
++		kbd->reportBoot(buf);
+ 	}
++	kbd->release();
+ }
+ 
++extern "C" int
++sweet_hid_keyboard_is_attached(void)
++{
++	return gSweetKeyboard != NULL ? 1 : 0;
++}
++
+ extern "C" void
+ sweet_hid_keyboard_set_connected(int connected, uint16_t vid, uint16_t pid)
+ {
+-	if (gSweetKeyboard) {
+-		gSweetKeyboard->setConnected(connected != 0, vid, pid);
++	sweet_kbd_init_lock();
++	if (gSweetKeyboardLock == NULL) {
++		return;
+ 	}
++	if (!connected) {
++		IOLockLock(gSweetKeyboardLock);
++		SweetHIDKeyboard *kbd = gSweetKeyboard;
++		gSweetKeyboard = NULL;
++		IOLockUnlock(gSweetKeyboardLock);
++		if (kbd != NULL) {
++			kbd->releaseAll();
++			kbd->terminate();
++			kbd->release();
++			IOLog("SWEET HID: external USB keyboard detached\n");
++		}
++		return;
++	}
++	SweetHIDKeyboard *existing = sweet_kbd_retain();
++	if (existing != NULL) {
++		existing->setConnected(true, vid, pid);
++		existing->release();
++		return;
++	}
++	IOService *res = IOService::getResourceService();
++	SweetHIDKeyboard *kbd = res != NULL ? OSTypeAlloc(SweetHIDKeyboard) : NULL;
++	if (kbd == NULL) {
++		return;
++	}
++	if (!kbd->init() || !kbd->attach(res)) {
++		kbd->release();
++		return;
++	}
++	if (!kbd->start(res)) {
++		kbd->detach(res);
++		kbd->release();
++		return;
++	}
++	kbd->setConnected(true, vid, pid);
++	bool installed = false;
++	IOLockLock(gSweetKeyboardLock);
++	if (gSweetKeyboard == NULL) {
++		gSweetKeyboard = kbd;
++		installed = true;
++	}
++	IOLockUnlock(gSweetKeyboardLock);
++	if (installed) {
++		kbd->registerService();
++		IOLog("SWEET HID: external USB keyboard attached (vid=0x%04x pid=0x%04x)\n", vid, pid);
++	} else {
++		kbd->terminate();
++		kbd->release();
++	}
+ }
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -139,11 +139,6 @@
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
+     "   {"
+-    "     'IOClass'         = SweetHIDKeyboard;"
+-    "     'IOProviderClass' = IOResources;"
+-    "     'IOMatchCategory' = SweetHIDKeyboard;"
+-    "   },"
+-    "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+--- a/bsd/dev/viva_usb_host.c
++++ b/bsd/dev/viva_usb_host.c
+@@ -21,6 +21,7 @@
+ extern void sweet_hid_keyboard_key(uint32_t usagePage, uint32_t usage, int down);
+ extern void sweet_hid_keyboard_report(const uint8_t *buf, uint32_t len, int is_boot);
+ extern void sweet_hid_keyboard_set_connected(int connected, uint16_t vid, uint16_t pid);
++extern int sweet_hid_keyboard_is_attached(void);
+ 
+ #define U3P_U2PHYDTM1           0x06cu
+ #define P2C_RG_UART_EN          (1u << 16)
+@@ -723,12 +724,23 @@
+ 		args++;
+ 	}
+ 	if (*args == 0 || strncmp(args, "status", 6) == 0) {
+-		snprintf(out, len, "kbd: host=%u drd=%u otg=%u enum=%u vid=%04x pid=%04x ep=0x%02x boot=%u uac2=%u rx=%u err=%u\n",
++		snprintf(out, len, "kbd: attached=%d host=%u drd=%u otg=%u enum=%u vid=%04x pid=%04x ep=0x%02x boot=%u uac2=%u rx=%u err=%u\n",
++		    sweet_hid_keyboard_is_attached(),
+ 		    vh.host_active ? 1u : 0u, (unsigned)vh.dual_role, vh.otg_on ? 1u : 0u,
+ 		    vh.enumerated ? 1u : 0u, vh.vid, vh.pid, vh.hid_ep ? (vh.hid_ep | 0x80u) : 0u,
+ 		    vh.hid_boot_mode ? 1u : 0u, vh.uac2_present ? 1u : 0u, vh.reports_rx, vh.errors);
++		return;
++	}
++	if (strncmp(args, "attach", 6) == 0) {
++		sweet_hid_keyboard_set_connected(1, 0x1209, 0x0001);
++		snprintf(out, len, "kbd: attached=%d\n", sweet_hid_keyboard_is_attached());
+ 		return;
+ 	}
++	if (strncmp(args, "detach", 6) == 0) {
++		sweet_hid_keyboard_set_connected(0, 0, 0);
++		snprintf(out, len, "kbd: attached=%d\n", sweet_hid_keyboard_is_attached());
++		return;
++	}
+ 	if (strncmp(args, "type ", 5) == 0) {
+ 		const char *p = args + 5;
+ 		uint32_t sent = 0;
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -438,26 +438,35 @@
+ 		viva_lowmem_total += len;
+ 		last = pa + len;
+ 	}
+-	viva_lowmem_base = viva_lowmem[0].pa;
+ 	uint32_t pool_on = 1;
+ 	PE_parse_boot_argn("vivascanoutpool", &pool_on, sizeof(pool_on));
+-	if (pool_on) {
+-		int best = -1;
+-		for (unsigned int i = 0; i < viva_lowmem_count; i++) {
+-			pmap_paddr_t end = viva_lowmem[i].pa + viva_lowmem[i].len;
+-			if (end <= (1ull << 32) && viva_lowmem[i].len >= VIVA_SCANOUT_POOL_SIZE + (16ull << 20)) {
+-				if (best < 0 || viva_lowmem[i].len > viva_lowmem[best].len) {
+-					best = (int)i;
++	if (pool_on && viva_lowmem_count > 0) {
++		if (viva_lowmem[0].pa + viva_lowmem[0].len <= (1ull << 32) &&
++		    viva_lowmem[0].len >= VIVA_SCANOUT_POOL_SIZE + (16ull << 20)) {
++			viva_scanout_pool_pa = viva_lowmem[0].pa;
++			viva_scanout_pool_size = VIVA_SCANOUT_POOL_SIZE;
++			viva_lowmem[0].pa += VIVA_SCANOUT_POOL_SIZE;
++			viva_lowmem[0].len -= VIVA_SCANOUT_POOL_SIZE;
++			viva_lowmem_total -= VIVA_SCANOUT_POOL_SIZE;
++		} else {
++			int best = -1;
++			for (unsigned int i = 0; i < viva_lowmem_count; i++) {
++				pmap_paddr_t end = viva_lowmem[i].pa + viva_lowmem[i].len;
++				if (end <= (1ull << 32) && viva_lowmem[i].len >= VIVA_SCANOUT_POOL_SIZE + (16ull << 20)) {
++					if (best < 0 || viva_lowmem[i].len > viva_lowmem[best].len) {
++						best = (int)i;
++					}
+ 				}
+ 			}
+-		}
+-		if (best >= 0) {
+-			viva_lowmem[best].len -= VIVA_SCANOUT_POOL_SIZE;
+-			viva_lowmem_total -= VIVA_SCANOUT_POOL_SIZE;
+-			viva_scanout_pool_pa = viva_lowmem[best].pa + viva_lowmem[best].len;
+-			viva_scanout_pool_size = VIVA_SCANOUT_POOL_SIZE;
++			if (best >= 0) {
++				viva_lowmem[best].len -= VIVA_SCANOUT_POOL_SIZE;
++				viva_lowmem_total -= VIVA_SCANOUT_POOL_SIZE;
++				viva_scanout_pool_pa = viva_lowmem[best].pa + viva_lowmem[best].len;
++				viva_scanout_pool_size = VIVA_SCANOUT_POOL_SIZE;
++			}
+ 		}
+ 	}
++	viva_lowmem_base = viva_lowmem[0].pa;
+ }
+ 
+ /* In a low-bank piece (pmap.c: the other pages below gPhysBase are carve-outs, I/O by default as before 0209). */
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7457,6 +7457,10 @@
+ 	return pmap_get_refmod(pn);   /* return ref/chg status */
+ }
+ 
++#if defined(SWEET)
++extern void viva_scanout_pool_get(uint64_t *pa, uint64_t *size);
++#endif
++
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
+@@ -7466,6 +7470,13 @@
+ 	if (ptoa(last) < vm_first_phys) {
+ 		return FALSE;
+ 	}
++#if defined(SWEET)
++	uint64_t pool_pa = 0, pool_sz = 0;
++	viva_scanout_pool_get(&pool_pa, &pool_sz);
++	if (pool_sz != 0 && ptoa(first) >= pool_pa && ptoa(last) < pool_pa + pool_sz) {
++		return FALSE;
++	}
++#endif
+ 
+ 	return TRUE;
+ }
+--- a/osfmk/arm64/viva_cpufreq.c
++++ b/osfmk/arm64/viva_cpufreq.c
+@@ -385,7 +385,7 @@
+ 			}
+ 			want[d] = t;
+ 		}
+-		if (gFast) {
++		if (gFast && boost) {
+ 			int need = idx_for_mhz(DOM_BIG, (unsigned)gOppMhz[DOM_LL][want[DOM_LL]] * 140u / 146u);
+ 			bool suspend = need < ceiling_idx(DOM_BIG);
+ 			if (!suspend && want[DOM_BIG] > need) {

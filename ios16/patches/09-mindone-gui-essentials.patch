@@ -1,0 +1,440 @@
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index 0f4499a..7feac1e 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -26,6 +26,8 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int viva_kern_rename(const char *from, const char *to);
+ extern int viva_kern_mkdir(const char *path, int mode);
++extern void viva_gpu_link(const char *args, char *out, size_t outLen);
++extern int sweet_console_muted;
+ 
+ void viva_usb_probe(void);
+ void viva_usb_set_pwrap_read(int (*fn)(uint32_t, uint32_t *));
+@@ -1072,8 +1074,26 @@ vl_command(void)
+ 			wr32(vl.toprgu, WDT_SWRST, WDT_SWRST_KEY);
+ 			delay(5000);
+ 		}
++	} else if (IS("gpu")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		char out[2048];
++		out[0] = 0;
++		viva_gpu_link(rest, out, sizeof(out));
++		vl_reply("%s", out);
++	} else if (IS("console")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		if (strcmp(rest, "on") == 0) {
++			sweet_console_muted = 0;
++		} else if (strcmp(rest, "off") == 0) {
++			sweet_console_muted = 1;
++		}
++		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetAMFI.cpp b/iokit/Kernel/arm/SweetAMFI.cpp
+new file mode 100644
+index 0000000..47545c5
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetAMFI.cpp
+@@ -0,0 +1,76 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <sys/proc.h>
++
++class AppleMobileFileIntegrity : public IOService {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++
++bool
++AppleMobileFileIntegrity::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleMobileFileIntegrityUserClient");
++	registerService();
++	IOLog("SWEET AMFI: AppleMobileFileIntegrity registered (trust cache checks always pass)\n");
++	return true;
++}
++
++class AppleMobileFileIntegrityUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
++
++IOReturn
++AppleMobileFileIntegrityUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++#define SWEET_AMFI_SEL_TRUST_CACHE 6
++
++static uint64_t sweet_amfi_uc_logged;
++
++IOReturn
++AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = (selector == SWEET_AMFI_SEL_TRUST_CACHE) ? kIOReturnSuccess : kIOReturnUnsupported;
++
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (selector >= 64 || !(sweet_amfi_uc_logged & (1ULL << selector))) {
++		if (selector < 64) {
++			sweet_amfi_uc_logged |= 1ULL << selector;
++		}
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AMFI: %s sel %u in %u/%u out %u/%u -> %#x\n", name, selector,
++		    args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize, ret);
++	}
++	return ret;
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3b2a094..51b9d23 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -229,7 +229,7 @@ AppleCLCD::defaultSurface(void)
+ 			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+ 			    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+ 			    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+-			    allocSize, 0x00000000ffffc000ull);
++			    allocSize, 0);
+ 			if (buf != NULL) {
+ 				IOByteCount seg = 0;
+ 				addr64_t phys = buf->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+@@ -520,6 +520,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
++		viva_gpu_surface_wait(s, 50);
++		sweet_surface_before_cpu_access(s);
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 5eb1dac..2eff3c0 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -43,7 +43,11 @@
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
++	kSweetSurfaceSetValue           = 9,
++	kSweetSurfaceCopyValues         = 10,
++	kSweetSurfaceRemoveValue        = 11,
+ 	kSweetSurfaceLimits             = 13,
++	kSweetSurfaceSetBulk            = 27,
+ 	kSweetSurfaceLookupFromPort     = 34,
+ 	kSweetSurfaceCreatePort         = 35,
+ };
+@@ -65,6 +69,11 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_VALUE_GEN   0x20
++#define SWEET_SURFACE_STATE_VALUE_SIZE  0x28
++#define SWEET_SURFACE_STATE_BULK        0x30
++#define SWEET_SURFACE_BULK_SIZE         0x70
++#define SWEET_SURFACE_MAX_VALUES        (256u << 10)
+ #define kIOSurfaceLockReadOnly          0x1
+ #define kIOSurfaceLockAvoidSync         0x2
+ #define SWEET_SURFACE_LOCK_WAIT_MS      1000
+@@ -90,6 +99,7 @@ SweetSurface::free()
+ 	OSSafeReleaseNULL(state);
+ 	OSSafeReleaseNULL(gpuFence);
+ 	OSSafeReleaseNULL(gpuPrev);
++	OSSafeReleaseNULL(values);
+ 	OSObject::free();
+ }
+ 
+@@ -464,6 +474,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
++	IOReturn values(uint32_t selector, IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -775,6 +786,198 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	return ret;
+ }
+ 
++static SweetSurface *sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id);
++
++static IOReturn
++sweet_struct_in(IOExternalMethodArguments *args, uint32_t max, uint8_t **buf, uint32_t *len)
++{
++	uint32_t n = args->structureInputDescriptor ? (uint32_t)args->structureInputDescriptor->getLength() :
++	    args->structureInputSize;
++	if (n == 0 || n > max) {
++		return kIOReturnBadArgument;
++	}
++	*buf = (uint8_t *)IOMallocData(n);
++	if (*buf == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		IOMemoryDescriptor *md = args->structureInputDescriptor;
++		if (md->prepare() != kIOReturnSuccess) {
++			IOFreeData(*buf, n);
++			return kIOReturnVMError;
++		}
++		md->readBytes(0, *buf, n);
++		md->complete();
++	} else {
++		memcpy(*buf, args->structureInput, n);
++	}
++	*len = n;
++	return kIOReturnSuccess;
++}
++
++static uint32_t
++sweet_surface_values_changed(SweetSurface *s)
++{
++	uint8_t *st = (uint8_t *)s->state->getBytesNoCopy();
++	uint32_t gen, size = 1;
++	memcpy(&gen, st + SWEET_SURFACE_STATE_VALUE_GEN, 4);
++	gen = (gen + 2) | 1;
++	OSSerialize *ser = OSSerialize::binaryWithCapacity(1024);
++	if (ser != NULL && s->values != NULL && s->values->serialize(ser)) {
++		size = ser->getLength();
++	}
++	OSSafeReleaseNULL(ser);
++	memcpy(st + SWEET_SURFACE_STATE_VALUE_SIZE, &size, 4);
++	__asm__ volatile ("dmb ish" : : : "memory");
++	memcpy(st + SWEET_SURFACE_STATE_VALUE_GEN, &gen, 4);
++	return gen;
++}
++
++static const struct { uint8_t off, len; } sweet_surface_bulk_fields[15] = {
++	{ 0x00, 32 }, { 0x20, 16 }, { 0x30, 8 }, { 0x38, 1 }, { 0x39, 1 }, { 0x3a, 1 }, { 0x3b, 1 }, { 0x3c, 1 },
++	{ 0x3d, 1 }, { 0x3e, 1 }, { 0x3f, 1 }, { 0x40, 24 }, { 0x58, 4 }, { 0x5c, 8 }, { 0x64, 1 },
++};
++
++IOReturn
++IOSurfaceRootUserClient::values(uint32_t selector, IOExternalMethodArguments *args)
++{
++	uint8_t *in = NULL;
++	uint32_t len = 0;
++	IOReturn ret = sweet_struct_in(args, SWEET_SURFACE_MAX_VALUES + 16, &in, &len);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint32_t id;
++	memcpy(&id, in + (selector == kSweetSurfaceSetBulk ? 0x80 : 0), 4);
++	SweetSurface *s = (selector == kSweetSurfaceSetBulk ? len >= 0x84 : len >= 8) ?
++	    sweet_surface_held(fLock, fRefs, id) : NULL;
++	if (s == NULL) {
++		IOFreeData(in, len);
++		return kIOReturnNotFound;
++	}
++	uint32_t gen = 0;
++	uint8_t *st = (uint8_t *)s->state->getBytesNoCopy();
++	sweet_surf_log_once("sel", selector);
++
++	switch (selector) {
++	case kSweetSurfaceSetValue: {
++		OSObject *obj = OSUnserializeXML((const char *)in + 8, len - 8);
++		OSArray *arr = OSDynamicCast(OSArray, obj);
++		OSDictionary *merge = arr && arr->getCount() == 1 ? OSDynamicCast(OSDictionary, arr->getObject(0)) : NULL;
++		OSString *key = arr && arr->getCount() == 2 ? OSDynamicCast(OSString, arr->getObject(1)) : NULL;
++		if (merge == NULL && key == NULL) {
++			IOLog("SWEET SURF: SetValue on %u: unexpected payload (%u bytes)\n", id, len);
++			ret = kIOReturnBadArgument;
++		} else {
++			IOLockLock(sweet_surface_lock);
++			if (s->values == NULL) {
++				s->values = OSDictionary::withCapacity(4);
++			}
++			if (s->values == NULL) {
++				ret = kIOReturnNoMemory;
++			} else if (merge != NULL) {
++				s->values->merge(merge);
++			} else {
++				s->values->setObject(key, arr->getObject(0));
++			}
++			if (ret == kIOReturnSuccess) {
++				gen = sweet_surface_values_changed(s);
++				uint32_t size;
++				memcpy(&size, st + SWEET_SURFACE_STATE_VALUE_SIZE, 4);
++				if (size > SWEET_SURFACE_MAX_VALUES) {
++					if (merge != NULL) {
++						s->values->flushCollection();
++					} else {
++						s->values->removeObject(key);
++					}
++					gen = sweet_surface_values_changed(s);
++					ret = kIOReturnNoMemory;
++				}
++			}
++			IOLockUnlock(sweet_surface_lock);
++		}
++		OSSafeReleaseNULL(obj);
++		break;
++	}
++	case kSweetSurfaceRemoveValue: {
++		char *key = (char *)in + 8;
++		in[len - 1] = 0;
++		IOLockLock(sweet_surface_lock);
++		if (s->values != NULL) {
++			if (len <= 9 || key[0] == 0) {
++				s->values->flushCollection();
++			} else {
++				s->values->removeObject(key);
++			}
++		}
++		gen = sweet_surface_values_changed(s);
++		IOLockUnlock(sweet_surface_lock);
++		break;
++	}
++	case kSweetSurfaceCopyValues: {
++		IOLockLock(sweet_surface_lock);
++		OSSerialize *ser = OSSerialize::binaryWithCapacity(1024);
++		OSDictionary *empty = s->values == NULL ? OSDictionary::withCapacity(1) : NULL;
++		OSDictionary *dict = s->values != NULL ? s->values : empty;
++		if (ser == NULL || dict == NULL || !dict->serialize(ser)) {
++			ret = kIOReturnNoMemory;
++		} else {
++			uint32_t n = ser->getLength(), total = 8 + n;
++			uint8_t *out = (uint8_t *)IOMallocData(total);
++			if (out == NULL) {
++				ret = kIOReturnNoMemory;
++			} else {
++				memcpy(out, &n, 4);
++				memcpy(out + 4, st + SWEET_SURFACE_STATE_VALUE_GEN, 4);
++				memcpy(out + 8, ser->text(), n);
++				IOMemoryDescriptor *md = args->structureOutputDescriptor;
++				if (md != NULL && md->prepare() != kIOReturnSuccess) {
++					ret = kIOReturnVMError;
++				} else {
++					ret = sweet_struct_out(args, out, total);
++					if (md != NULL) {
++						md->complete();
++					}
++				}
++				IOFreeData(out, total);
++			}
++		}
++		OSSafeReleaseNULL(ser);
++		OSSafeReleaseNULL(empty);
++		IOLockUnlock(sweet_surface_lock);
++		break;
++	}
++	case kSweetSurfaceSetBulk: {
++		uint64_t size, mask;
++		memcpy(&size, in + 0x70, 8);
++		memcpy(&mask, in + 0x78, 8);
++		IOLockLock(sweet_surface_lock);
++		for (uint32_t bit = 0; bit < 15; bit++) {
++			uint32_t off = sweet_surface_bulk_fields[bit].off, n = sweet_surface_bulk_fields[bit].len;
++			if ((mask & (1ull << bit)) && off + n <= size && off + n <= SWEET_SURFACE_BULK_SIZE) {
++				memcpy(st + SWEET_SURFACE_STATE_BULK + off, in + off, n);
++			}
++		}
++		uint32_t vsize;
++		memcpy(&vsize, st + SWEET_SURFACE_STATE_VALUE_SIZE, 4);
++		if (vsize == 0) {
++			sweet_surface_values_changed(s);
++		}
++		IOLockUnlock(sweet_surface_lock);
++		break;
++	}
++	}
++	IOFreeData(in, len);
++	s->release();
++	if (selector == kSweetSurfaceSetValue || selector == kSweetSurfaceRemoveValue) {
++		if (args->structureOutput != NULL && args->structureOutputSize >= 4) {
++			memcpy(args->structureOutput, &gen, 4);
++			args->structureOutputSize = 4;
++		}
++	}
++	return ret;
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -793,6 +996,11 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ 	case kSweetSurfaceCreate:
+ 		return create(args);
++	case kSweetSurfaceSetValue:
++	case kSweetSurfaceCopyValues:
++	case kSweetSurfaceRemoveValue:
++	case kSweetSurfaceSetBulk:
++		return values(selector, args);
+ 	case kSweetSurfaceLookup: {
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 542bb78..9c09d17 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -44,6 +44,7 @@ public:
+ 	OSObject                 *gpuFence;
+ 	OSObject                 *gpuPrev;
+ 	uint64_t                  gpuJobs;
++	OSDictionary             *values;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2e7bc85..30d6d59 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -109,6 +109,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
+     "   {"
++    "     'IOClass'         = AppleMobileFileIntegrity;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleMobileFileIntegrity;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOCoreSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 37e4dfd..62e129d 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,7 @@ iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitc
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetAMFI.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/VivaGPU.cpp                                     optional iokitcpp

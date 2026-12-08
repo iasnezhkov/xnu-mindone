@@ -1,0 +1,90 @@
+diff --git a/driver/metal/VMDevice.m b/driver/metal/VMDevice.m
+index 5f1020f..6bc43f7 100644
+--- a/driver/metal/VMDevice.m
++++ b/driver/metal/VMDevice.m
+@@ -33,7 +33,7 @@ static unsigned long long VMFeatureProfileValue(void) {
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         if ([_MTLDevice respondsToSelector:@selector(featureProfile:supportsFeatureSet:)])
+-            for (unsigned long long p = 0; p < 64; p++) {
++            for (unsigned long long p = 0; p < 256; p++) {
+                 BOOL apple4 = getenv("VMG_APPLE4") != NULL;
+                 MTLFeatureSet want = apple4 ? MTLFeatureSet_iOS_GPUFamily4_v2 : MTLFeatureSet_iOS_GPUFamily3_v4;
+                 MTLFeatureSet above = apple4 ? MTLFeatureSet_iOS_GPUFamily5_v1 : MTLFeatureSet_iOS_GPUFamily4_v1;
+@@ -134,6 +134,16 @@ - (void)trackAllocation:(int64_t)delta {
+ // The base class answers several limit queries from its _limits struct, whose fields differ between OS versions
+ // (iOS 16 lacks macOS's maxAccelerationStructureLevels, and _supportedGPUFamilies follows it there). The field
+ // offsets are read from the ivar's type encoding ({?="name"I"name"f..."name"Q}), so fields are set by name.
++static const char *VMSkipBalanced(const char *p, char open, char close) {
++    int depth = 0;
++    while (*p) {
++        if (*p == open) depth++;
++        else if (*p == close && --depth == 0) return p;
++        p++;
++    }
++    return NULL;
++}
++
+ static NSDictionary<NSString *, NSNumber *> *VMLimitOffsets(Ivar ivar, size_t *size) {
+     const char *enc = ivar_getTypeEncoding(ivar);
+     NSMutableDictionary *d = [NSMutableDictionary dictionary];
+@@ -144,10 +154,26 @@ - (void)trackAllocation:(int64_t)delta {
+         if (!end) return nil;
+         NSString *name = [[NSString alloc] initWithBytes:p + 1 length:(NSUInteger)(end - p - 1) encoding:NSUTF8StringEncoding];
+         char t = end[1];
+-        size_t sz = t == 'Q' || t == 'q' || t == 'd' ? 8 : t == 'I' || t == 'i' || t == 'f' ? 4 : 0;
++        if (t == '{' || t == '[') {
++            const char *closed = VMSkipBalanced(end + 1, t, t == '{' ? '}' : ']');
++            if (!closed) return nil;
++            NSUInteger aggSize = 0, aggAlign = 1;
++            @try {
++                NSGetSizeAndAlignment(end + 1, &aggSize, &aggAlign);
++            } @catch (NSException *ex) {
++                return nil;
++            }
++            if (aggSize == 0) return nil;
++            if (aggAlign == 0) aggAlign = 1;
++            off = (off + aggAlign - 1) & ~(aggAlign - 1);
++            off += aggSize;
++            p = closed;
++            continue;
++        }
++        size_t sz = (t == 'Q' || t == 'q' || t == 'd') ? 8 : (t == 'I' || t == 'i' || t == 'f') ? 4 : (t == 'S' || t == 's') ? 2 : (t == 'B' || t == 'c' || t == 'C') ? 1 : 0;
+         if (!sz) return nil;
+         off = (off + sz - 1) & ~(sz - 1);
+-        d[name] = @((off << 4) | sz);
++        d[name] = @((off << 12) | ((size_t)(unsigned char)t << 4) | sz);
+         off += sz;
+         p = end + 1;
+     }
+@@ -166,10 +192,15 @@ - (void)fillLimits {
+     void (^set)(NSString *, double) = ^(NSString *name, double v) {
+         NSNumber *n = offsets[name];
+         if (!n) return;
+-        size_t off = n.unsignedLongValue >> 4, sz = n.unsignedLongValue & 15;
+-        if ([name isEqualToString:@"maxLineWidth"] || [name isEqualToString:@"maxPointSize"]) { float f = (float)v; memcpy(base + off, &f, 4); }
++        size_t encv = n.unsignedLongValue;
++        size_t off = encv >> 12, sz = encv & 15;
++        char t = (char)((encv >> 4) & 0xff);
++        if (t == 'f') { float f = (float)v; memcpy(base + off, &f, 4); }
++        else if (t == 'd') { double dv = v; memcpy(base + off, &dv, 8); }
+         else if (sz == 8) { uint64_t q = (uint64_t)v; memcpy(base + off, &q, 8); }
+-        else { uint32_t u = (uint32_t)v; memcpy(base + off, &u, 4); }
++        else if (sz == 4) { uint32_t u = (uint32_t)v; memcpy(base + off, &u, 4); }
++        else if (sz == 2) { uint16_t u = (uint16_t)v; memcpy(base + off, &u, 2); }
++        else if (sz == 1) { uint8_t u = (uint8_t)v; memcpy(base + off, &u, 1); }
+     };
+     set(@"maxColorAttachments", 8);
+     set(@"maxVertexAttributes", 31);
+@@ -218,9 +249,9 @@ - (NSString *)name { return _name; }
+ // _MTLDevice returns NULL, and MTLPipelineLibraryBuilder::newLibraryWithFile (CA::OGL::new_metal_context, i.e.
+ // backboardd at boot) dereferences it. Zeros + our name are what Metal itself uses for devices without it: no
+ // precompiled pipeline matches, everything is compiled from AIR.
+-typedef struct { uint64_t type; uint32_t subtype; const char *name; } VMTargetDeviceArch;
++typedef struct { uint64_t type; uint32_t subtype; const char *name; uint64_t pad[5]; } VMTargetDeviceArch;
+ - (const VMTargetDeviceArch *)targetDeviceInfo {
+-    static const VMTargetDeviceArch arch = { 0, 0, "viva_mali_g57" };
++    static const VMTargetDeviceArch arch = { 0, 0, "viva_mali_g57", { 0, 0, 0, 0, 0 } };
+     return &arch;
+ }
+ - (NSString *)familyName { return @"Mali"; }

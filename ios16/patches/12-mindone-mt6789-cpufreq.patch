@@ -1,0 +1,988 @@
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index f3d3f27..346ea5c 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -28,6 +28,7 @@ extern int viva_kern_rename(const char *from, const char *to);
+ extern int viva_kern_mkdir(const char *path, int mode);
+ extern void viva_gpu_link(const char *args, char *out, size_t outLen);
+ extern void viva_disp_link(const char *args, char *out, size_t outLen);
++extern void viva_cpufreq_link(const char *args, char *out, size_t outLen);
+ extern void sweet_ps(const char *arg, char *out, size_t len);
+ extern void sweet_kill(const char *arg, char *out, size_t len);
+ extern int sweet_console_muted;
+@@ -1102,6 +1103,14 @@ vl_command(void)
+ 		disp_reply[0] = 0;
+ 		viva_disp_link(rest, disp_reply, sizeof(disp_reply));
+ 		vl_reply("%s", disp_reply);
++	} else if (IS("cpu")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		static char cpu_reply[4000];
++		cpu_reply[0] = 0;
++		viva_cpufreq_link(rest, cpu_reply, sizeof(cpu_reply));
++		vl_reply("%s", cpu_reply);
+ 	} else if (IS("console")) {
+ 		while (*rest == ' ') {
+ 			rest++;
+@@ -1113,7 +1122,7 @@ vl_command(void)
+ 		}
+ 		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6aea5ae..0c6683d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -40,6 +40,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void (*sweet_fb_panic_hook)(void);
+ extern "C" void viva_disp_link(const char *args, char *out, size_t outLen);
+ extern "C" void sweet_fb_gpu_done(void);
++extern "C" void viva_cpufreq_ui_activity(void);
+ volatile uint32_t sweet_fb_gpu_waits = 0;
+ static void (*gSweetDisplayPowerHook)(int on);
+ 
+@@ -742,6 +743,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	fQueueSeq[fQueueCount++] = ++fSeq;
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
++	viva_cpufreq_ui_activity();
+ 	earlyKick();
+ 	uint32_t mask = get32(rec, 0x104);
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+diff --git a/iokit/Kernel/arm/VivaPwrap.cpp b/iokit/Kernel/arm/VivaPwrap.cpp
+index 0816ab9..70f8567 100644
+--- a/iokit/Kernel/arm/VivaPwrap.cpp
++++ b/iokit/Kernel/arm/VivaPwrap.cpp
+@@ -6,6 +6,7 @@
+ #include "VivaPMIC.h"
+ 
+ extern "C" void viva_usb_set_pwrap_read(int (*fn)(uint32_t, uint32_t *));
++extern "C" void viva_cpufreq_start(void);
+ 
+ #define PWRAP_SWINF_2_ACC       0x880u
+ #define PWRAP_SWINF_2_WDATA     0x884u
+@@ -316,6 +317,7 @@ VivaPwrap::start(IOService *provider)
+ 	}
+ 	gVivaPwrap = this;
+ 	viva_usb_set_pwrap_read(viva_pwrap_usb_read);
++	viva_cpufreq_start();
+ 	IOLog("VIVA PWRAP: MT6789 ARB SWINF_2 ready (sta 0x%08x hwcid 0x%04x top 0x%04x)\n",
+ 	    sta, hwcid, top);
+ 	registerService();
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index e8adafe..8493f7f 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -32,6 +32,7 @@
+ #include <pexpert/device_tree.h>
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void viva_cpufreq_ui_activity(void);
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -458,6 +459,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS || fPanelW <= 0 || fPanelH <= 0) {
+ 		return;
+ 	}
++	viva_cpufreq_ui_activity();
+ 	int maxX = fPanelW - 1;
+ 	int maxY = fPanelH - 1;
+ 	x = x < 0 ? 0 : (x > maxX ? maxX : x);
+diff --git a/osfmk/arm64/viva_cpufreq.c b/osfmk/arm64/viva_cpufreq.c
+new file mode 100644
+index 0000000..566efb4
+--- /dev/null
++++ b/osfmk/arm64/viva_cpufreq.c
+@@ -0,0 +1,719 @@
++// SPDX-License-Identifier: MIT
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include <kern/misc_protos.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread_call.h>
++#include <kern/processor.h>
++#include <kern/recount.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int viva_pwrap_read_pmic(uint32_t addr, uint32_t *value);
++extern uint64_t sched_viva_fast_cpus;
++extern int viva_lowpri_max;
++extern uint64_t viva_lowpri_time_now(int c);
++
++void viva_cpufreq_start(void);
++void viva_cpufreq_ui_activity(void);
++void viva_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals);
++void viva_cpufreq_set_lowpower(int on);
++void viva_cpufreq_set_thermal_cap(int idx);
++void viva_cpufreq_link(const char *args, char *out, size_t outLen);
++
++#define CSRAM_PAGE_PA       0x0011b000ull
++#define CSRAM_PAGE_SIZE     0x2000u
++#define CSRAM_LL_OFF        0xc10u
++#define CSRAM_BIG_OFF       0xd30u
++#define REG_FREQ_LUT_BASE   0x00u
++#define REG_FREQ_ENABLE     0x84u
++#define REG_FREQ_PERF_STATE 0x88u
++#define REG_FREQ_HW_STATE   0x8cu
++#define CPUFREQ_HW_STATUS   0x1u
++
++#define MAX_OPPS            32
++#define LL_FIRST            0
++#define LL_LAST             5
++#define BIG_FIRST           6
++#define BIG_LAST            7
++
++#define VPROC11_DBG0        0x139eu
++#define VPROC12_DBG0        0x141eu
++
++enum { DOM_LL = 0, DOM_BIG = 1, NDOM = 2 };
++static const char *const kDomName[NDOM] = { "ll", "big" };
++static const uint32_t kDomOff[NDOM] = { CSRAM_LL_OFF, CSRAM_BIG_OFF };
++static const uint64_t kPllCon1[3] = { 0x1000c20cull, 0x1000c21cull, 0x1000c25cull };
++
++static LCK_GRP_DECLARE(viva_cpufreq_grp, "viva_cpufreq");
++static LCK_MTX_DECLARE(viva_cpufreq_lock, &viva_cpufreq_grp);
++
++static vm_offset_t gCsram;
++static int gMode = 2;
++static bool gReady;
++static bool gHwEnabled[NDOM];
++static bool gGov;
++static bool gFast = true;
++static bool gFastSuspended;
++static bool gLowPower;
++static bool gBoost = true;
++static volatile bool gBoosting;
++static volatile bool gSlowPoll;
++static volatile uint64_t gBoostUntil;
++static uint64_t gBoostAbs;
++static int gOppCount[NDOM];
++static uint16_t gOppMhz[NDOM][MAX_OPPS];
++static int gIdx[NDOM];
++static int gBootIdx[NDOM];
++static int gMaxIdx[NDOM];
++static int gLpmIdx[NDOM];
++static int gBoostIdx[NDOM];
++static int gFloorIdx[NDOM];
++static int gThermIdx;
++static int gDown[NDOM];
++static int gTargetPct = 500;
++static int gBgMhz = 1100;
++static unsigned gBusy[NDOM];
++static unsigned gBusyAll[NDOM];
++static uint64_t gIdle[MAX_SCHED_CPUS], gWall[MAX_SCHED_CPUS], gLow[MAX_SCHED_CPUS];
++static uint64_t gSteps, gErrors, gSamples, gBgCapped;
++static uint64_t gBoostSignals, gBoostStarts, gBoostTime, gBoostLastTick, gFastSuspends;
++static uint64_t gTimeAt[NDOM][MAX_OPPS];
++static uint64_t gLastAt;
++static const char *gWhy = "not started";
++static thread_call_t gCall;
++
++static inline uint32_t
++csram_rd(int d, uint32_t off)
++{
++	return *(volatile uint32_t *)(gCsram + kDomOff[d] + off);
++}
++
++static inline void
++csram_wr(int d, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(gCsram + kDomOff[d] + off) = val;
++	__builtin_arm_dsb(0xf);
++}
++
++static unsigned
++pll_mhz_read(int idx)
++{
++	uint32_t con1 = ml_phys_read_word_64(kPllCon1[idx]);
++	uint32_t sel = (con1 >> 24) & 7u;
++	return (unsigned)((((uint64_t)(con1 & 0x3fffffu) * 26ull) >> 14) >> (sel > 4u ? 4u : sel));
++}
++
++static int
++floor_idx(int d)
++{
++	int n = gOppCount[d];
++	if (n <= 1) {
++		return 0;
++	}
++	int fl = gFloorIdx[d];
++	if (fl < 0) {
++		fl = 0;
++	}
++	if (fl >= n) {
++		fl = n - 1;
++	}
++	return fl;
++}
++
++static int
++ceiling_idx(int d)
++{
++	int c = gMaxIdx[d];
++	if (gLowPower && gLpmIdx[d] > c) {
++		c = gLpmIdx[d];
++	}
++	if (gThermIdx > c) {
++		c = gThermIdx;
++	}
++	int fl = floor_idx(d);
++	return c > fl ? fl : c;
++}
++
++static int
++idx_for_mhz(int d, unsigned mhz)
++{
++	int n = gOppCount[d];
++	if (n <= 0) {
++		return 0;
++	}
++	for (int i = n - 1; i > 0; i--) {
++		if (gOppMhz[d][i] >= mhz) {
++			return i;
++		}
++	}
++	return 0;
++}
++
++static int
++idx_at_most(int d, unsigned mhz)
++{
++	int n = gOppCount[d];
++	if (n <= 0) {
++		return 0;
++	}
++	for (int i = 0; i < n; i++) {
++		if (gOppMhz[d][i] <= mhz) {
++			return i;
++		}
++	}
++	return n - 1;
++}
++
++static int
++idx_nearest(int d, unsigned mhz)
++{
++	int n = gOppCount[d];
++	if (n <= 0) {
++		return 0;
++	}
++	int best = 0;
++	unsigned bestd = UINT32_MAX;
++	for (int i = 0; i < n; i++) {
++		unsigned f = gOppMhz[d][i];
++		unsigned diff = f > mhz ? f - mhz : mhz - f;
++		if (diff < bestd) {
++			bestd = diff;
++			best = i;
++		}
++	}
++	return best;
++}
++
++static bool
++hw_ensure_enabled(int d)
++{
++	if (gHwEnabled[d]) {
++		return true;
++	}
++	uint32_t st = csram_rd(d, REG_FREQ_HW_STATE);
++	if (!(st & CPUFREQ_HW_STATUS)) {
++		csram_wr(d, REG_FREQ_ENABLE, 1u);
++		for (int i = 0; i < 300; i++) {
++			st = csram_rd(d, REG_FREQ_HW_STATE);
++			if (st & CPUFREQ_HW_STATUS) {
++				break;
++			}
++			delay(1000);
++		}
++	}
++	if (!(st & CPUFREQ_HW_STATUS)) {
++		gWhy = "CSRAM HW DVFS not ready";
++		gErrors++;
++		return false;
++	}
++	gHwEnabled[d] = true;
++	return true;
++}
++
++static void
++account_time(void)
++{
++	uint64_t now = mach_absolute_time();
++	if (gLastAt != 0) {
++		for (int d = 0; d < NDOM; d++) {
++			if (gIdx[d] >= 0 && gIdx[d] < MAX_OPPS) {
++				gTimeAt[d][gIdx[d]] += now - gLastAt;
++			}
++		}
++	}
++	gLastAt = now;
++}
++
++static bool
++apply_opps(const int want[NDOM])
++{
++	int idx[NDOM];
++	bool change = false;
++	for (int d = 0; d < NDOM; d++) {
++		int n = gOppCount[d];
++		if (n <= 0) {
++			return false;
++		}
++		idx[d] = want[d] < 0 ? 0 : (want[d] >= n ? n - 1 : want[d]);
++		change |= idx[d] != gIdx[d];
++	}
++	if (!change) {
++		return true;
++	}
++	account_time();
++	for (int d = 0; d < NDOM; d++) {
++		if (idx[d] != gIdx[d]) {
++			if (!hw_ensure_enabled(d)) {
++				return false;
++			}
++			csram_wr(d, REG_FREQ_PERF_STATE, (uint32_t)idx[d]);
++			gIdx[d] = idx[d];
++			gSteps++;
++		}
++	}
++	return true;
++}
++
++static void
++update_fast_map(void)
++{
++	uint64_t m = 0;
++	if (gFast && gGov && !gFastSuspended && gOppCount[DOM_BIG] > 0 &&
++	    gOppMhz[DOM_BIG][ceiling_idx(DOM_BIG)] >= 1500 &&
++	    gOppMhz[DOM_BIG][gIdx[DOM_BIG]] >= 1500) {
++		for (int c = BIG_FIRST; c <= BIG_LAST; c++) {
++			if (processor_array[c] != PROCESSOR_NULL) {
++				m |= 1ull << c;
++			}
++		}
++	}
++	sched_viva_fast_cpus = m;
++}
++
++static unsigned
++cluster_busy(int first, int last, unsigned *all)
++{
++	unsigned best = 0, bestAll = 0;
++	uint64_t now = mach_absolute_time();
++	for (int c = first; c <= last; c++) {
++		processor_t p = processor_array[c];
++		if (p == PROCESSOR_NULL) {
++			continue;
++		}
++		struct recount_usage usage = { 0 };
++		uint64_t idle = 0;
++		recount_processor_usage(&p->pr_recount, &usage, &idle);
++		uint64_t low = viva_lowpri_time_now(c);
++		uint64_t dw = now - gWall[c], di = idle - gIdle[c], dl = low > gLow[c] ? low - gLow[c] : 0;
++		gWall[c] = now;
++		gIdle[c] = idle;
++		gLow[c] = low;
++		if (dw == 0 || di > dw) {
++			continue;
++		}
++		unsigned ba = (unsigned)(1000ull - di * 1000ull / dw);
++		unsigned b = ba;
++		if (gBgMhz != 0) {
++			uint64_t lp = dl * 1000ull / dw;
++			b = lp >= ba ? 0u : ba - (unsigned)lp;
++		}
++		if (b > best) {
++			best = b;
++		}
++		if (ba > bestAll) {
++			bestAll = ba;
++		}
++	}
++	if (all != NULL) {
++		*all = bestAll;
++	}
++	return best;
++}
++
++static int
++gov_target(int d, unsigned busy)
++{
++	int cap = ceiling_idx(d);
++	int fl = floor_idx(d);
++	if (busy >= 800u) {
++		return cap;
++	}
++	unsigned need = (unsigned)gOppMhz[d][gIdx[d]] * busy / (unsigned)gTargetPct;
++	int t = idx_for_mhz(d, need);
++	if (t < cap) {
++		t = cap;
++	}
++	if (t > fl) {
++		t = fl;
++	}
++	return t;
++}
++
++static void
++gov_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	bool slow = false;
++	lck_mtx_lock(&viva_cpufreq_lock);
++	if (gGov && gReady) {
++		int want[NDOM];
++		gSamples++;
++		gBusy[DOM_LL] = cluster_busy(LL_FIRST, LL_LAST, &gBusyAll[DOM_LL]);
++		gBusy[DOM_BIG] = cluster_busy(BIG_FIRST, BIG_LAST, &gBusyAll[DOM_BIG]);
++		uint64_t now = mach_absolute_time();
++		bool boost = gBoost && now < gBoostUntil;
++		if (boost) {
++			gBoostStarts += !gBoosting;
++			gBoostTime += gBoosting && gBoostLastTick != 0 ? now - gBoostLastTick : 0;
++		}
++		gBoosting = boost;
++		gBoostLastTick = now;
++		for (int d = 0; d < NDOM; d++) {
++			int t = gov_target(d, gBusy[d]);
++			if (gBgMhz != 0 && gBusyAll[d] > gBusy[d]) {
++				int tb = idx_for_mhz(d, (unsigned)gOppMhz[d][gIdx[d]] * gBusyAll[d] / (unsigned)gTargetPct);
++				int bgCap = idx_at_most(d, (unsigned)gBgMhz);
++				int fl = floor_idx(d);
++				if (tb < bgCap) {
++					tb = bgCap;
++					gBgCapped++;
++				}
++				if (tb > fl) {
++					tb = fl;
++				}
++				if (tb < t) {
++					t = tb;
++				}
++			}
++			if (boost && t > gBoostIdx[d]) {
++				t = gBoostIdx[d];
++			}
++			if (t > gIdx[d]) {
++				if (++gDown[d] < 3) {
++					t = gIdx[d];
++				}
++			} else {
++				gDown[d] = 0;
++			}
++			int cap = ceiling_idx(d);
++			if (t < cap) {
++				t = cap;
++			}
++			want[d] = t;
++		}
++		if (gFast) {
++			int need = idx_for_mhz(DOM_BIG, (unsigned)gOppMhz[DOM_LL][want[DOM_LL]] * 140u / 146u);
++			bool suspend = need < ceiling_idx(DOM_BIG);
++			if (!suspend && want[DOM_BIG] > need) {
++				want[DOM_BIG] = need;
++			}
++			if (suspend != gFastSuspended) {
++				gFastSuspended = suspend;
++				gFastSuspends += suspend;
++			}
++		}
++		if (!apply_opps(want)) {
++			gGov = false;
++			printf("VIVA CPUFREQ: %s, governor stopped\n", gWhy);
++		}
++		update_fast_map();
++		slow = !boost && gIdx[DOM_LL] == floor_idx(DOM_LL) && gIdx[DOM_BIG] == floor_idx(DOM_BIG) &&
++		    gBusyAll[DOM_LL] < 100u && gBusyAll[DOM_BIG] < 100u;
++	}
++	gSlowPoll = slow;
++	bool again = gGov && gReady;
++	lck_mtx_unlock(&viva_cpufreq_lock);
++	if (again) {
++		uint64_t deadline;
++		clock_interval_to_deadline(slow ? 100 : 16, NSEC_PER_MSEC, &deadline);
++		thread_call_enter_delayed(gCall, deadline);
++	}
++}
++
++static void
++gov_start_locked(void)
++{
++	if (gGov || !gReady || gCall == NULL) {
++		return;
++	}
++	gGov = true;
++	memset(gDown, 0, sizeof(gDown));
++	(void)cluster_busy(LL_FIRST, LL_LAST, NULL);
++	(void)cluster_busy(BIG_FIRST, BIG_LAST, NULL);
++	update_fast_map();
++	uint64_t deadline;
++	clock_interval_to_deadline(16, NSEC_PER_MSEC, &deadline);
++	thread_call_enter_delayed(gCall, deadline);
++}
++
++void
++viva_cpufreq_ui_activity(void)
++{
++	if (!gBoost || !gGov) {
++		return;
++	}
++	gBoostUntil = mach_absolute_time() + gBoostAbs;
++	gBoostSignals++;
++	if (!gBoosting && gSlowPoll && gCall != NULL) {
++		gSlowPoll = false;
++		thread_call_enter(gCall);
++	}
++}
++
++void
++viva_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(gBoostTime, &ns);
++	if (on != NULL) {
++		*on = gBoost && gGov;
++	}
++	if (starts != NULL) {
++		*starts = gBoostStarts;
++	}
++	if (ms != NULL) {
++		*ms = ns / NSEC_PER_MSEC;
++	}
++	if (signals != NULL) {
++		*signals = gBoostSignals;
++	}
++}
++
++void
++viva_cpufreq_set_lowpower(int on)
++{
++	lck_mtx_lock(&viva_cpufreq_lock);
++	gLowPower = on != 0;
++	update_fast_map();
++	lck_mtx_unlock(&viva_cpufreq_lock);
++}
++
++void
++viva_cpufreq_set_thermal_cap(int idx)
++{
++	lck_mtx_lock(&viva_cpufreq_lock);
++	gThermIdx = idx < 0 ? 0 : idx;
++	update_fast_map();
++	lck_mtx_unlock(&viva_cpufreq_lock);
++}
++
++void
++viva_cpufreq_start(void)
++{
++	static bool started;
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("vivacpufreq", &gMode, sizeof(gMode));
++	if (gMode == 0) {
++		gWhy = "disabled (vivacpufreq=0)";
++		printf("VIVA CPUFREQ: %s\n", gWhy);
++		return;
++	}
++	gCsram = ml_io_map(CSRAM_PAGE_PA, CSRAM_PAGE_SIZE);
++	if (gCsram == 0) {
++		gWhy = "CSRAM ml_io_map failed";
++		printf("VIVA CPUFREQ: %s\n", gWhy);
++		return;
++	}
++	lck_mtx_lock(&viva_cpufreq_lock);
++	for (int d = 0; d < NDOM; d++) {
++		int cnt = 0;
++		uint16_t prev = 0;
++		for (int i = 0; i < MAX_OPPS; i++) {
++			uint32_t v = csram_rd(d, REG_FREQ_LUT_BASE + 4u * (uint32_t)i);
++			uint16_t mhz = (uint16_t)(v & 0xfffu);
++			if (mhz < 200u || mhz > 3500u || (cnt > 0 && mhz == prev)) {
++				break;
++			}
++			gOppMhz[d][cnt++] = mhz;
++			prev = mhz;
++		}
++		gOppCount[d] = cnt;
++		if (cnt < 2) {
++			gWhy = "CSRAM OPP LUT empty";
++			lck_mtx_unlock(&viva_cpufreq_lock);
++			printf("VIVA CPUFREQ: %s (dom %s cnt %d)\n", gWhy, kDomName[d], cnt);
++			return;
++		}
++		gHwEnabled[d] = (csram_rd(d, REG_FREQ_HW_STATE) & CPUFREQ_HW_STATUS) != 0;
++		unsigned curMhz = pll_mhz_read(d);
++		gBootIdx[d] = idx_nearest(d, curMhz);
++		gIdx[d] = gBootIdx[d];
++		gMaxIdx[d] = 0;
++		gFloorIdx[d] = cnt > 2 ? cnt - 2 : cnt - 1;
++		gLpmIdx[d] = idx_at_most(d, d == DOM_BIG ? 1500u : 1400u);
++		gBoostIdx[d] = 0;
++	}
++	uint32_t v = 0;
++	if (PE_parse_boot_argn("vivacpull", &v, sizeof(v))) {
++		gMaxIdx[DOM_LL] = idx_at_most(DOM_LL, v);
++	}
++	if (PE_parse_boot_argn("vivacpubig", &v, sizeof(v))) {
++		gMaxIdx[DOM_BIG] = idx_at_most(DOM_BIG, v);
++	}
++	if (PE_parse_boot_argn("vivacpufast", &v, sizeof(v))) {
++		gFast = v != 0;
++	}
++	unsigned boostMhz = 0, boostMs = 250;
++	(void)PE_parse_boot_argn("vivacpuboost", &boostMhz, sizeof(boostMhz));
++	(void)PE_parse_boot_argn("vivacpuboostms", &boostMs, sizeof(boostMs));
++	gBoost = boostMs != 0;
++	nanoseconds_to_absolutetime((uint64_t)(boostMs > 5000u ? 5000u : boostMs) * NSEC_PER_MSEC, &gBoostAbs);
++	if (boostMhz != 0) {
++		gBoostIdx[DOM_LL] = idx_at_most(DOM_LL, boostMhz);
++		gBoostIdx[DOM_BIG] = idx_at_most(DOM_BIG, boostMhz);
++	}
++	(void)PE_parse_boot_argn("vivacpubg", &gBgMhz, sizeof(gBgMhz));
++	(void)PE_parse_boot_argn("vivacpubgpri", &viva_lowpri_max, sizeof(viva_lowpri_max));
++	gCall = thread_call_allocate(gov_tick, NULL);
++	gReady = true;
++	gWhy = NULL;
++	gLastAt = mach_absolute_time();
++	printf("VIVA CPUFREQ: MT6789 CSRAM ready (mode %d): LL %d OPPs (%u..%u MHz, now %u, hw %d), BIG %d OPPs (%u..%u MHz, now %u, hw %d)\n",
++	    gMode, gOppCount[DOM_LL], gOppMhz[DOM_LL][0], gOppMhz[DOM_LL][gOppCount[DOM_LL] - 1], pll_mhz_read(DOM_LL),
++	    gHwEnabled[DOM_LL] ? 1 : 0, gOppCount[DOM_BIG], gOppMhz[DOM_BIG][0],
++	    gOppMhz[DOM_BIG][gOppCount[DOM_BIG] - 1], pll_mhz_read(DOM_BIG), gHwEnabled[DOM_BIG] ? 1 : 0);
++	if (gMode == 1) {
++		gov_start_locked();
++	}
++	lck_mtx_unlock(&viva_cpufreq_lock);
++}
++
++static const char *
++skip_ws(const char *s)
++{
++	while (*s == ' ') {
++		s++;
++	}
++	return s;
++}
++
++static const char *
++word_end(const char *s)
++{
++	while (*s && *s != ' ') {
++		s++;
++	}
++	return s;
++}
++
++static unsigned
++parse_uint(const char *s)
++{
++	unsigned v = 0;
++	while (*s >= '0' && *s <= '9' && v < 1000000u) {
++		v = v * 10u + (unsigned)(*s++ - '0');
++	}
++	return v;
++}
++
++void
++viva_cpufreq_link(const char *args, char *out, size_t outLen)
++{
++	char *p = out, *end = out + outLen;
++	out[0] = 0;
++#define SAY(...) do { \
++	if (p < end - 1) { \
++		int _n = snprintf(p, (size_t)(end - p), __VA_ARGS__); \
++		if (_n > 0) { \
++			p += (size_t)_n < (size_t)(end - p - 1) ? (size_t)_n : (size_t)(end - p - 1); \
++		} \
++	} \
++} while (0)
++	const char *a = skip_ws(args);
++	lck_mtx_lock(&viva_cpufreq_lock);
++	if (!gReady) {
++		SAY("cpu: not ready (%s)\n", gWhy ? gWhy : "unknown");
++		lck_mtx_unlock(&viva_cpufreq_lock);
++		return;
++	}
++	if (strncmp(a, "gov", 3) == 0) {
++		const char *b = skip_ws(word_end(a));
++		if (strncmp(b, "on", 2) == 0) {
++			gov_start_locked();
++		} else if (strncmp(b, "off", 3) == 0) {
++			gGov = false;
++			update_fast_map();
++		}
++		SAY("governor %s (fast cpus 0x%llx)\n", gGov ? "on" : "off", sched_viva_fast_cpus);
++	} else if (strncmp(a, "set", 3) == 0 || strncmp(a, "max", 3) == 0) {
++		bool isSet = a[0] == 's';
++		const char *dom = skip_ws(word_end(a));
++		const char *val = skip_ws(word_end(dom));
++		int d = strncmp(dom, "ll", 2) == 0 ? DOM_LL : (strncmp(dom, "big", 3) == 0 ? DOM_BIG : -1);
++		unsigned mhz = parse_uint(val);
++		if (d < 0 || mhz == 0) {
++			SAY("usage: cpu %s ll|big MHz\n", isSet ? "set" : "max");
++		} else if (isSet) {
++			if (gGov) {
++				SAY("stop governor first (cpu gov off)\n");
++			} else {
++				int want[NDOM] = { gIdx[DOM_LL], gIdx[DOM_BIG] };
++				want[d] = idx_nearest(d, mhz);
++				if (apply_opps(want)) {
++					SAY("%s -> opp %d (%u MHz), pll reads %u MHz\n", kDomName[d], gIdx[d],
++					    gOppMhz[d][gIdx[d]], pll_mhz_read(d));
++				} else {
++					SAY("%s failed: %s\n", kDomName[d], gWhy ? gWhy : "error");
++				}
++			}
++		} else {
++			gMaxIdx[d] = idx_at_most(d, mhz);
++			update_fast_map();
++			SAY("%s ceiling -> opp %d (%u MHz)\n", kDomName[d], gMaxIdx[d], gOppMhz[d][gMaxIdx[d]]);
++		}
++	} else if (strncmp(a, "fast", 4) == 0) {
++		const char *b = skip_ws(word_end(a));
++		if (strncmp(b, "on", 2) == 0) {
++			gFast = true;
++		} else if (strncmp(b, "off", 3) == 0) {
++			gFast = false;
++		}
++		update_fast_map();
++		SAY("A76 preference %s (fast cpus 0x%llx)\n", gFast ? "on" : "off", sched_viva_fast_cpus);
++	} else if (strncmp(a, "boost", 5) == 0) {
++		const char *b = skip_ws(word_end(a));
++		if (strncmp(b, "on", 2) == 0) {
++			gBoost = true;
++			if (gBoostAbs == 0) {
++				nanoseconds_to_absolutetime(250ull * NSEC_PER_MSEC, &gBoostAbs);
++			}
++		} else if (strncmp(b, "off", 3) == 0) {
++			gBoost = false;
++		}
++		SAY("UI boost %s (ll >= %u MHz, big >= %u MHz)\n", gBoost ? "on" : "off",
++		    gOppMhz[DOM_LL][gBoostIdx[DOM_LL]], gOppMhz[DOM_BIG][gBoostIdx[DOM_BIG]]);
++	} else if (strncmp(a, "bg", 2) == 0) {
++		const char *b = skip_ws(word_end(a));
++		if (*b >= '0' && *b <= '9') {
++			gBgMhz = (int)parse_uint(b);
++		}
++		SAY("lowpri cap %d MHz (sched_pri <= %d, capped %llu)\n", gBgMhz, viva_lowpri_max, gBgCapped);
++	} else if (strncmp(a, "reset", 5) == 0) {
++		gSteps = gErrors = gSamples = gBgCapped = 0;
++		gBoostSignals = gBoostStarts = gBoostTime = gFastSuspends = 0;
++		memset(gTimeAt, 0, sizeof(gTimeAt));
++		gLastAt = mach_absolute_time();
++		SAY("cpu counters reset\n");
++	} else if (strncmp(a, "kv", 2) == 0) {
++		uint32_t v11 = 0, v12 = 0;
++		(void)viva_pwrap_read_pmic(VPROC11_DBG0, &v11);
++		(void)viva_pwrap_read_pmic(VPROC12_DBG0, &v12);
++		SAY("mode=%d\ngov=%d\nfast_cpus=0x%llx\nll_mhz=%u\nbig_mhz=%u\ncci_mhz=%u\n",
++		    gMode, gGov ? 1 : 0, sched_viva_fast_cpus, pll_mhz_read(0), pll_mhz_read(1), pll_mhz_read(2));
++		SAY("ll_opps=%d\nbig_opps=%d\nll_hw=%d\nbig_hw=%d\nvproc11_mv=%u\nvproc12_mv=%u\n",
++		    gOppCount[DOM_LL], gOppCount[DOM_BIG], gHwEnabled[DOM_LL] ? 1 : 0, gHwEnabled[DOM_BIG] ? 1 : 0,
++		    500u + (v11 & 0x7fu) * 625u / 100u, 500u + (v12 & 0x7fu) * 625u / 100u);
++		SAY("steps=%llu\nerrors=%llu\nsamples=%llu\nboost_on=%d\nboost_signals=%llu\nbg_capped=%llu\n",
++		    gSteps, gErrors, gSamples, gBoost && gGov ? 1 : 0, gBoostSignals, gBgCapped);
++	} else {
++		uint32_t v11 = 0, v12 = 0;
++		(void)viva_pwrap_read_pmic(VPROC11_DBG0, &v11);
++		(void)viva_pwrap_read_pmic(VPROC12_DBG0, &v12);
++		SAY("CPU DVFS (MT6789 CSRAM): mode %d, gov %s, fast cpus 0x%llx (suspended %s, %llu)\n",
++		    gMode, gGov ? "on" : "off", sched_viva_fast_cpus, gFastSuspended ? "yes" : "no", gFastSuspends);
++		for (int d = 0; d < NDOM; d++) {
++			SAY("  %-3s %4u MHz (opp %2d/%2d, table %4u, boot %4u, ceil %4u, flr %4u, hw 0x%x, perf %u), busy %u.%u%% (all %u.%u%%)\n",
++			    kDomName[d], pll_mhz_read(d), gIdx[d], gOppCount[d], gOppMhz[d][gIdx[d]],
++			    gOppMhz[d][gBootIdx[d]], gOppMhz[d][ceiling_idx(d)], gOppMhz[d][floor_idx(d)],
++			    csram_rd(d, REG_FREQ_HW_STATE), csram_rd(d, REG_FREQ_PERF_STATE),
++			    gBusy[d] / 10u, gBusy[d] % 10u, gBusyAll[d] / 10u, gBusyAll[d] % 10u);
++		}
++		SAY("  cci %4u MHz | Vproc11(LL+CCI) %u mV, Vproc12(BIG) %u mV | steps %llu, errors %llu, samples %llu\n",
++		    pll_mhz_read(2), 500u + (v11 & 0x7fu) * 625u / 100u, 500u + (v12 & 0x7fu) * 625u / 100u,
++		    gSteps, gErrors, gSamples);
++		SAY("  UI boost %s%s (%llu starts, %llu signals); lowpri cap %d MHz (pri<=%d, %llu capped)\n",
++		    gBoost ? "on" : "off", gBoosting ? " active" : "", gBoostStarts, gBoostSignals,
++		    gBgMhz, viva_lowpri_max, gBgCapped);
++		SAY("usage: cpu [status|kv|gov on|off|set ll|big MHz|max ll|big MHz|fast on|off|boost on|off|bg MHz|reset]\n");
++	}
++	lck_mtx_unlock(&viva_cpufreq_lock);
++#undef SAY
++}
++#endif
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index b0dad49..56ff998 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -41,6 +41,7 @@ osfmk/arm/arm_timer.c		standard
+ osfmk/arm/arm_init.c	optional config_pmap_ppl
+ osfmk/arm64/arm_vm_init.c	optional config_pmap_ppl
+ osfmk/arm64/sweet_early.c	standard
++osfmk/arm64/viva_cpufreq.c	standard
+ osfmk/arm64/arm64_hypercall.c	standard
+ osfmk/arm/io_map.c		standard
+ osfmk/arm64/loose_ends.c	standard
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index aad9f3b..51a0a99 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -421,9 +421,64 @@ processor_state_update_running_cluster_shared_rsrc(processor_t processor, thread
+ 
+ #endif /* CONFIG_SCHED_EDGE */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int viva_lowpri_max = MAXPRI_THROTTLE;
++uint64_t viva_lowpri_time[MAX_SCHED_CPUS];
++uint64_t viva_lowpri_since[MAX_SCHED_CPUS];
++static uint32_t viva_lowpri_seq[MAX_SCHED_CPUS];
++
++static inline void
++viva_lowpri_switch(processor_t processor, bool low)
++{
++	int c = processor->cpu_id;
++	if (c < 0 || c >= MAX_SCHED_CPUS) {
++		return;
++	}
++	uint64_t since = viva_lowpri_since[c];
++	if ((since != 0) == low) {
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	uint32_t seq = os_atomic_load(&viva_lowpri_seq[c], relaxed);
++	os_atomic_store(&viva_lowpri_seq[c], seq + 1u, release);
++	os_atomic_thread_fence(seq_cst);
++	if (since != 0 && now > since) {
++		os_atomic_store(&viva_lowpri_time[c], viva_lowpri_time[c] + (now - since), relaxed);
++	}
++	os_atomic_store(&viva_lowpri_since[c], low ? now : 0, relaxed);
++	os_atomic_store(&viva_lowpri_seq[c], seq + 2u, release);
++}
++
++uint64_t
++viva_lowpri_time_now(int c)
++{
++	if (c < 0 || c >= MAX_SCHED_CPUS) {
++		return 0;
++	}
++	for (int tries = 0; tries < 8; tries++) {
++		uint32_t s1 = os_atomic_load(&viva_lowpri_seq[c], acquire);
++		if (s1 & 1u) {
++			continue;
++		}
++		uint64_t t = os_atomic_load(&viva_lowpri_time[c], relaxed);
++		uint64_t since = os_atomic_load(&viva_lowpri_since[c], relaxed);
++		os_atomic_thread_fence(acquire);
++		uint32_t s2 = os_atomic_load(&viva_lowpri_seq[c], relaxed);
++		if (s1 == s2) {
++			uint64_t now = mach_absolute_time();
++			return t + (since != 0 && now > since ? now - since : 0);
++		}
++	}
++	return os_atomic_load(&viva_lowpri_time[c], acquire);
++}
++#endif
++
+ void
+ processor_state_update_idle(processor_t processor)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	viva_lowpri_switch(processor, false);
++#endif
+ 	processor->current_pri = IDLEPRI;
+ 	processor->current_sfi_class = SFI_CLASS_KERNEL;
+ 	processor->current_recommended_pset_type = PSET_SMP;
+@@ -446,6 +501,9 @@ processor_state_update_idle(processor_t processor)
+ void
+ processor_state_update_from_thread(processor_t processor, thread_t thread, boolean_t pset_lock_held)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	viva_lowpri_switch(processor, !(thread->state & TH_IDLE) && thread->sched_pri <= viva_lowpri_max);
++#endif
+ 	processor->current_pri = thread->sched_pri;
+ 	processor->current_sfi_class = thread->sfi_class;
+ 	processor->current_recommended_pset_type = recommended_pset_type(thread);
+@@ -475,6 +533,9 @@ void
+ processor_state_update_explicit(processor_t processor, int pri, sfi_class_id_t sfi_class,
+     pset_cluster_type_t pset_type, perfcontrol_class_t perfctl_class, thread_urgency_t urgency, __unused sched_bucket_t bucket)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	viva_lowpri_switch(processor, pri > IDLEPRI && pri <= viva_lowpri_max);
++#endif
+ 	processor->current_pri = pri;
+ 	processor->current_sfi_class = sfi_class;
+ 	processor->current_recommended_pset_type = pset_type;
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..1ae4de1 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5021,6 +5021,31 @@ choose_next_pset(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++uint64_t sched_viva_fast_cpus = 0;
++
++static processor_t
++viva_pick_idle(processor_set_t pset, thread_t thread, cpumap_t idle)
++{
++	cpumap_t fast_map = (cpumap_t)os_atomic_load(&sched_viva_fast_cpus, relaxed);
++	cpumap_t fast = idle & fast_map;
++	cpumap_t slow = idle & ~fast_map;
++	int cpuid;
++	if (fast_map == 0 || idle == 0) {
++		return PROCESSOR_NULL;
++	}
++	if (thread->sched_pri >= BASEPRI_USER_INITIATED && fast != 0) {
++		cpuid = lsb_first(fast);
++	} else if (slow != 0) {
++		cpuid = lsb_first(slow);
++	} else {
++		cpuid = lsb_first(idle);
++	}
++	(void)pset;
++	return cpuid >= 0 ? processor_array[cpuid] : PROCESSOR_NULL;
++}
++#endif
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5084,6 +5109,16 @@ choose_processor(
+ 				 * the "least cost idle" processor above.
+ 				 */
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++					if (thread->sched_pri < BASEPRI_RTQUEUES && sched_viva_fast_cpus != 0 &&
++					    ((sched_viva_fast_cpus >> processor->cpu_id) & 1) != (thread->sched_pri >= BASEPRI_USER_INITIATED)) {
++						processor_t vp = viva_pick_idle(pset, thread, pset->cpu_state_map[PROCESSOR_IDLE] &
++						    pset->primary_map & pset->recommended_bitmask & ~pset->pending_AST_URGENT_cpu_mask);
++						if (vp != PROCESSOR_NULL) {
++							return vp;
++						}
++					}
++#endif
+ 					return processor;
+ 				}
+ 				processor = PROCESSOR_NULL;
+@@ -5246,6 +5281,12 @@ no_available_cpus:
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		processor_t vp = viva_pick_idle(pset, thread, idle_primary_map);
++		if (vp != PROCESSOR_NULL) {
++			return vp;
++		}
++#endif
+ 		int cpuid = lsb_first(idle_primary_map);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];

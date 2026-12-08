@@ -1,0 +1,1061 @@
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index 3bd3388..c6bae5c 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -31,6 +31,7 @@ extern void viva_disp_link(const char *args, char *out, size_t outLen);
+ extern void viva_cpufreq_link(const char *args, char *out, size_t outLen);
+ extern void viva_wifi_link(const char *args, char *out, size_t outLen);
+ extern void viva_kbd_link(const char *args, char *out, size_t outLen);
++extern void viva_audio_link(const char *args, char *out, size_t outLen);
+ extern void viva_usb_host_start(vm_offset_t tphy_com, vm_offset_t musb, int dual_role);
+ extern void sweet_ps(const char *arg, char *out, size_t len);
+ extern void sweet_kill(const char *arg, char *out, size_t len);
+@@ -1139,6 +1140,14 @@ vl_command(void)
+ 		kbd_reply[0] = 0;
+ 		viva_kbd_link(rest, kbd_reply, sizeof(kbd_reply));
+ 		vl_reply("%s", kbd_reply);
++	} else if (IS("aud")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		static char aud_reply[512];
++		aud_reply[0] = 0;
++		viva_audio_link(rest, aud_reply, sizeof(aud_reply));
++		vl_reply("%s", aud_reply);
+ 	} else if (IS("console")) {
+ 		while (*rest == ' ') {
+ 			rest++;
+@@ -1150,7 +1159,7 @@ vl_command(void)
+ 		}
+ 		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | wifi [status|detect|on|wmt|fw|cap|init|scan|up|join|leave|sta|ring|off] | kbd [status|HEX [0|1]|type TXT] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | wifi [status|detect|on|wmt|fw|cap|init|scan|up|join|leave|sta|ring|off] | kbd [status|HEX [0|1]|type TXT] | aud [tone|play [spk|rcv|both] [HZ]|off|rd|wr|peek] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+diff --git a/iokit/Kernel/arm/VivaAudio.cpp b/iokit/Kernel/arm/VivaAudio.cpp
+new file mode 100644
+index 0000000..14d0369
+--- /dev/null
++++ b/iokit/Kernel/arm/VivaAudio.cpp
+@@ -0,0 +1,920 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOCommandGate.h>
++#include <IOKit/IOFilterInterruptEventSource.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include <sys/param.h>
++
++#include "VivaIO.h"
++#include "VivaPMIC.h"
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define TOPCKGEN_PA             0x10000000u
++#define INFRA_AO_PA             0x10001000u
++#define SPM_PA                  0x10006000u
++
++#define TOPCK_CLK_CFG_UPDATE1   0x008u
++#define TOPCK_CLK_CFG_7_CLR     0x088u
++#define TOPCK_CLK_CFG_8_CLR     0x098u
++
++#define INFRA_SW_CG1_CLR        0x08cu
++#define INFRA_SW_CG2_CLR        0x0a8u
++#define INFRA_PROT2_CLR         0x718u
++#define INFRA_PROT2_STA1        0x724u
++#define INFRA_PROT2_AUDIO_BIT   (1u << 4)
++
++#define SPM_POWERON_CONFIG_EN   0x000u
++#define SPM_PWR_STATUS          0x16cu
++#define SPM_PWR_STATUS_2ND      0x170u
++#define SPM_AUDIO_PWR_CON       0x358u
++#define SPM_AUDIO_STA_BIT       (1u << 22)
++#define SPM_PWR_RST_B           (1u << 0)
++#define SPM_PWR_ISO             (1u << 1)
++#define SPM_PWR_ON              (1u << 2)
++#define SPM_PWR_ON_2ND          (1u << 3)
++#define SPM_PWR_CLK_DIS         (1u << 4)
++#define SPM_PWR_SRAM_PDN        (1u << 8)
++#define SPM_PWR_SRAM_PDN_ACK    (1u << 12)
++
++#define AUDIO_TOP_CON0          0x000u
++#define AFE_DAC_CON0            0x010u
++#define AFE_CONN3               0x02cu
++#define AFE_CONN4               0x030u
++#define AFE_CONN_24BIT          0x048u
++#define AFE_DL1_CON0            0x04cu
++#define AFE_DL1_BASE_MSB        0x050u
++#define AFE_DL1_BASE            0x054u
++#define AFE_DL1_CUR             0x05cu
++#define AFE_DL1_END_MSB         0x060u
++#define AFE_DL1_END             0x064u
++#define AFE_ADDA_DL_SRC2_CON0   0x108u
++#define AFE_ADDA_DL_SRC2_CON1   0x10cu
++#define AFE_ADDA_UL_DL_CON0     0x124u
++#define AFE_SINEGEN_CON2        0x1dcu
++#define AFE_SINEGEN_CON0        0x1f0u
++#define AFE_ADDA_PREDIS_CON0    0x260u
++#define AFE_ADDA_PREDIS_CON1    0x264u
++#define AFE_IRQ_MCU_CON1        0x2e4u
++#define AFE_IRQ_MCU_CNT0        0x300u
++#define AFE_IRQ_MCU_DSP2_EN     0x30cu
++#define AFE_IRQ_MCU_CON0        0x3a0u
++#define AFE_IRQ_MCU_STATUS      0x3a4u
++#define AFE_IRQ_MCU_CLR         0x3a8u
++#define AFE_IRQ_MCU_EN          0x3b4u
++#define AFE_IRQ_MCU_DSP_EN      0x3d0u
++#define AFE_IRQ_MCU_SCP_EN      0x3d4u
++#define AFE_MEMIF_CON0          0x8ccu
++#define AFE_CONN_24BIT_1        0x994u
++#define AFE_ADDA_DL_SDM_DCCOMP_CON 0xc50u
++#define AFE_ADDA_DL_SDM_DITHER_CON 0xc70u
++#define AFE_ADDA_DL_SDM_AUTO_RESET_CON 0xc74u
++#define AFE_ADDA_MTKAIF_CFG0    0xe00u
++#define AFE_CONN_24BIT_2        0x1000u
++#define AFE_AGENT_ON            0x1b00u
++#define AFE_AGENT_ON_SET        0x1b04u
++#define AFE_AGENT_ON_CLR        0x1b08u
++
++#define VA_RATE                 48000u
++#define VA_RATE_MEMIF           10u
++#define VA_FRAME_BYTES          8u
++#define VA_FORMAT_S32           1u
++#define VA_PERIOD_FRAMES        480u
++#define VA_PERIODS              10u
++
++#define VA_OUT_RCV              1u
++#define VA_OUT_SPK              2u
++
++#define CODEC_GAIN_LOL          10u
++#define CODEC_GAIN_HS           8u
++
++#define PMIC_LDO_VAUD28_CON0    0x1ac4u
++
++static const uint8_t gAw87391Music[] = {
++	0x64, 0x3a, 0x02, 0x58, 0x04, 0x47, 0x05, 0x4e,
++	0x5d, 0x00, 0x5e, 0xb4, 0x5f, 0x30, 0x60, 0x39,
++	0x61, 0x10, 0x62, 0x03, 0x63, 0x7d, 0x65, 0xa0,
++	0x66, 0x21, 0x67, 0x41, 0x68, 0x3b, 0x6e, 0x00,
++	0x6f, 0x00, 0x70, 0x00, 0x71, 0x00, 0x72, 0x34,
++	0x73, 0x06, 0x74, 0x10, 0x75, 0x00, 0x7a, 0x00,
++	0x7b, 0x00, 0x7c, 0x00, 0x7d, 0x00, 0x03, 0x00,
++	0x01, 0x07, 0x01, 0x3f, 0x03, 0x02,
++};
++
++struct va_status {
++	uint64_t seq;
++	uint64_t frames;
++	uint64_t hostTime;
++	uint64_t startSeed;
++	uint32_t rate, channels, frameBytes, periodFrames, ringFrames, running, outputs, irqs;
++	uint32_t sampleFormat;
++};
++
++#define VA_UC_START             0
++#define VA_UC_STOP              1
++#define VA_UC_HAPTIC            2
++#define VA_MAP_STATUS           0
++#define VA_MAP_RING             1
++
++class VivaAudio : public IOService {
++	OSDeclareDefaultStructors(VivaAudio);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE { return fWorkLoop; }
++	void link(const char *args, char *out, size_t len);
++
++	IOReturn startOutput(uint32_t outputs, bool receiverScene);
++	IOReturn stopOutput(void);
++	void clock(uint64_t *frames, uint64_t *hostTime);
++	volatile uint8_t *ring(uint32_t *bytes) { *bytes = fRingBytes; return (volatile uint8_t *)fSRAM; }
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOMemoryDescriptor *statusMemory(void) { return fStatusMD; }
++	bool running(void) const { return fMemifOn; }
++	IOMemoryDescriptor *ringMemory(void) { return getProvider()->getDeviceMemoryWithIndex(1); }
++
++private:
++	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *src);
++	static void irqAction(OSObject *owner, IOInterruptEventSource *src, int count) {}
++	inline uint32_t rd(uint32_t off) { return *(volatile uint32_t *)(fAFE + off); }
++	inline void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fAFE + off) = v; }
++	inline void bits(uint32_t off, uint32_t mask, uint32_t v) { wr(off, (rd(off) & ~mask) | v); }
++	static inline uint32_t mmioRd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++	static inline void mmioWr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++	void pw(uint32_t addr, uint32_t mask, uint32_t v);
++	uint32_t dt(const char *key, uint32_t idx, uint32_t dflt);
++
++	bool audioDomainUp(void);
++	void afeUpGated(void);
++	void addaUpGated(void);
++	void addaDownGated(void);
++	void codecUpGated(void);
++	void codecDownGated(void);
++	void ncpUpGated(void);
++	void ncpDownGated(void);
++	void lolGated(bool on);
++	void hsGated(bool on);
++	void ampGated(uint32_t out, bool on, bool rcvScene);
++	void routeGated(uint32_t outputs);
++	void memifGated(bool on);
++	void toneGated(bool on);
++	IOReturn outputsGated(uint32_t outputs, bool rcvScene, bool tone);
++
++	IOWorkLoop          *fWorkLoop;
++	IOCommandGate       *fGate;
++	IOFilterInterruptEventSource *fIrq;
++	IOMemoryMap         *fAFEMap, *fSRAMMap;
++	vm_offset_t          fAFE, fSRAM, fSpm, fInfra, fTopck;
++	uint64_t             fSRAMPhys;
++	uint32_t             fRingBytes;
++	VivaPwrap           *fPwrap;
++	VivaGPIO            *fGPIO;
++	VivaI2C             *fAmpBus;
++	uint32_t             fSpkAddr;
++	bool                 fDomainUp, fAfeUp, fAddaUp, fCodecUp, fNcpUp, fMemifOn, fToneOn, fRcvScene;
++	uint32_t             fOutputs;
++	uint32_t             fPmicErrors, fI2CErrors;
++	volatile uint64_t    fFrames, fHostTime;
++	volatile uint32_t    fIrqs, fOtherIrqs;
++	IOBufferMemoryDescriptor *fStatusMD;
++	struct va_status    *fStatus;
++};
++
++class VivaAudioUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(VivaAudioUserClient);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++private:
++	VivaAudio *fAudio;
++	bool       fStarted;
++};
++
++OSDefineMetaClassAndStructors(VivaAudioUserClient, IOUserClient);
++OSDefineMetaClassAndStructors(VivaAudio, IOService);
++
++static VivaAudio *gVivaAudio;
++
++uint32_t
++VivaAudio::dt(const char *key, uint32_t idx, uint32_t dflt)
++{
++	OSData *d = OSDynamicCast(OSData, getProvider()->getProperty(key));
++	return (d != NULL && d->getLength() >= 4 * (idx + 1)) ? ((const uint32_t *)d->getBytesNoCopy())[idx] : dflt;
++}
++
++void
++VivaAudio::pw(uint32_t addr, uint32_t mask, uint32_t v)
++{
++	fPmicErrors += fPwrap->writeAudio(addr, mask, v) != kIOReturnSuccess;
++}
++
++bool
++VivaAudio::audioDomainUp(void)
++{
++	if (fDomainUp) {
++		return true;
++	}
++	if (fSpm == 0 || fInfra == 0 || fTopck == 0) {
++		return false;
++	}
++	mmioWr(fInfra, INFRA_SW_CG1_CLR, 1u << 25);
++	mmioWr(fInfra, INFRA_SW_CG2_CLR, 1u << 4);
++	mmioWr(fTopck, TOPCK_CLK_CFG_7_CLR, (3u << 24) | (1u << 31));
++	mmioWr(fTopck, TOPCK_CLK_CFG_8_CLR, 3u | (1u << 7));
++	mmioWr(fTopck, TOPCK_CLK_CFG_UPDATE1, 3u);
++
++	mmioWr(fSpm, SPM_POWERON_CONFIG_EN, 0x0b160001u);
++	if (!((mmioRd(fSpm, SPM_PWR_STATUS) & SPM_AUDIO_STA_BIT) &&
++	    (mmioRd(fSpm, SPM_PWR_STATUS_2ND) & SPM_AUDIO_STA_BIT))) {
++		mmioWr(fSpm, SPM_AUDIO_PWR_CON, mmioRd(fSpm, SPM_AUDIO_PWR_CON) | SPM_PWR_ON);
++		mmioWr(fSpm, SPM_AUDIO_PWR_CON, mmioRd(fSpm, SPM_AUDIO_PWR_CON) | SPM_PWR_ON_2ND);
++		bool pwrOk = false;
++		for (uint32_t i = 0; i < 2000; i++) {
++			if ((mmioRd(fSpm, SPM_PWR_STATUS) & SPM_AUDIO_STA_BIT) &&
++			    (mmioRd(fSpm, SPM_PWR_STATUS_2ND) & SPM_AUDIO_STA_BIT)) {
++				pwrOk = true;
++				break;
++			}
++			IODelay(1);
++		}
++		if (!pwrOk) {
++			IOLog("VIVA AUDIO: SPM audio power ack timeout (con 0x%08x sta 0x%08x/%08x)\n",
++			    mmioRd(fSpm, SPM_AUDIO_PWR_CON), mmioRd(fSpm, SPM_PWR_STATUS),
++			    mmioRd(fSpm, SPM_PWR_STATUS_2ND));
++			return false;
++		}
++		IODelay(100);
++		mmioWr(fSpm, SPM_AUDIO_PWR_CON, mmioRd(fSpm, SPM_AUDIO_PWR_CON) & ~SPM_PWR_CLK_DIS);
++		mmioWr(fSpm, SPM_AUDIO_PWR_CON, mmioRd(fSpm, SPM_AUDIO_PWR_CON) & ~SPM_PWR_ISO);
++		mmioWr(fSpm, SPM_AUDIO_PWR_CON, mmioRd(fSpm, SPM_AUDIO_PWR_CON) | SPM_PWR_RST_B);
++		mmioWr(fSpm, SPM_AUDIO_PWR_CON, mmioRd(fSpm, SPM_AUDIO_PWR_CON) & ~SPM_PWR_SRAM_PDN);
++		for (uint32_t i = 0; i < 2000; i++) {
++			if (!(mmioRd(fSpm, SPM_AUDIO_PWR_CON) & SPM_PWR_SRAM_PDN_ACK)) {
++				break;
++			}
++			IODelay(1);
++		}
++	}
++	mmioWr(fInfra, INFRA_PROT2_CLR, INFRA_PROT2_AUDIO_BIT);
++	for (uint32_t i = 0; i < 2000; i++) {
++		if (!(mmioRd(fInfra, INFRA_PROT2_STA1) & INFRA_PROT2_AUDIO_BIT)) {
++			break;
++		}
++		IODelay(1);
++	}
++	fDomainUp = true;
++	return true;
++}
++
++void
++VivaAudio::afeUpGated(void)
++{
++	if (fAfeUp) {
++		return;
++	}
++	(void)audioDomainUp();
++	bits(AUDIO_TOP_CON0, (1u << 2) | (1u << 25) | (1u << 26) | (1u << 29), 1u << 29);
++	wr(AFE_CONN_24BIT, 0xffffffffu);
++	wr(AFE_CONN_24BIT_1, 0xffffffffu);
++	wr(AFE_CONN_24BIT_2, 0xffffffffu);
++	bits(AFE_MEMIF_CON0, 1u << 1, 0);
++	bits(AFE_DAC_CON0, 1u, 1u);
++	wr(AFE_IRQ_MCU_CLR, 0xffffffffu);
++	bits(AFE_IRQ_MCU_SCP_EN, 1u, 0);
++	bits(AFE_IRQ_MCU_DSP_EN, 1u, 0);
++	bits(AFE_IRQ_MCU_DSP2_EN, 1u, 0);
++	if (!(rd(AFE_IRQ_MCU_EN) & 1u)) {
++		bits(AFE_IRQ_MCU_EN, 1u, 1u);
++	}
++	wr(AFE_ADDA_MTKAIF_CFG0, 0);
++	for (uint32_t pin = 169; pin <= 172; pin++) {
++		(void)fGPIO->setMode(pin, 1);
++	}
++	fAfeUp = true;
++}
++
++void
++VivaAudio::addaUpGated(void)
++{
++	if (fAddaUp) {
++		return;
++	}
++	wr(AFE_ADDA_PREDIS_CON0, 0);
++	wr(AFE_ADDA_PREDIS_CON1, 0);
++	wr(AFE_ADDA_DL_SRC2_CON0, 0x83001802u);
++	wr(AFE_ADDA_DL_SRC2_CON1, 0xf74f0000u);
++	bits(AFE_ADDA_DL_SDM_DCCOMP_CON, (1u << 28) | 0x3fu, 0x1du);
++	bits(AFE_ADDA_DL_SDM_DITHER_CON, 1u << 20, 1u << 20);
++	bits(AFE_ADDA_DL_SDM_AUTO_RESET_CON, 1u << 28, 1u << 28);
++	wr(AFE_ADDA_DL_SDM_AUTO_RESET_CON, 0x00190000u);
++	bits(AFE_ADDA_DL_SDM_AUTO_RESET_CON, 1u << 31, 1u << 31);
++	bits(AFE_ADDA_UL_DL_CON0, 1u, 1u);
++	bits(AFE_ADDA_DL_SRC2_CON0, 1u, 1u);
++	fAddaUp = true;
++}
++
++void
++VivaAudio::addaDownGated(void)
++{
++	if (!fAddaUp) {
++		return;
++	}
++	bits(AFE_ADDA_DL_SRC2_CON0, 1u, 0);
++	IODelay(125);
++	bits(AFE_ADDA_UL_DL_CON0, 1u, 0);
++	bits(AUDIO_TOP_CON0, (1u << 25) | (1u << 26), (1u << 25) | (1u << 26));
++	fAddaUp = false;
++	fAfeUp = false;
++}
++
++void
++VivaAudio::codecUpGated(void)
++{
++	if (fCodecUp) {
++		return;
++	}
++	pw(PMIC_LDO_VAUD28_CON0, 0x0001u, 0x0001u);
++	IODelay(500);
++	pw(0x07acu, 0x2000u, 0x2000u);
++	pw(0x2422u, 0x0010u, 0);
++	pw(0x2394u, 0x0002u, 0);
++	pw(0x2394u, 0x0001u, 1u);
++	pw(0x220cu, 0x0064u, 0);
++	pw(0x220cu, 0x0002u, 0);
++	IODelay(250);
++	pw(0x2292u, 0x0044u, 0);
++	pw(0x2292u, 0x0080u, 0);
++	IODelay(250);
++	pw(0x2288u, 0x0001u, 1u);
++	pw(0x00dcu, 0xffffu, 0x01f8u);
++	pw(0x00dau, 0xffffu, 0x0249u);
++	pw(0x00d8u, 0xffffu, 0x0249u);
++	pw(0x0030u, 0x0ff0u, 0x0ff0u);
++	pw(0x229au, 0xffffu, 0x0006u);
++	pw(0x2296u, 0xffffu, 0xcfa1u);
++	pw(0x229au, 0xffffu, 0x0003u);
++	pw(0x229au, 0xffffu, 0x000bu);
++	pw(0x228au, 0x0001u, 1u);
++	fCodecUp = true;
++}
++
++void
++VivaAudio::codecDownGated(void)
++{
++	if (!fCodecUp) {
++		return;
++	}
++	pw(0x228au, 0x0001u, 0);
++	pw(0x229au, 0xffffu, 0);
++	pw(0x2296u, 0xffffu, 0xcfa0u);
++	pw(0x00dcu, 0xffffu, 0x01f8u);
++	pw(0x00d8u, 0x01f8u, 0);
++	pw(0x0088u, 0x0f00u, 0);
++	pw(0x0030u, 0x0ff0u, 0);
++	pw(0x2288u, 0x0001u, 0);
++	pw(0x2292u, 0x0080u, 0x0080u);
++	IODelay(250);
++	pw(0x2292u, 0x0044u, 0x0044u);
++	pw(0x220cu, 0x0002u, 0x0002u);
++	IODelay(250);
++	pw(0x220cu, 0x0064u, 0x0064u);
++	pw(0x2394u, 0x0001u, 0);
++	pw(0x2422u, 0x0010u, 0x0010u);
++	pw(0x07acu, 0x2000u, 0);
++	fCodecUp = false;
++}
++
++void
++VivaAudio::ncpUpGated(void)
++{
++	if (fNcpUp) {
++		return;
++	}
++	pw(0x240cu, 0xffffu, 0x4000u);
++	pw(0x223cu, 0xffffu, 0x0001u);
++	pw(0x223eu, 0xffffu, 0x002cu);
++	pw(0x223au, 0xffffu, 0x0001u);
++	pw(0x2242u, 0xffffu, 0x0003u);
++	pw(0x2240u, 0xffffu, 0x0000u);
++	IODelay(250);
++	pw(0x2424u, 0x1055u, 0x1055u);
++	pw(0x2426u, 0xffffu, 0x0001u);
++	IODelay(100);
++	pw(0x2488u, 0xffffu, 0x0000u);
++	pw(0x2420u, 0xffffu, 0x0055u);
++	pw(0x241eu, 0xffffu, 0x4900u);
++	fNcpUp = true;
++}
++
++void
++VivaAudio::ncpDownGated(void)
++{
++	if (!fNcpUp) {
++		return;
++	}
++	pw(0x2422u, 0x0001u, 0);
++	pw(0x241au, 0xff00u, 0x0200u);
++	pw(0x2420u, 0x0100u, 0x0100u);
++	pw(0x2426u, 0x0001u, 0);
++	pw(0x2424u, 0x1055u, 0);
++	pw(0x2240u, 0x0001u, 1u);
++	fNcpUp = false;
++}
++
++void
++VivaAudio::lolGated(bool on)
++{
++	if (on) {
++		pw(0x2416u, 0x0010u, 0x0010u);
++		pw(0x248au, 0xffffu, 0x0912u);
++		pw(0x2416u, 0x0100u, 0x0100u);
++		pw(0x241au, 0xffffu, 0x0000u);
++		pw(0x241cu, 0xffffu, 0x0000u);
++		pw(0x2416u, 0x0002u, 0x0002u);
++		pw(0x2416u, 0x0001u, 0x0001u);
++		pw(0x248au, 0x0f9fu, (CODEC_GAIN_LOL << 7) | CODEC_GAIN_LOL);
++		pw(0x2422u, 0x0001u, 0x0001u);
++		pw(0x2408u, 0x0006u, 0x0006u);
++		pw(0x241au, 0xffffu, 0x0001u);
++		pw(0x2416u, 0x000cu, 0x0004u);
++	} else {
++		pw(0x2416u, 0x000cu, 0);
++		pw(0x2408u, 0x0006u, 0);
++		pw(0x248au, 0xffffu, 0x0f9fu);
++		pw(0x2416u, 0x0001u, 0);
++		pw(0x2416u, 0x0002u, 0);
++	}
++}
++
++void
++VivaAudio::hsGated(bool on)
++{
++	if (on) {
++		pw(0x2414u, 0xffffu, 0x0010u);
++		pw(0x2414u, 0xffffu, 0x0090u);
++		pw(0x241au, 0xffffu, 0x0000u);
++		pw(0x241cu, 0xffffu, 0x0000u);
++		pw(0x2414u, 0xffffu, 0x0092u);
++		pw(0x2414u, 0xffffu, 0x0093u);
++		pw(0x248eu, 0x001fu, CODEC_GAIN_HS);
++		pw(0x2422u, 0x0001u, 0x0001u);
++		pw(0x2408u, 0x0009u, 0x0009u);
++		pw(0x241au, 0xffffu, 0x0001u);
++		pw(0x2414u, 0xffffu, 0x009bu);
++	} else {
++		pw(0x2414u, 0x000cu, 0);
++		pw(0x2408u, 0x0009u, 0);
++		pw(0x248eu, 0x001fu, 0x001fu);
++		pw(0x2414u, 0x0001u, 0);
++		pw(0x2414u, 0x0002u, 0);
++	}
++}
++
++void
++VivaAudio::ampGated(uint32_t out, bool on, bool rcvScene __unused)
++{
++	if (out != VA_OUT_SPK || fAmpBus == NULL) {
++		return;
++	}
++	uint8_t a = (uint8_t)fSpkAddr;
++	if (!on) {
++		uint8_t off[2] = { 0x01, 0x00 };
++		fI2CErrors += fAmpBus->write(a, off, 2) != kIOReturnSuccess;
++		return;
++	}
++	for (size_t k = 0; k < sizeof(gAw87391Music); k += 2) {
++		fI2CErrors += fAmpBus->write(a, &gAw87391Music[k], 2) != kIOReturnSuccess;
++	}
++}
++
++void
++VivaAudio::routeGated(uint32_t outputs)
++{
++	bits(AFE_CONN3, 1u << 5, (outputs & VA_OUT_RCV) ? (1u << 5) : 0);
++	bits(AFE_CONN4, 1u << 6, (outputs & VA_OUT_SPK) ? (1u << 6) : 0);
++}
++
++void
++VivaAudio::memifGated(bool on)
++{
++	if (on == fMemifOn) {
++		return;
++	}
++	if (!on) {
++		wr(AFE_AGENT_ON_CLR, 1u << 4);
++		bits(AFE_IRQ_MCU_CON0, 1u, 0);
++		wr(AFE_IRQ_MCU_CLR, 1u);
++		fMemifOn = false;
++		fStatus->running = 0;
++		return;
++	}
++	wr(AFE_AGENT_ON_CLR, 1u << 4);
++	wr(AFE_DL1_BASE_MSB, (uint32_t)(fSRAMPhys >> 32));
++	wr(AFE_DL1_BASE, (uint32_t)fSRAMPhys);
++	wr(AFE_DL1_END_MSB, (uint32_t)((fSRAMPhys + fRingBytes - 1) >> 32));
++	wr(AFE_DL1_END, (uint32_t)(fSRAMPhys + fRingBytes - 1));
++	bits(AFE_DL1_CON0, (0xfu << 24) | (0xfu << 20) | (3u << 12) | (1u << 8) | (1u << 5) | (1u << 4) | 3u,
++	    ((uint32_t)VA_RATE_MEMIF << 24) | (1u << 5) | (1u << 4) | 1u);
++	fFrames = 0;
++	fHostTime = mach_absolute_time();
++	__atomic_store_n(&fStatus->seq, fStatus->seq + 1, __ATOMIC_RELEASE);
++	fStatus->frames = 0;
++	fStatus->hostTime = fHostTime;
++	fStatus->startSeed++;
++	__atomic_store_n(&fStatus->seq, fStatus->seq + 1, __ATOMIC_RELEASE);
++	fStatus->running = 1;
++	wr(AFE_AGENT_ON_SET, 1u << 4);
++	bits(AFE_IRQ_MCU_CNT0, 0x3ffffu, VA_PERIOD_FRAMES);
++	bits(AFE_IRQ_MCU_CON1, 0xfu, VA_RATE_MEMIF);
++	wr(AFE_IRQ_MCU_CLR, 1u);
++	bits(AFE_IRQ_MCU_CON0, 1u, 1u);
++	fMemifOn = true;
++}
++
++void
++VivaAudio::toneGated(bool on)
++{
++	if (on) {
++		bits(AFE_SINEGEN_CON2, 0xffu, 132u);
++		wr(AFE_SINEGEN_CON0, 0x04ac2ac1u);
++	} else {
++		wr(AFE_SINEGEN_CON0, 0);
++		bits(AFE_SINEGEN_CON2, 0xffu, 0x3fu);
++	}
++	fToneOn = on;
++}
++
++IOReturn
++VivaAudio::outputsGated(uint32_t outputs, bool rcvScene, bool tone)
++{
++	uint32_t old = fOutputs;
++	if ((old & VA_OUT_SPK) && !(outputs & VA_OUT_SPK)) {
++		ampGated(VA_OUT_SPK, false, false);
++	}
++	if (outputs == 0) {
++		memifGated(false);
++		toneGated(false);
++		routeGated(0);
++		if (old & VA_OUT_SPK) {
++			lolGated(false);
++		}
++		if (old & VA_OUT_RCV) {
++			hsGated(false);
++		}
++		ncpDownGated();
++		codecDownGated();
++		addaDownGated();
++		fOutputs = 0;
++		fStatus->outputs = 0;
++		return kIOReturnSuccess;
++	}
++	afeUpGated();
++	addaUpGated();
++	codecUpGated();
++	ncpUpGated();
++	if ((outputs & VA_OUT_SPK) != (old & VA_OUT_SPK)) {
++		lolGated((outputs & VA_OUT_SPK) != 0);
++	}
++	if ((outputs & VA_OUT_RCV) != (old & VA_OUT_RCV)) {
++		hsGated((outputs & VA_OUT_RCV) != 0);
++	}
++	routeGated(outputs);
++	if (tone) {
++		memifGated(false);
++		toneGated(true);
++	} else {
++		toneGated(false);
++		memifGated(true);
++	}
++	IOSleep(10);
++	if ((outputs & VA_OUT_SPK) && !(old & VA_OUT_SPK)) {
++		ampGated(VA_OUT_SPK, true, rcvScene);
++	}
++	fOutputs = outputs;
++	fRcvScene = rcvScene;
++	fStatus->outputs = outputs;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++VivaAudio::startOutput(uint32_t outputs, bool receiverScene)
++{
++	return fGate->runActionBlock(^IOReturn {
++		return outputsGated(outputs & (VA_OUT_RCV | VA_OUT_SPK), receiverScene, false);
++	});
++}
++
++IOReturn
++VivaAudio::stopOutput(void)
++{
++	return fGate->runActionBlock(^IOReturn {
++		return outputsGated(0, false, false);
++	});
++}
++
++void
++VivaAudio::clock(uint64_t *frames, uint64_t *hostTime)
++{
++	uint64_t f, t;
++	do {
++		f = fFrames;
++		t = fHostTime;
++	} while (f != fFrames);
++	*frames = f;
++	*hostTime = t;
++}
++
++bool
++VivaAudio::irqFilter(OSObject *owner, IOFilterInterruptEventSource *src __unused)
++{
++	VivaAudio *me = (VivaAudio *)owner;
++	uint32_t st = me->rd(AFE_IRQ_MCU_STATUS) & 0x87ffffffu;
++	if (st & 1u) {
++		struct va_status *s = me->fStatus;
++		me->fHostTime = mach_absolute_time();
++		me->fFrames += VA_PERIOD_FRAMES;
++		me->fIrqs++;
++		__atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE);
++		s->frames = me->fFrames;
++		s->hostTime = me->fHostTime;
++		__atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE);
++		s->irqs = me->fIrqs;
++	}
++	if (st & ~1u) {
++		me->fOtherIrqs++;
++	}
++	me->wr(AFE_IRQ_MCU_CLR, st ? st : 1u);
++	return false;
++}
++
++static uint32_t
++parseOutputs(const char **args)
++{
++	while (**args == ' ') {
++		(*args)++;
++	}
++	uint32_t o = VA_OUT_SPK;
++	if (strncmp(*args, "rcv", 3) == 0) {
++		o = VA_OUT_RCV;
++	} else if (strncmp(*args, "both", 4) == 0) {
++		o = VA_OUT_RCV | VA_OUT_SPK;
++	}
++	while (**args && **args != ' ') {
++		(*args)++;
++	}
++	return o;
++}
++
++void
++VivaAudio::link(const char *args, char *out, size_t len)
++{
++	while (*args == ' ') {
++		args++;
++	}
++	int c = 0;
++	if (strncmp(args, "rd ", 3) == 0 || strncmp(args, "wr ", 3) == 0) {
++		char *end;
++		uint32_t a = (uint32_t)strtoul(args + 3, &end, 0);
++		uint32_t v = (uint32_t)strtoul(end, NULL, 0);
++		if (args[0] == 'w') {
++			IOReturn r = fPwrap->writeAudio(a, 0xffffu, v & 0xffffu);
++			snprintf(out, len, "aud pmic 0x%04x <- 0x%04x: 0x%x\n", a, v & 0xffffu, r);
++		} else {
++			v = MIN(MAX(v, 1u), 16u);
++			c = snprintf(out, len, "aud pmic 0x%04x:", a);
++			for (uint32_t i = 0; i < v && c < (int)len - 8; i++) {
++				uint32_t x = 0;
++				fPwrap->readPMIC(a + 2 * i, &x);
++				c += snprintf(out + c, len - c, " %04x", x);
++			}
++			snprintf(out + c, len - c, "\n");
++		}
++		return;
++	}
++	if (strncmp(args, "peek ", 5) == 0) {
++		char *end;
++		uint32_t off = (uint32_t)strtoul(args + 5, &end, 0) & 0x1ffcu;
++		uint32_t n = MIN(MAX((uint32_t)strtoul(end, NULL, 0), 1u), 16u);
++		c = snprintf(out, len, "aud afe 0x%03x:", off);
++		for (uint32_t i = 0; i < n && off + 4 * i < 0x2000u && c < (int)len - 10; i++) {
++			c += snprintf(out + c, len - c, " %08x", rd(off + 4 * i));
++		}
++		snprintf(out + c, len - c, "\n");
++		return;
++	}
++	if (strncmp(args, "tone", 4) == 0 || strncmp(args, "play", 4) == 0) {
++		bool tone = args[0] == 't';
++		const char *p = args + 4;
++		uint32_t o = parseOutputs(&p);
++		uint32_t hz = (uint32_t)strtoul(p, NULL, 10);
++		hz = hz ? MIN(MAX(hz, 50u), 8000u) : 1000u;
++		if (!tone) {
++			volatile int32_t *s = (volatile int32_t *)fSRAM;
++			uint32_t frames = fRingBytes / VA_FRAME_BYTES;
++			for (uint32_t i = 0; i < frames; i++) {
++				uint32_t ph = (uint32_t)(((uint64_t)i * hz * 360u / VA_RATE) % 360u);
++				int64_t x = ph % 180u;
++				int64_t y = 4 * x * (180 - x) * 0x20000000ll / (40500 - x * (180 - x));
++				int32_t v = (int32_t)(ph < 180u ? y : -y);
++				s[2 * i] = v;
++				s[2 * i + 1] = v;
++			}
++		}
++		fGate->runActionBlock(^IOReturn {
++			return outputsGated(o, o == VA_OUT_RCV, tone);
++		});
++	} else if (strncmp(args, "off", 3) == 0) {
++		stopOutput();
++	}
++	uint64_t f, t;
++	clock(&f, &t);
++	uint32_t cur = fMemifOn ? rd(AFE_DL1_CUR) - (uint32_t)fSRAMPhys : 0;
++	uint32_t id = 0;
++	fPwrap->readPMIC(0x2200u, &id);
++	snprintf(out, len, "aud: outputs %s%s%s, %s, %llu frames, %u period IRQs (%u other), DL1 at %u/%u, "
++	    "TOP %08x DAC %08x AGENT %08x IRQ_EN %08x, codec %04x, %u PMIC / %u I2C err\n",
++	    fOutputs & VA_OUT_RCV ? "rcv " : "", fOutputs & VA_OUT_SPK ? "spk " : "", fOutputs ? "" : "none",
++	    fToneOn ? "sine generator" : (fMemifOn ? "DL1 running" : "idle"), f, fIrqs, fOtherIrqs, cur, fRingBytes,
++	    rd(AUDIO_TOP_CON0), rd(AFE_DAC_CON0), rd(AFE_AGENT_ON), rd(AFE_IRQ_MCU_EN), id, fPmicErrors, fI2CErrors);
++}
++
++bool
++VivaAudio::start(IOService *provider)
++{
++	int enable = 1;
++	PE_parse_boot_argn("vivaaudio", &enable, sizeof(enable));
++	if (!enable || !IOService::start(provider)) {
++		return false;
++	}
++	uint32_t ampBus = dt("amp-bus", 0, 2);
++	fSpkAddr = dt("spk-amp", 0, 0x58);
++	for (int t = 0; t < 200; t++) {
++		if (fPwrap == NULL) {
++			fPwrap = VivaPwrap::shared();
++		}
++		if (fGPIO == NULL) {
++			fGPIO = VivaGPIO::shared();
++		}
++		if (fAmpBus == NULL) {
++			fAmpBus = VivaI2C::bus((int)ampBus);
++		}
++		if (fPwrap != NULL && fGPIO != NULL && fAmpBus != NULL) {
++			break;
++		}
++		IOSleep(25);
++	}
++	fSpm = ml_io_map(SPM_PA, 0x1000u);
++	fInfra = ml_io_map(INFRA_AO_PA, 0x1000u);
++	fTopck = ml_io_map(TOPCKGEN_PA, 0x1000u);
++	fAFEMap = provider->mapDeviceMemoryWithIndex(0);
++	fSRAMMap = provider->mapDeviceMemoryWithIndex(1, kIOMapWriteCombineCache);
++	if (fPwrap == NULL || fGPIO == NULL || fAmpBus == NULL || fAFEMap == NULL || fSRAMMap == NULL ||
++	    fSpm == 0 || fInfra == 0 || fTopck == 0) {
++		IOLog("VIVA AUDIO: missing pwrap %p gpio %p i2c %p afe %p sram %p\n",
++		    fPwrap, fGPIO, fAmpBus, fAFEMap, fSRAMMap);
++		return false;
++	}
++	if (!audioDomainUp()) {
++		return false;
++	}
++	fAFE = (vm_offset_t)fAFEMap->getVirtualAddress();
++	fSRAM = (vm_offset_t)fSRAMMap->getVirtualAddress();
++	fSRAMPhys = fSRAMMap->getPhysicalAddress();
++	uint32_t bytes = MIN(dt("sram-bytes", 0, 0xd000u), (uint32_t)fSRAMMap->getLength());
++	fRingBytes = MIN(bytes / (VA_PERIOD_FRAMES * VA_FRAME_BYTES), (uint32_t)VA_PERIODS) *
++	    VA_PERIOD_FRAMES * VA_FRAME_BYTES;
++
++	fStatusMD = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, PAGE_SIZE,
++	    PAGE_SIZE);
++	if (fStatusMD == NULL) {
++		return false;
++	}
++	fStatus = (struct va_status *)fStatusMD->getBytesNoCopy();
++	bzero(fStatus, PAGE_SIZE);
++	fStatus->rate = VA_RATE;
++	fStatus->channels = 2;
++	fStatus->frameBytes = VA_FRAME_BYTES;
++	fStatus->periodFrames = VA_PERIOD_FRAMES;
++	fStatus->ringFrames = fRingBytes / VA_FRAME_BYTES;
++	fStatus->sampleFormat = VA_FORMAT_S32;
++
++	fWorkLoop = IOWorkLoop::workLoop();
++	fGate = fWorkLoop ? IOCommandGate::commandGate(this) : NULL;
++	fIrq = fWorkLoop ? IOFilterInterruptEventSource::filterInterruptEventSource(this, &VivaAudio::irqAction,
++	    &VivaAudio::irqFilter, provider, 0) : NULL;
++	if (fGate == NULL || fIrq == NULL || fWorkLoop->addEventSource(fGate) != kIOReturnSuccess ||
++	    fWorkLoop->addEventSource(fIrq) != kIOReturnSuccess) {
++		return false;
++	}
++	fIrq->enable();
++	uint32_t id = 0;
++	fPwrap->readPMIC(0x2200u, &id);
++	IOLog("VIVA AUDIO: MT6789 AFE at %#llx, ring %u B SRAM %#llx, codec %04x, AW87391 0x%02x on I2C%u\n",
++	    (uint64_t)fAFEMap->getPhysicalAddress(), fRingBytes, fSRAMPhys, id, fSpkAddr, fAmpBus->busIndex());
++	gVivaAudio = this;
++	registerService();
++	return true;
++}
++
++IOReturn
++VivaAudio::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	VivaAudioUserClient *uc = new VivaAudioUserClient;
++	if (uc == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!uc->initWithTask(owningTask, securityID, type) || !uc->attach(this)) {
++		uc->release();
++		return kIOReturnError;
++	}
++	if (!uc->start(this)) {
++		uc->detach(this);
++		uc->release();
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++bool
++VivaAudioUserClient::start(IOService *provider)
++{
++	fAudio = OSDynamicCast(VivaAudio, provider);
++	return fAudio != NULL && IOUserClient::start(provider);
++}
++
++IOReturn
++VivaAudioUserClient::clientClose(void)
++{
++	if (fStarted) {
++		fStarted = false;
++		fAudio->stopOutput();
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++VivaAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	switch (selector) {
++	case VA_UC_START: {
++		if (args->scalarInputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		if (!fAudio->running()) {
++			uint32_t bytes;
++			volatile uint8_t *r = fAudio->ring(&bytes);
++			for (uint32_t i = 0; i < bytes; i += 4) {
++				*(volatile uint32_t *)(r + i) = 0;
++			}
++		}
++		IOReturn ret = fAudio->startOutput((uint32_t)args->scalarInput[0], args->scalarInput[1] != 0);
++		fStarted = ret == kIOReturnSuccess;
++		return ret;
++	}
++	case VA_UC_STOP:
++		fStarted = false;
++		return fAudio->stopOutput();
++	case VA_UC_HAPTIC:
++		return kIOReturnNotReady;
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++IOReturn
++VivaAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	IOMemoryDescriptor *md = type == VA_MAP_STATUS ? fAudio->statusMemory() :
++	    (type == VA_MAP_RING ? fAudio->ringMemory() : NULL);
++	if (md == NULL) {
++		return kIOReturnBadArgument;
++	}
++	md->retain();
++	*options = type == VA_MAP_STATUS ? kIOMapReadOnly : kIOMapWriteCombineCache;
++	*memory = md;
++	return kIOReturnSuccess;
++}
++
++extern "C" void
++viva_audio_link(const char *args, char *out, size_t len)
++{
++	if (gVivaAudio == NULL) {
++		snprintf(out, len, "aud: no audio driver\n");
++		return;
++	}
++	gVivaAudio->link(args, out, len);
++}
++#endif
+diff --git a/iokit/Kernel/arm/VivaPMIC.h b/iokit/Kernel/arm/VivaPMIC.h
+index e0aca4a..0f731e4 100644
+--- a/iokit/Kernel/arm/VivaPMIC.h
++++ b/iokit/Kernel/arm/VivaPMIC.h
+@@ -72,6 +72,9 @@ public:
+ 	IOReturn readPMIC(uint32_t addr, uint32_t *out);
+ 	IOReturn writePMIC(uint32_t addr, uint32_t value);
+ 	IOReturn updateRegulator(uint32_t addr, uint32_t mask, uint32_t value);
++	IOReturn writeAudio(uint32_t addr, uint32_t mask, uint32_t value);
++
++	static VivaPwrap *shared(void);
+ 
+ private:
+ 	bool waitFSM(uint32_t want);
+diff --git a/iokit/Kernel/arm/VivaPwrap.cpp b/iokit/Kernel/arm/VivaPwrap.cpp
+index c098fc8..a92ab61 100644
+--- a/iokit/Kernel/arm/VivaPwrap.cpp
++++ b/iokit/Kernel/arm/VivaPwrap.cpp
+@@ -203,6 +203,52 @@ VivaPwrap::writePMIC(uint32_t addr, uint32_t value)
+ 	return kIOReturnSuccess;
+ }
+ 
++VivaPwrap *
++VivaPwrap::shared(void)
++{
++	return gVivaPwrap;
++}
++
++IOReturn
++VivaPwrap::writeAudio(uint32_t addr, uint32_t mask, uint32_t value)
++{
++	bool ok = (addr == 0x0030u || addr == 0x0088u || (addr >= 0x00d8u && addr <= 0x00dcu) ||
++	    addr == 0x07acu || addr == 0x1ac4u || (addr >= 0x2200u && addr <= 0x24ffu));
++	if (!ok || mask == 0) {
++		return kIOReturnNotPermitted;
++	}
++	IOLockLock(fLock);
++	if (!waitFSM(PWRAP_FSM_IDLE)) {
++		if (PWRAP_SWINF_2_FSM(rd32(PWRAP_SWINF_2_STA)) == PWRAP_FSM_WFVLDCLR) {
++			wr32(PWRAP_SWINF_2_VLDCLR, 1u);
++		}
++		if (!waitFSM(PWRAP_FSM_IDLE)) {
++			IOLockUnlock(fLock);
++			return kIOReturnTimeout;
++		}
++	}
++	uint32_t v = value & 0xffffu;
++	if ((mask & 0xffffu) != 0xffffu) {
++		wr32(PWRAP_SWINF_2_ACC, addr & 0xffffu);
++		if (!waitFSM(PWRAP_FSM_WFVLDCLR)) {
++			IOLockUnlock(fLock);
++			return kIOReturnTimeout;
++		}
++		uint32_t old = rd32(PWRAP_SWINF_2_RDATA) & 0xffffu;
++		wr32(PWRAP_SWINF_2_VLDCLR, 1u);
++		if (!waitFSM(PWRAP_FSM_IDLE)) {
++			IOLockUnlock(fLock);
++			return kIOReturnTimeout;
++		}
++		v = (old & ~(mask & 0xffffu)) | (value & mask & 0xffffu);
++	}
++	wr32(PWRAP_SWINF_2_WDATA, v & 0xffffu);
++	wr32(PWRAP_SWINF_2_ACC, PWRAP_ACC_WRITE_BIT | (addr & 0xffffu));
++	bool done = waitFSM(PWRAP_FSM_IDLE);
++	IOLockUnlock(fLock);
++	return done ? kIOReturnSuccess : kIOReturnTimeout;
++}
++
+ IOReturn
+ VivaPwrap::updateRegulator(uint32_t addr, uint32_t mask, uint32_t value)
+ {
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index a8d6633..8d94cf4 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -149,6 +149,11 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'mediatek,mt6789-wlan';"
+     "   },"
+     "   {"
++    "     'IOClass'         = VivaAudio;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'mediatek,mt6789-afe';"
++    "   },"
++    "   {"
+     "     'IOClass'         = IONetworkStack;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IONetworkStack;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 6dcc7d9..2b0c8fb 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -25,6 +25,7 @@ iokit/Kernel/arm/VivaGPU.cpp                                     optional iokitc
+ iokit/Kernel/arm/VivaGPUUserClient.cpp                           optional iokitcpp
+ iokit/Kernel/arm/VivaWiFi.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/VivaWLAN.cpp                                    optional iokitcpp
++iokit/Kernel/arm/VivaAudio.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/MindOneCST66xx.cpp                          optional iokitcpp

@@ -1,0 +1,74 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4c38e73..afc68cd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -176,7 +176,7 @@ public:
+ 	IOMemoryMap  *fDispMap[4];
+ 	vm_offset_t   fDisp[4];
+ 	int           fScanOvl;
+-	uint32_t      fScanAddrReg, fScanPitchReg, fScanPitchMsbReg;
++	uint32_t      fScanAddrReg, fScanPitchReg, fScanPitchMsbReg, fScanConReg;
+ 	uint32_t      fLkAddr, fLkPitch, fLkPitchMsb;
+ 	char          fScanLayer[16];
+ 	bool          fScanOn;
+@@ -999,6 +1006,7 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+ #define OVL_ROI_SIZE            0x020
+ #define OVL_SRC_CON             0x02c
+ #define OVL_L_CON(n)            (0x030 + 0x20 * (n))
++#define OVL_CON_AEN             (1u << 8)
+ #define OVL_L_SRC_SIZE(n)       (0x038 + 0x20 * (n))
+ #define OVL_L_OFFSET(n)         (0x03c + 0x20 * (n))
+ #define OVL_L_PITCH_MSB(n)      (0x040 + 0x20 * (n))
+@@ -1122,7 +1130,7 @@ AppleCLCD::findLKLayer(char **out, char *end)
+ 		disp_say(out, end, "display registers not mappable\n");
+ 		return false;
+ 	}
+-	for (int o = 0; o < 2; o++) {
++	for (int o = 0; o < 2 && fScanOvl < 0; o++) {
+ 		vm_offset_t b = fDisp[o];
+ 		if (!(disp_rd(b, OVL_EN) & 1)) {
+ 			continue;
+@@ -1134,17 +1142,21 @@ AppleCLCD::findLKLayer(char **out, char *end)
+ 				fScanAddrReg = OVL_L_ADDR(n);
+ 				fScanPitchReg = OVL_L_PITCH(n);
+ 				fScanPitchMsbReg = OVL_L_PITCH_MSB(n);
++				fScanConReg = OVL_L_CON(n);
+ 				snprintf(fScanLayer, sizeof(fScanLayer), "%s L%d", o ? "OVL0_2L" : "OVL0", n);
++				break;
+ 			}
+ 		}
+-		for (int k = 0; o == 0 && k < 3; k++) {
++		for (int k = 0; fScanOvl < 0 && o == 0 && k < 3; k++) {
+ 			uint32_t addr = disp_rd(b, OVL_EL_ADDR(k));
+ 			if ((disp_rd(b, OVL_DATAPATH_EXT_CON) & (1u << k)) && addr >= lo && addr < hi) {
+ 				fScanOvl = o;
+ 				fScanAddrReg = OVL_EL_ADDR(k);
+ 				fScanPitchReg = OVL_EL_PITCH(k);
+ 				fScanPitchMsbReg = OVL_EL_PITCH_MSB(k);
++				fScanConReg = OVL_EL_CON(k);
+ 				snprintf(fScanLayer, sizeof(fScanLayer), "OVL0 EL%d", k);
++				break;
+ 			}
+ 		}
+ 	}
+@@ -1156,6 +1168,20 @@ AppleCLCD::findLKLayer(char **out, char *end)
+ 	fLkAddr = disp_rd(b, fScanAddrReg);
+ 	fLkPitch = disp_rd(b, fScanPitchReg);
+ 	fLkPitchMsb = disp_rd(b, fScanPitchMsbReg);
++	uint32_t con = disp_rd(b, fScanConReg);
++	if (con & OVL_CON_AEN) {
++		disp_wr(b, fScanConReg, con & ~OVL_CON_AEN);
++	}
++	vm_offset_t other = fDisp[1 - fScanOvl];
++	if (disp_rd(other, OVL_EN) & 1u) {
++		uint32_t osrc = disp_rd(other, OVL_SRC_CON);
++		if (osrc & 0xfu) {
++			disp_wr(other, OVL_SRC_CON, osrc & ~0xfu);
++		}
++		if (disp_rd(other, OVL_DATAPATH_EXT_CON) != 0) {
++			disp_wr(other, OVL_DATAPATH_EXT_CON, 0);
++		}
++	}
+ 	sweet_fb_panic_hook = sweet_fb_panic_show;
+ 	vm_offset_t larb = fDisp[fScanOvl ? 3 : 2];
+ 	uint32_t p0 = disp_rd(larb, LARB_NON_SEC_CON(fScanOvl ? 0 : 1));

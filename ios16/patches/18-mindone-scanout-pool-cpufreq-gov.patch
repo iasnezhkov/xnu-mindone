@@ -1,0 +1,368 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 90e65c4..2f8db82 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -388,6 +388,24 @@ static struct {
+ static unsigned int viva_lowmem_count;
+ static vm_size_t viva_lowmem_total;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t) viva_lowmem_base;        /* lowest kernel-managed PA (gPhysBase without pieces) */
++#define VIVA_SCANOUT_SLOTS      8u
++#define VIVA_SCANOUT_SLOT_SIZE  (6ull << 20)
++#define VIVA_SCANOUT_POOL_SIZE  (VIVA_SCANOUT_SLOTS * VIVA_SCANOUT_SLOT_SIZE)
++SECURITY_READ_ONLY_LATE(static pmap_paddr_t) viva_scanout_pool_pa;
++SECURITY_READ_ONLY_LATE(static vm_size_t) viva_scanout_pool_size;
++
++void viva_scanout_pool_get(uint64_t *pa, uint64_t *size);
++
++void
++viva_scanout_pool_get(uint64_t *pa, uint64_t *size)
++{
++	if (pa != NULL) {
++		*pa = viva_scanout_pool_pa;
++	}
++	if (size != NULL) {
++		*size = viva_scanout_pool_size;
++	}
++}
+ 
+ static void
+ viva_lowmem_init(void)
+@@ -421,6 +439,25 @@ viva_lowmem_init(void)
+ 		last = pa + len;
+ 	}
+ 	viva_lowmem_base = viva_lowmem[0].pa;
++	uint32_t pool_on = 1;
++	PE_parse_boot_argn("vivascanoutpool", &pool_on, sizeof(pool_on));
++	if (pool_on) {
++		int best = -1;
++		for (unsigned int i = 0; i < viva_lowmem_count; i++) {
++			pmap_paddr_t end = viva_lowmem[i].pa + viva_lowmem[i].len;
++			if (end <= (1ull << 32) && viva_lowmem[i].len >= VIVA_SCANOUT_POOL_SIZE + (16ull << 20)) {
++				if (best < 0 || viva_lowmem[i].len > viva_lowmem[best].len) {
++					best = (int)i;
++				}
++			}
++		}
++		if (best >= 0) {
++			viva_lowmem[best].len -= VIVA_SCANOUT_POOL_SIZE;
++			viva_lowmem_total -= VIVA_SCANOUT_POOL_SIZE;
++			viva_scanout_pool_pa = viva_lowmem[best].pa + viva_lowmem[best].len;
++			viva_scanout_pool_size = VIVA_SCANOUT_POOL_SIZE;
++		}
++	}
+ }
+ 
+ /* In a low-bank piece (pmap.c: the other pages below gPhysBase are carve-outs, I/O by default as before 0209). */
+@@ -1757,6 +1794,11 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 		vm_page_unlock_queues();
+ 		printf("VIVA LOWMEM: %u pieces, %lu MiB below 0x%llx given to the VM\n", viva_lowmem_count,
+ 		    (unsigned long)(viva_lowmem_total >> 20), (unsigned long long)gPhysBase);
++		if (viva_scanout_pool_size != 0) {
++			printf("VIVA SCANOUT POOL: %lu MiB at 0x%llx (%u slots)\n",
++			    (unsigned long)(viva_scanout_pool_size >> 20),
++			    (unsigned long long)viva_scanout_pool_pa, VIVA_SCANOUT_SLOTS);
++		}
+ 	}
+ #endif
+ 
+diff --git a/osfmk/arm64/viva_cpufreq.c b/osfmk/arm64/viva_cpufreq.c
+index 566efb4..9a8eb2c 100644
+--- a/osfmk/arm64/viva_cpufreq.c
++++ b/osfmk/arm64/viva_cpufreq.c
+@@ -53,7 +53,7 @@ static LCK_GRP_DECLARE(viva_cpufreq_grp, "viva_cpufreq");
+ static LCK_MTX_DECLARE(viva_cpufreq_lock, &viva_cpufreq_grp);
+ 
+ static vm_offset_t gCsram;
+-static int gMode = 2;
++static int gMode = 1;
+ static bool gReady;
+ static bool gHwEnabled[NDOM];
+ static bool gGov;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 822d33f..7d29013 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -45,7 +45,9 @@ public:
+ 	OSObject                 *gpuPrev;
+ 	uint64_t                  gpuJobs;
+ 	OSDictionary             *values;
++	uint64_t                  scanoutPoolPA;
+ 	bool                      contig;
++	bool                      wiredCounted;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -64,6 +66,8 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+  */
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height,
++    uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
+ uint64_t sweet_surface_before_device_read(SweetSurface *surface);
+ uint64_t sweet_surface_before_cpu_access(SweetSurface *surface);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 3bba3f9..8cdf753 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -85,16 +85,90 @@ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ uint32_t             sweet_surface_scanout_w, sweet_surface_scanout_h;
++extern "C" void viva_scanout_pool_get(uint64_t *pa, uint64_t *size);
++
+ static uint64_t      sweet_surface_contig;
++static uint32_t      sweet_scanout_mask;
++#define SWEET_SCANOUT_SLOT_SIZE         (6u << 20)
+ #define SWEET_SURFACE_CONTIG_MAX        (96ull << 20)
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++static void sweet_surface_init_lock(void);
++
++static bool
++sweet_scanout_pool_available(void)
++{
++	uint64_t base = 0, total = 0;
++	viva_scanout_pool_get(&base, &total);
++	return base != 0 && total >= SWEET_SCANOUT_SLOT_SIZE;
++}
++
++static uint64_t
++sweet_scanout_pool_alloc(uint32_t allocSize)
++{
++	uint64_t base = 0, total = 0;
++	viva_scanout_pool_get(&base, &total);
++	if (base == 0 || allocSize == 0 || allocSize > SWEET_SCANOUT_SLOT_SIZE || total < SWEET_SCANOUT_SLOT_SIZE) {
++		return 0;
++	}
++	uint32_t slots = (uint32_t)(total / SWEET_SCANOUT_SLOT_SIZE);
++	if (slots > 32) {
++		slots = 32;
++	}
++	sweet_surface_init_lock();
++	uint64_t pa = 0;
++	IOLockLock(sweet_surface_lock);
++	for (uint32_t i = 0; i < slots; i++) {
++		uint32_t bit = 1u << i;
++		if ((sweet_scanout_mask & bit) == 0) {
++			sweet_scanout_mask |= bit;
++			pa = base + (uint64_t)i * SWEET_SCANOUT_SLOT_SIZE;
++			break;
++		}
++	}
++	IOLockUnlock(sweet_surface_lock);
++	return pa;
++}
++
++static void
++sweet_scanout_pool_free(uint64_t pa)
++{
++	uint64_t base = 0, total = 0;
++	viva_scanout_pool_get(&base, &total);
++	if (base == 0 || pa < base || pa >= base + total) {
++		return;
++	}
++	uint32_t idx = (uint32_t)((pa - base) / SWEET_SCANOUT_SLOT_SIZE);
++	if (idx >= 32) {
++		return;
++	}
++	sweet_surface_init_lock();
++	IOLockLock(sweet_surface_lock);
++	sweet_scanout_mask &= ~(1u << idx);
++	IOLockUnlock(sweet_surface_lock);
++}
++
++static bool
++sweet_surface_zero_wc(IOMemoryDescriptor *md, uint32_t allocSize)
++{
++	IOMemoryMap *map = md->map(kIOMapWriteCombineCache);
++	if (map == NULL) {
++		return false;
++	}
++	volatile uint64_t *p = (volatile uint64_t *)map->getVirtualAddress();
++	for (size_t i = 0; i < allocSize / sizeof(uint64_t); i++) {
++		p[i] = 0;
++	}
++	map->release();
++	return true;
++}
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+ SweetSurface::free()
+ {
+-	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++	if (wiredCounted || OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 		if (contig) {
+ 			OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_contig);
+@@ -102,6 +176,10 @@ SweetSurface::free()
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
+ 	OSSafeReleaseNULL(memory);
++	if (scanoutPoolPA != 0) {
++		sweet_scanout_pool_free(scanoutPoolPA);
++		scanoutPoolPA = 0;
++	}
+ 	OSSafeReleaseNULL(state);
+ 	OSSafeReleaseNULL(gpuFence);
+ 	OSSafeReleaseNULL(gpuPrev);
+@@ -268,6 +346,38 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+ 	return s;
+ }
+ 
++SweetSurface *
++sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t bytesPerRow,
++    uint32_t pixelFormat)
++{
++	uint32_t allocSize = (uint32_t)round_page((uint64_t)bytesPerRow * height);
++	uint64_t spa = sweet_scanout_pool_alloc(allocSize);
++	if (spa == 0) {
++		return NULL;
++	}
++	SweetSurface *s = sweet_surface_alloc();
++	if (s == NULL) {
++		sweet_scanout_pool_free(spa);
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = bytesPerRow;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = pixelFormat;
++	s->allocSize = allocSize;
++	s->scanoutPoolPA = spa;
++	s->contig = true;
++	s->memory = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)spa, allocSize, kIODirectionInOut);
++	s->mapCache = kIOMapWriteCombineCache;
++	if (s->memory == NULL || !sweet_surface_zero_wc(s->memory, allocSize) || !sweet_surface_publish(s)) {
++		s->release();
++		return NULL;
++	}
++	return s;
++}
++
+ static uint64_t
+ sweet_surface_cache_op(SweetSurface *s, bool flush)
+ {
+@@ -756,28 +866,50 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+ 	if (ret == kIOReturnSuccess) {
++		IOMemoryDescriptor *desc = NULL;
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ 			if (sweet_surface_scanout_w != 0 && s->width == sweet_surface_scanout_w &&
+ 			    s->height == sweet_surface_scanout_h && s->bytesPerElement == 4 && s->planeCount == 0 &&
+ 			    sweet_surface_contig + s->allocSize <= SWEET_SURFACE_CONTIG_MAX) {
+-				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+-				    kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, s->allocSize,
+-				    0x00000000ffffc000ull);
+-				if (mem != NULL) {
+-					OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_contig);
+-					s->contig = true;
++				uint64_t spa = sweet_scanout_pool_alloc(s->allocSize);
++				if (spa != 0) {
++					desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)spa,
++					    s->allocSize, kIODirectionInOut);
++					if (desc != NULL && sweet_surface_zero_wc(desc, s->allocSize)) {
++						OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_contig);
++						s->contig = true;
++						s->scanoutPoolPA = spa;
++						s->wiredCounted = true;
++					} else {
++						OSSafeReleaseNULL(desc);
++						sweet_scanout_pool_free(spa);
++					}
++				} else if (!sweet_scanout_pool_available()) {
++					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
++					    kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, s->allocSize,
++					    0x00000000ffffc000ull);
++					if (mem != NULL) {
++						OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_contig);
++						s->contig = true;
++					}
+ 				}
+ 			}
+-			if (mem == NULL) {
++			if (desc == NULL && mem == NULL) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+ 			}
+ 		}
+-		if (mem == NULL) {
++		if (desc == NULL && mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 			ret = kIOReturnNoMemory;
++		} else if (desc != NULL) {
++			s->memory = desc;
++			s->mapCache = kIOMapWriteCombineCache;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
+ 			s->memory = mem;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b841bff..3133058 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -309,30 +309,33 @@ AppleCLCD::defaultSurface(void)
+ 		PE_parse_boot_argn("sweetfb_ownsurface", &own, sizeof(own));
+ 		if (own && fLogicalW == fWidth && fLogicalH == fHeight) {
+ 			uint32_t rowBytes = ((fLogicalW * 4u) + 63u) & ~63u;
+-			uint32_t allocSize = (uint32_t)round_page((uint64_t)rowBytes * fLogicalH);
+-			IOOptionBits opts = kIODirectionInOut | kIOMemoryKernelUserShared |
+-			    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache;
+-			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+-			    kernel_task, opts, allocSize, 0x00000000ffffc000ull);
+-			if (buf == NULL) {
+-				buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, allocSize, 0);
+-			}
+-			if (buf != NULL) {
+-				IOByteCount seg = 0;
+-				addr64_t phys = buf->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+-				if (phys != 0 && seg >= allocSize) {
+-					volatile uint64_t *p = (volatile uint64_t *)buf->getBytesNoCopy();
+-					for (size_t i = 0; i < allocSize / 8; i++) {
+-						p[i] = 0;
+-					}
+-					fDefault = sweet_surface_create_physical(phys, fLogicalW, fLogicalH, rowBytes, SWEET_FB_FORMAT_BGRA);
+-					if (fDefault != NULL) {
+-						fDefault->contig = phys + allocSize <= (1ull << 32);
+-						fDefaultBuf = buf;
+-						buf = NULL;
++			fDefault = sweet_surface_create_scanout(fLogicalW, fLogicalH, rowBytes, SWEET_FB_FORMAT_BGRA);
++			if (fDefault == NULL) {
++				uint32_t allocSize = (uint32_t)round_page((uint64_t)rowBytes * fLogicalH);
++				IOOptionBits opts = kIODirectionInOut | kIOMemoryKernelUserShared |
++				    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache;
++				IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++				    kernel_task, opts, allocSize, 0x00000000ffffc000ull);
++				if (buf == NULL) {
++					buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, allocSize, 0);
++				}
++				if (buf != NULL) {
++					IOByteCount seg = 0;
++					addr64_t phys = buf->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++					if (phys != 0 && seg >= allocSize) {
++						volatile uint64_t *p = (volatile uint64_t *)buf->getBytesNoCopy();
++						for (size_t i = 0; i < allocSize / 8; i++) {
++							p[i] = 0;
++						}
++						fDefault = sweet_surface_create_physical(phys, fLogicalW, fLogicalH, rowBytes, SWEET_FB_FORMAT_BGRA);
++						if (fDefault != NULL) {
++							fDefault->contig = phys + allocSize <= (1ull << 32);
++							fDefaultBuf = buf;
++							buf = NULL;
++						}
+ 					}
++					OSSafeReleaseNULL(buf);
+ 				}
+-				OSSafeReleaseNULL(buf);
+ 			}
+ 			IOLog("SWEET FB: default surface %u (%s, stride %u, contig %d)\n", fDefault ? fDefault->id : 0,
+ 			    fDefault ? "own" : "boot-fb", rowBytes, fDefault && fDefault->contig ? 1 : 0);

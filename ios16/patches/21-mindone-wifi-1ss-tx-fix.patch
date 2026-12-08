@@ -1,0 +1,129 @@
+diff --git a/bsd/dev/viva_wifi.c b/bsd/dev/viva_wifi.c
+--- a/bsd/dev/viva_wifi.c
++++ b/bsd/dev/viva_wifi.c
+@@ -886,8 +886,11 @@
+ 	uint32_t idlems;
+ 	uint32_t batch;
+ 	uint32_t rxn;
++	uint32_t fixrate;
++	uint32_t noht;
++	uint32_t txdbg;
+ 	bool     loaded;
+-} vt = { 1, 0, 1, 100, 1, 1000, 10, 1, 128, false };
++} vt = { 1, 0, 1, 100, 1, 1000, 10, 1, 128, 0, 0, 0, false };
+ 
+ static const struct {
+ 	const char *name;
+@@ -896,6 +899,7 @@
+ 	{ "rxba", &vt.rxba, 0, 1 }, { "txba", &vt.txba, 0, 1 }, { "reorder", &vt.reorder, 0, 1 },
+ 	{ "reorderms", &vt.reorderms, 10, 2000 }, { "irq", &vt.irq, 0, 1 }, { "pollus", &vt.pollus, 100, 20000 },
+ 	{ "idlems", &vt.idlems, 1, 1000 }, { "batch", &vt.batch, 0, 1 }, { "rxn", &vt.rxn, 16, RX0_MAX },
++	{ "fixrate", &vt.fixrate, 0, 1 }, { "noht", &vt.noht, 0, 1 }, { "txdbg", &vt.txdbg, 0, 1 },
+ };
+ 
+ static void
+@@ -2465,6 +2469,7 @@
+ static int  hw_bss_info(bool connected);
+ static void hw_pm_connected(bool connected);
+ static int  hw_key(bool pairwise, uint8_t keyid, const uint8_t *key, uint32_t klen, const uint8_t *rsc);
++static void hw_tx_drain(void);
+ static void hw_wmm(void);
+ 
+ static const uint8_t rsn_psk_ccmp[] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+@@ -2677,7 +2682,7 @@
+ 		goto done;
+ 	}
+ 	static const uint8_t wmm_oui[4] = { 0x00, 0x50, 0xf2, 0x02 };
+-	sj.ht = ie_find(e->ie, e->ie_len, 45, NULL) != NULL;
++	sj.ht = !vt.noht && ie_find(e->ie, e->ie_len, 45, NULL) != NULL;
+ 	sj.wmm = ie_find(e->ie, e->ie_len, 0xdd, wmm_oui) != NULL;
+ 	for (int k = 0; k < 2; k++) {
+ 		const uint8_t *r = ie_find(e->ie, e->ie_len, k ? 50 : 1, NULL);
+@@ -2783,9 +2788,7 @@
+ 		sj.sentMsg2 |= sj.wpa.state == 1;
+ 	}
+ 	if (act & VIVA_WPA_PTK) {
+-		static int eapol_delay_chan;
+-		(void)assert_wait_deadline((event_t)&eapol_delay_chan, THREAD_UNINT, mach_absolute_time() + ms_abs(15));
+-		(void)thread_block(THREAD_CONTINUE_NULL);
++		hw_tx_drain();
+ 		int e = hw_key(true, 0, sj.wpa.ptk + 32, 16, NULL);
+ 		printf("VIVA WIFI: PTK %s\n", e == 0 ? "installed" : "NOT installed");
+ 	}
+@@ -2998,11 +3001,16 @@
+ 	t[4] = WTBL_AP;
+ 	t[5] = type >= 0x600 ? 0x90 : 0x80;
+ 	t[7] = 0x04;
++	bool useFixed = lowRate || vt.fixrate;
+ 	put16(t + 12, 0xf000 | (protect ? 0x0002 : 0));
+-	if (lowRate) {
++	if (useFixed) {
+ 		t[11] = 0x80;
+ 		put16(t + 26, rate_code());
+ 	}
++	if (vt.txdbg && sj.tx < 16) {
++		printf("VIVA WIFI: tx len=%u type=%04x prot=%u fix=%u d3=%04x busy=%x didx=%u/%u\n", len, type, protect,
++		    useFixed, (uint32_t)(t[12] | t[13] << 8), tx0.busy, rd(WF_TX_RING(0) + 12) & 0xfff, wd.txIdx[0]);
++	}
+ 	put16(t + 32, i | 0x8000);
+ 	put32(t + 40, (uint32_t)fpa);
+ 	put16(t + 44, (len & 0xfff) | (uint32_t)((fpa >> 32) & 0x7) << 12 | 0x8000);
+@@ -3021,6 +3029,23 @@
+ 	return 0;
+ }
+ 
++static void
++hw_tx_drain(void)
++{
++	static int eapol_delay_chan;
++	for (int k = 0; k < 20 && (tx0.busy != 0 || (rd(WF_TX_RING(0) + 12) & 0xfff) != wd.txIdx[0]); k++) {
++		int kind;
++		(void)rx_next(wcmd_ev, RX_BUF_LEN, 1000, &kind);
++		if (tx0.busy == 0 && (rd(WF_TX_RING(0) + 12) & 0xfff) == wd.txIdx[0]) {
++			break;
++		}
++		(void)assert_wait_deadline((event_t)&eapol_delay_chan, THREAD_UNINT, mach_absolute_time() + ms_abs(2));
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++	(void)assert_wait_deadline((event_t)&eapol_delay_chan, THREAD_UNINT, mach_absolute_time() + ms_abs(10));
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static int
+ tx_mgmt(const uint8_t *f, uint32_t len)
+ {
+@@ -3129,16 +3154,16 @@
+ 	if (sj.ht && sj.mgmtLen > 30) {
+ 		const uint8_t *h = ie_find(sj.mgmt + 30, sj.mgmtLen - 30, 45, NULL);
+ 		if (h && h[1] == 26) {
+-			put16(p + 40, (uint32_t)(h[2] | h[3] << 8));
++			uint16_t ap_htcap = (uint16_t)(h[2] | h[3] << 8);
++			uint16_t htcap = ap_htcap & 0x012cu;
++			put16(p + 40, htcap);
+ 			p[48] = h[4];
+ 			p[21] = h[5];
+-			p[22] = h[9] & 1;
+-			memcpy(p + 24, h + 5, 10);
+-			put16(p + 34, (uint32_t)(h[15] | h[16] << 8) & 0x3ff);
+-			p[36] = h[17];
++			p[22] = 0;
++			p[24] = h[5];
+ 			put16(p + 42, (uint32_t)(h[21] | h[22] << 8));
+-			memcpy(p + 44, h + 23, 4);
+-			p[49] = h[27];
++			printf("VIVA WIFI: STA HT cap 0x%04x -> 0x%04x, mcs0 0x%02x (1SS/20MHz/no-LDPC)\n", ap_htcap,
++			    htcap, h[5]);
+ 		}
+ 	}
+ 	int n = wifi_cmd(CID_UPDATE_STA_RECORD, true, p, sizeof(p), EID_ACTIVATE_STA_REC, ev, sizeof(ev), 1000, junk,
+@@ -4017,8 +4042,8 @@
+ 		break;
+ 	}
+ 	say("opt: rxba %u txba %u (next join), reorder %u reorderms %u, irq %u pollus %u idlems %u, batch %u, rxn %u (next "
+-	    "wifi fw; now %u)\n", vt.rxba, vt.txba, vt.reorder, vt.reorderms, vt.irq, vt.pollus, vt.idlems, vt.batch, vt.rxn,
+-	    wd.rxN[0]);
++	    "wifi fw; now %u), fixrate %u noht %u txdbg %u\n", vt.rxba, vt.txba, vt.reorder, vt.reorderms, vt.irq, vt.pollus,
++	    vt.idlems, vt.batch, vt.rxn, wd.rxN[0], vt.fixrate, vt.noht, vt.txdbg);
+ 	return o;
+ }
+ 

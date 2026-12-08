@@ -1,0 +1,52 @@
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 6394730..8c2fc96 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -5934,8 +5934,8 @@ retry:
+ 		assert(!m->vmp_private);
+ 
+ 		if (max_pnum && VM_PAGE_GET_PHYS_PAGE(m) > max_pnum) {
+-			/* no more low pages... */
+-			break;
++			RESET_STATE_OF_RUN();
++			continue;
+ 		}
+ 		if (!npages & ((VM_PAGE_GET_PHYS_PAGE(m) & pnum_mask) != 0)) {
+ 			/*
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4c38e73..b841bff 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -455,7 +453,7 @@ AppleCLCD::start(IOService *provider)
+ 			fFlushTicks = (uint32_t)MAX((fPanelHz + hz / 2) / hz, 1u);
+ 		}
+ 	}
+-	fDuty = 25;
++	fDuty = 65;
+ 	PE_parse_boot_argn("sweetfb_duty", &fDuty, sizeof(fDuty));
+ 	fDuty = MIN(MAX(fDuty, 1u), 100u);
+ 	fGpuWaitMax = 12;
+@@ -576,7 +574,9 @@ AppleCLCD::flushFrames(bool early, uint64_t count)
+ 		if (recs != NULL) {
+ 			if (fQueueCount != 0) {
+ 				n = fQueueCount;
+-				memcpy(recs, fQueue, n * SWEET_FB_SWAP_REC_SIZE);
++				for (uint32_t i = 0; i < n; i++) {
++					memcpy(recs + i * SWEET_FB_SWAP_REC_SIZE, fQueue[i], SWEET_FB_SWAP_REC_SIZE);
++				}
+ 				memcpy(seqs, fQueueSeq, n * sizeof(seqs[0]));
+ 			} else {
+ 				n = 1;
+@@ -728,8 +737,10 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	if (fQueueCount == SWEET_FB_QUEUE) {
+-		memmove(fQueue[0], fQueue[1], (SWEET_FB_QUEUE - 1) * SWEET_FB_SWAP_REC_SIZE);
+-		memmove(&fQueueSeq[0], &fQueueSeq[1], (SWEET_FB_QUEUE - 1) * sizeof(fQueueSeq[0]));
++		for (uint32_t i = 0; i + 1 < SWEET_FB_QUEUE; i++) {
++			memcpy(fQueue[i], fQueue[i + 1], SWEET_FB_SWAP_REC_SIZE);
++			fQueueSeq[i] = fQueueSeq[i + 1];
++		}
+ 		fQueueCount--;
+ 	}
+ 	memcpy(fQueue[fQueueCount], rec, SWEET_FB_SWAP_REC_SIZE);

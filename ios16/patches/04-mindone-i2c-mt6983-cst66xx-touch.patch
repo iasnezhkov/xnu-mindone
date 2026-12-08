@@ -1,0 +1,1426 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..3464ac3 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,13 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++static void (*gSweetDisplayPowerHook)(int on);
++
++extern "C" void
++sweet_fb_register_power_hook(void (*fn)(int on))
++{
++	gSweetDisplayPowerHook = fn;
++}
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -535,6 +542,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			void (*hook)(int) = gSweetDisplayPowerHook;
++			if (hook != NULL) {
++				hook(off ? 0 : 1);
++			}
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+diff --git a/iokit/Kernel/arm/VivaIO.cpp b/iokit/Kernel/arm/VivaIO.cpp
+index 9d54d27..738c0ed 100644
+--- a/iokit/Kernel/arm/VivaIO.cpp
++++ b/iokit/Kernel/arm/VivaIO.cpp
+@@ -3,15 +3,111 @@
+ #if defined(SWEET)
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IODeviceTreeSupport.h>
++#include <arm/caches_internal.h>
++#include <machine/machine_routines.h>
+ #include "VivaIO.h"
++#include "VivaPMIC.h"
+ 
+-#define GPIO_DIR_BASE           0x0000u
+-#define GPIO_DOUT_BASE          0x0100u
+-#define GPIO_DIN_BASE           0x0200u
+-#define GPIO_MODE_BASE          0x0300u
+-#define GPIO_REG_STRIDE         0x0010u
++extern "C" {
++vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++void viva_usb_set_i2c_xfer(int (*fn)(int, uint8_t, const uint8_t *, uint32_t, uint8_t *, uint32_t));
++}
++
++#define GPIO_DIR_BASE               0x0000u
++#define GPIO_DOUT_BASE              0x0100u
++#define GPIO_DIN_BASE               0x0200u
++#define GPIO_MODE_BASE              0x0300u
++#define GPIO_REG_STRIDE             0x0010u
++
++#define TOPCKGEN_PA                 0x10000000u
++#define CLK_CFG_UPDATE1             0x008u
++#define CLK_CFG_10                  0x0b0u
++#define CLK_CFG_10_CLR              0x0b8u
++#define CLK_I2C_GATE_BIT            (1u << 15)
++#define CLK_I2C_UPD_BIT             (1u << 10)
++
++#define INFRA_AO_PA                 0x10001000u
++#define INFRA_CG_CLR0               0x084u
++#define INFRA_CG_STA0               0x090u
++#define INFRA_I2C_PSEUDO_BIT        (1u << 11)
++#define INFRA_CG_CLR5               0x0d4u
++#define INFRA_CG_STA5               0x0d8u
++#define INFRA_AP_DMA_BIT            (1u << 31)
++
++#define IMP_CG_STA                  0xe00u
++#define IMP_CG_CLR                  0xe04u
++
++#define I2C_DATA_PORT               0x00u
++#define I2C_INTR_MASK               0x08u
++#define I2C_INTR_STAT               0x0cu
++#define I2C_CONTROL                 0x10u
++#define I2C_TRANSFER_LEN            0x14u
++#define I2C_TRANSAC_LEN             0x18u
++#define I2C_DELAY_LEN               0x1cu
++#define I2C_TIMING                  0x20u
++#define I2C_START                   0x24u
++#define I2C_EXT_CONF                0x28u
++#define I2C_LTIMING                 0x2cu
++#define I2C_HS                      0x30u
++#define I2C_IO_CONFIG               0x34u
++#define I2C_FIFO_ADDR_CLR           0x38u
++#define I2C_SDA_TIMING              0x3cu
++#define I2C_TRANSFER_LEN_AUX        0x44u
++#define I2C_CLOCK_DIV               0x48u
++#define I2C_SOFTRESET               0x50u
++#define I2C_SCL_MIS_COMP_POINT      0x90u
++#define I2C_SLAVE_ADDR1             0x94u
++#define I2C_DEBUGSTAT               0xe4u
++#define I2C_FIFO_STAT               0xf4u
++
++#define I2C_TRANSAC_COMP            (1u << 0)
++#define I2C_ACKERR                  (1u << 1)
++#define I2C_HS_NACKERR              (1u << 2)
++#define I2C_ARB_LOST                (1u << 3)
++#define I2C_RS_TRANSFER             (1u << 4)
++#define I2C_INTR_ALL                (I2C_TRANSAC_COMP | I2C_ACKERR | I2C_HS_NACKERR | I2C_ARB_LOST | I2C_RS_TRANSFER)
++
++#define I2C_CTRL_RS                 (1u << 1)
++#define I2C_CTRL_DMA_EN             (1u << 2)
++#define I2C_CTRL_CLK_EXT_EN         (1u << 3)
++#define I2C_CTRL_DIR_CHANGE         (1u << 4)
++#define I2C_CTRL_ACKERR_DET_EN      (1u << 5)
++#define I2C_CTRL_DMAACK_EN          (1u << 8)
++#define I2C_CTRL_ASYNC_MODE         (1u << 9)
++
++#define I2C_SOFT_RST                0x0001u
++#define I2C_HANDSHAKE_RST           0x0020u
++#define I2C_FIFO_CLR                0x0001u
++#define I2C_IO_OPEN_DRAIN           0x0003u
++#define I2C_TRANSAC_START           0x0001u
++#define I2C_DELAY_VAL               0x0002u
++
++#define DMA_INT_FLAG                0x00u
++#define DMA_EN                      0x08u
++#define DMA_RST                     0x0cu
++#define DMA_CON                     0x18u
++#define DMA_TX_MEM_ADDR             0x1cu
++#define DMA_RX_MEM_ADDR             0x20u
++#define DMA_TX_LEN                  0x24u
++#define DMA_RX_LEN                  0x28u
++#define DMA_TX_4G_MODE              0x54u
++#define DMA_RX_4G_MODE              0x58u
++
++#define DMA_WARM_RST                0x0001u
++#define DMA_HARD_RST                0x0002u
++#define DMA_HANDSHAKE_RST           0x0004u
++#define DMA_START_EN                0x0001u
++#define DMA_CON_TX                  0x0000u
++#define DMA_CON_RX                  0x0001u
++#define DMA_CON_ASYNC_MODE          0x0004u
++#define DMA_CON_SKIP_CONFIG         0x0010u
++#define DMA_CON_DIR_CHANGE          0x0200u
++#define DMA_BUF_SIZE                4096u
++#define DMA_RX_OFFSET               2048u
+ 
+ static VivaGPIO *gVivaGPIO;
++static VivaI2C  *gVivaI2CBuses[MT6789_I2C_MAX_BUSES];
++static bool      gI2CUsbHookInstalled;
+ 
+ OSDefineMetaClassAndStructors(VivaGPIO, IOService);
+ 
+@@ -143,4 +239,492 @@ VivaGPIO::setMode(uint32_t pin, uint32_t mode)
+ 	IOLockUnlock(fLock);
+ 	return kIOReturnSuccess;
+ }
++
++struct MT6789I2CMap {
++	uint64_t pa;
++	uint32_t bus;
++	uint64_t cg_base;
++	uint32_t cg_bit;
++	uint64_t dma_pa;
++};
++
++static const MT6789I2CMap gMT6789I2CMap[] = {
++	{ 0x11e00000ull, 0u, 0x11e02000ull, 0u, 0x10217080ull },
++	{ 0x11e01000ull, 1u, 0x11e02000ull, 1u, 0x10217100ull },
++	{ 0x11eb0000ull, 2u, 0x11eb4000ull, 0u, 0x10217180ull },
++	{ 0x11015000ull, 3u, 0x1101b000ull, 0u, 0x10217280ull },
++	{ 0x11eb1000ull, 4u, 0x11eb4000ull, 1u, 0x10217300ull },
++	{ 0x11017000ull, 5u, 0x1101b000ull, 1u, 0x10217400ull },
++	{ 0x1101a000ull, 6u, 0x1101b000ull, 2u, 0x10217480ull },
++	{ 0x11f00000ull, 7u, 0x11f01000ull, 0u, 0x10217500ull },
++	{ 0x11eb2000ull, 8u, 0x11eb4000ull, 2u, 0x10217600ull },
++	{ 0x11eb3000ull, 9u, 0x11eb4000ull, 3u, 0x10217700ull },
++};
++
++static const MT6789I2CMap *
++findMT6789I2C(uint64_t pa)
++{
++	for (unsigned int i = 0; i < sizeof(gMT6789I2CMap) / sizeof(gMT6789I2CMap[0]); i++) {
++		if (gMT6789I2CMap[i].pa == pa) {
++			return &gMT6789I2CMap[i];
++		}
++	}
++	return NULL;
++}
++
++static bool
++dtReadU32(IOService *p, const char *key, uint32_t *out)
++{
++	OSData *d = OSDynamicCast(OSData, p->getProperty(key));
++	if (d == NULL || d->getLength() < sizeof(uint32_t)) {
++		return false;
++	}
++	*out = *(const uint32_t *)d->getBytesNoCopy();
++	return true;
++}
++
++static bool
++dtReadU64(IOService *p, const char *key, uint64_t *out)
++{
++	OSData *d = OSDynamicCast(OSData, p->getProperty(key));
++	if (d == NULL) {
++		return false;
++	}
++	if (d->getLength() >= sizeof(uint64_t)) {
++		*out = *(const uint64_t *)d->getBytesNoCopy();
++		return true;
++	}
++	if (d->getLength() >= sizeof(uint32_t)) {
++		*out = *(const uint32_t *)d->getBytesNoCopy();
++		return true;
++	}
++	return false;
++}
++
++static int
++viva_i2c_usb_xfer(int bus, uint8_t addr, const uint8_t *w, uint32_t wlen, uint8_t *r, uint32_t rlen)
++{
++	VivaI2C *ctrl = VivaI2C::bus(bus);
++	if (ctrl == NULL) {
++		return -19;
++	}
++	return ctrl->xfer(addr, w, wlen, r, rlen) == kIOReturnSuccess ? 0 : -5;
++}
++
++OSDefineMetaClassAndStructors(VivaI2C, IOService);
++
++VivaI2C *
++VivaI2C::bus(int index)
++{
++	if (index < 0 || (uint32_t)index >= MT6789_I2C_MAX_BUSES) {
++		return NULL;
++	}
++	return gVivaI2CBuses[index];
++}
++
++void
++VivaI2C::ungateClocks(IOService *provider)
++{
++	vm_offset_t infra = ml_io_map(INFRA_AO_PA, 0x1000);
++	if (infra) {
++		if (*(volatile uint32_t *)(infra + INFRA_CG_STA0) & INFRA_I2C_PSEUDO_BIT) {
++			*(volatile uint32_t *)(infra + INFRA_CG_CLR0) = INFRA_I2C_PSEUDO_BIT;
++		}
++		if (*(volatile uint32_t *)(infra + INFRA_CG_STA5) & INFRA_AP_DMA_BIT) {
++			*(volatile uint32_t *)(infra + INFRA_CG_CLR5) = INFRA_AP_DMA_BIT;
++		}
++	}
++
++	vm_offset_t topck = ml_io_map(TOPCKGEN_PA, 0x1000);
++	if (topck) {
++		uint32_t cfg10 = *(volatile uint32_t *)(topck + CLK_CFG_10);
++		if (cfg10 & CLK_I2C_GATE_BIT) {
++			*(volatile uint32_t *)(topck + CLK_CFG_10_CLR) = CLK_I2C_GATE_BIT;
++			*(volatile uint32_t *)(topck + CLK_CFG_UPDATE1) = CLK_I2C_UPD_BIT;
++			cfg10 = *(volatile uint32_t *)(topck + CLK_CFG_10);
++		}
++		uint32_t sel = (cfg10 >> 8) & 0x3u;
++		if (fParentHz == 0) {
++			if (sel == 0) {
++				fParentHz = 26000000u;
++			} else if (sel == 1) {
++				fParentHz = 68250000u;
++			} else {
++				fParentHz = 124800000u;
++			}
++		}
++	}
++
++	uint64_t cg_base = 0;
++	uint32_t cg_bit = 0;
++	bool has_cg = dtReadU64(provider, "imp-cg-base", &cg_base) && dtReadU32(provider, "imp-cg-bit", &cg_bit);
++	if (!has_cg && fMap != NULL) {
++		const MT6789I2CMap *m = findMT6789I2C((uint64_t)fMap->getPhysicalAddress());
++		if (m != NULL) {
++			cg_base = m->cg_base;
++			cg_bit = m->cg_bit;
++			has_cg = true;
++		}
++	}
++	if (has_cg && cg_base != 0 && cg_bit < 32u) {
++		vm_offset_t imp = ml_io_map((vm_offset_t)cg_base, 0x1000);
++		if (imp && (*(volatile uint32_t *)(imp + IMP_CG_STA) & (1u << cg_bit))) {
++			*(volatile uint32_t *)(imp + IMP_CG_CLR) = (1u << cg_bit);
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	IODelay(10);
++}
++
++bool
++VivaI2C::calcTiming(uint32_t parent_clk, uint32_t clk_div, uint32_t target_hz)
++{
++	if (clk_div == 0 || parent_clk == 0 || target_hz == 0) {
++		return false;
++	}
++	if (target_hz > 1000000u) {
++		target_hz = 1000000u;
++	}
++	uint32_t min_low_ns, min_su_sta_ns, max_hd_dat_ns, min_su_dat_ns;
++	if (target_hz <= 100000u) {
++		min_low_ns = 4700u + 500u;
++		min_su_sta_ns = 4700u + 500u;
++		max_hd_dat_ns = 3450u - 500u;
++		min_su_dat_ns = 250u + 500u;
++	} else if (target_hz <= 400000u) {
++		min_low_ns = 1300u + 150u;
++		min_su_sta_ns = 600u + 150u;
++		max_hd_dat_ns = 900u - 150u;
++		min_su_dat_ns = 100u + 150u;
++	} else {
++		min_low_ns = 500u + 10u;
++		min_su_sta_ns = 260u + 10u;
++		max_hd_dat_ns = 400u - 10u;
++		min_su_dat_ns = 50u + 10u;
++	}
++
++	uint32_t pclk = parent_clk / clk_div;
++	for (uint32_t div = 1; div <= 256u; div++) {
++		uint32_t clk_src = pclk / div;
++		if (clk_src == 0) {
++			break;
++		}
++		uint32_t opt_div = ((clk_src >> 1) + target_hz - 1u) / target_hz;
++		uint32_t best_mul = 8u * 64u;
++		bool found = false;
++		uint32_t best_sample = 0, best_step = 0;
++
++		for (uint32_t sample = 1; sample <= 8u; sample++) {
++			uint32_t step = (opt_div + sample - 1u) / sample;
++			if (step == 0 || step > 64u) {
++				continue;
++			}
++			uint32_t mul = step * sample;
++			if (mul >= best_mul) {
++				continue;
++			}
++			uint32_t sc = sample - 1u;
++			uint32_t st = step - 1u;
++			uint32_t sample_ns = (uint32_t)((1000000000ull * (sc + 1u)) / clk_src);
++			uint32_t clk_ns = 1000000000u / clk_src;
++			if (sample_ns == 0 || clk_ns == 0) {
++				continue;
++			}
++			uint32_t su_sta = (min_su_sta_ns + clk_ns - 1u) / clk_ns;
++			if (su_sta > 0x100u) {
++				continue;
++			}
++			uint32_t low_cnt = (min_low_ns + sample_ns - 1u) / sample_ns;
++			if (!((2u * st) > low_cnt && low_cnt < 64u)) {
++				continue;
++			}
++			uint32_t high_cnt;
++			if (low_cnt > st) {
++				high_cnt = 2u * st - low_cnt;
++			} else {
++				high_cnt = st;
++				low_cnt = st;
++			}
++			uint32_t sda_max = max_hd_dat_ns / sample_ns;
++			if (sda_max > low_cnt) {
++				sda_max = 0;
++			}
++			uint32_t sda_min = (min_su_dat_ns + sample_ns - 1u) / sample_ns;
++			if (sda_min < low_cnt) {
++				sda_min = 0;
++			}
++			if (sda_min > sda_max) {
++				continue;
++			}
++			best_mul = mul;
++			best_sample = sample;
++			best_step = step;
++			fHsReg = 0;
++			fHtiming = (uint16_t)((sc << 8) | high_cnt);
++			fLtiming = (uint16_t)((sc << 6) | low_cnt);
++			fExtConf = (uint16_t)((su_sta << 8) | 1u);
++			fSdaTiming = (uint16_t)((1u << 12) | ((sda_max + sda_min) / 2u));
++			found = true;
++			if (best_mul == opt_div) {
++				break;
++			}
++		}
++		if (found && (clk_src / (2u * best_sample * best_step)) <= target_hz) {
++			fInterClkDiv = (uint16_t)(((div - 1u) << 8) | (div - 1u));
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++VivaI2C::initHW(void)
++{
++	wr16(I2C_START, 0);
++	uint16_t stat = rd16(I2C_INTR_STAT);
++	wr16(I2C_INTR_STAT, stat);
++
++	if (fDmaRegs != 0) {
++		dmaWr32(DMA_RST, DMA_WARM_RST);
++		IODelay(10);
++		dmaWr32(DMA_RST, 0);
++		IODelay(10);
++		dmaWr32(DMA_RST, DMA_HANDSHAKE_RST | DMA_HARD_RST);
++		wr16(I2C_SOFTRESET, I2C_HANDSHAKE_RST | I2C_SOFT_RST);
++		IODelay(10);
++		dmaWr32(DMA_RST, 0);
++		wr16(I2C_SOFTRESET, 0);
++	} else {
++		wr16(I2C_SOFTRESET, I2C_SOFT_RST);
++		IODelay(10);
++		wr16(I2C_SOFTRESET, 0);
++	}
++
++	wr16(I2C_IO_CONFIG, I2C_IO_OPEN_DRAIN);
++	wr16(I2C_CLOCK_DIV, fInterClkDiv);
++	wr16(I2C_SCL_MIS_COMP_POINT, 0);
++	wr16(I2C_SDA_TIMING, fSdaTiming);
++	wr16(I2C_TIMING, fHtiming);
++	wr16(I2C_HS, fHsReg);
++	wr16(I2C_LTIMING, fLtiming);
++	wr16(I2C_EXT_CONF, fExtConf);
++	wr16(I2C_CONTROL, I2C_CTRL_ACKERR_DET_EN | I2C_CTRL_CLK_EXT_EN);
++	wr16(I2C_DELAY_LEN, I2C_DELAY_VAL);
++	wr16(I2C_INTR_MASK, 0);
++}
++
++bool
++VivaI2C::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fMap = provider->mapDeviceMemoryWithIndex(0);
++	fLock = IOLockAlloc();
++	if (fMap == NULL || fLock == NULL) {
++		IOLog("VIVA I2C: map/lock failed\n");
++		return false;
++	}
++	fRegs = (vm_offset_t)fMap->getVirtualAddress();
++
++	const MT6789I2CMap *hw = findMT6789I2C((uint64_t)fMap->getPhysicalAddress());
++	fDmaMap = provider->mapDeviceMemoryWithIndex(1);
++	if (fDmaMap != NULL) {
++		fDmaRegs = (vm_offset_t)fDmaMap->getVirtualAddress();
++	} else if (hw != NULL) {
++		vm_offset_t page = ml_io_map((vm_offset_t)(hw->dma_pa & ~0xfffull), 0x1000);
++		if (page != 0) {
++			fDmaRegs = page + (vm_offset_t)(hw->dma_pa & 0xfffu);
++		}
++	}
++	if (fDmaRegs != 0) {
++		fDmaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, DMA_BUF_SIZE, 0x0000000fffffffffull);
++		if (fDmaBuf != NULL && fDmaBuf->prepare() == kIOReturnSuccess) {
++			fDmaVA = (uint8_t *)fDmaBuf->getBytesNoCopy();
++			fDmaPA = fDmaBuf->getPhysicalAddress();
++		} else {
++			OSSafeReleaseNULL(fDmaBuf);
++			fDmaRegs = 0;
++		}
++	}
++
++	fBusIndex = hw != NULL ? hw->bus : 0u;
++	fSpeedHz = 400000u;
++	fClkDiv = 1u;
++	fParentHz = 0;
++	(void)dtReadU32(provider, "bus-index", &fBusIndex);
++	(void)dtReadU32(provider, "clock-frequency", &fSpeedHz);
++	(void)dtReadU32(provider, "clock-div", &fClkDiv);
++	(void)dtReadU32(provider, "clock-src-hz", &fParentHz);
++
++	ungateClocks(provider);
++	if (fParentHz == 0) {
++		fParentHz = 124800000u;
++	}
++	if (!calcTiming(fParentHz, fClkDiv, fSpeedHz)) {
++		IOLog("VIVA I2C%u: calcTiming failed (parent %u div %u speed %u)\n",
++		    fBusIndex, fParentHz, fClkDiv, fSpeedHz);
++		return false;
++	}
++
++	IOLockLock(fLock);
++	initHW();
++	IOLockUnlock(fLock);
++
++	if (fBusIndex < MT6789_I2C_MAX_BUSES) {
++		gVivaI2CBuses[fBusIndex] = this;
++	}
++	if (!gI2CUsbHookInstalled) {
++		gI2CUsbHookInstalled = true;
++		viva_usb_set_i2c_xfer(viva_i2c_usb_xfer);
++	}
++	IOLog("VIVA I2C%u: mt6983-i2c %u Hz (parent %u Hz, fifo %u, dma %s, h=0x%04x l=0x%04x div=0x%04x)\n",
++	    fBusIndex, fSpeedHz, fParentHz, MT6983_I2C_FIFO_SIZE, hasDMA() ? "on" : "off",
++	    fHtiming, fLtiming, fInterClkDiv);
++	registerService();
++	VivaDTNub::publishChildren(this, provider);
++	return true;
++}
++
++void
++VivaI2C::free(void)
++{
++	if (fBusIndex < MT6789_I2C_MAX_BUSES && gVivaI2CBuses[fBusIndex] == this) {
++		gVivaI2CBuses[fBusIndex] = NULL;
++	}
++	if (fDmaBuf != NULL) {
++		fDmaBuf->complete();
++		OSSafeReleaseNULL(fDmaBuf);
++	}
++	OSSafeReleaseNULL(fDmaMap);
++	OSSafeReleaseNULL(fMap);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOService::free();
++}
++
++IOReturn
++VivaI2C::doTransferLocked(uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen)
++{
++	bool is_wrrd = (wlen > 0 && rlen > 0);
++	bool is_rd = (wlen == 0 && rlen > 0);
++	bool use_dma = (wlen > MT6983_I2C_FIFO_SIZE || rlen > MT6983_I2C_FIFO_SIZE);
++
++	if (use_dma) {
++		if (!hasDMA() || wlen > DMA_RX_OFFSET || rlen > (DMA_BUF_SIZE - DMA_RX_OFFSET)) {
++			return kIOReturnBadArgument;
++		}
++	}
++
++	uint16_t ctrl = I2C_CTRL_ACKERR_DET_EN | I2C_CTRL_CLK_EXT_EN;
++	if (is_wrrd) {
++		ctrl |= I2C_CTRL_DIR_CHANGE | I2C_CTRL_RS;
++	}
++	if (use_dma) {
++		ctrl |= I2C_CTRL_DMA_EN | I2C_CTRL_DMAACK_EN | I2C_CTRL_ASYNC_MODE;
++	}
++	wr16(I2C_CONTROL, ctrl);
++
++	uint16_t addr8 = (uint16_t)(((uint32_t)addr << 1) | (is_rd ? 1u : 0u));
++	wr16(I2C_SLAVE_ADDR1, addr8);
++	wr16(I2C_INTR_MASK, 0);
++	wr16(I2C_INTR_STAT, I2C_INTR_ALL);
++	wr16(I2C_FIFO_ADDR_CLR, I2C_FIFO_CLR);
++
++	if (is_wrrd) {
++		wr16(I2C_TRANSFER_LEN, (uint16_t)wlen);
++		wr16(I2C_TRANSFER_LEN_AUX, (uint16_t)rlen);
++		wr16(I2C_TRANSAC_LEN, 2u);
++	} else {
++		wr16(I2C_TRANSFER_LEN, (uint16_t)(is_rd ? rlen : wlen));
++		wr16(I2C_TRANSAC_LEN, 1u);
++	}
++
++	if (use_dma) {
++		uint64_t tx_pa = fDmaPA;
++		uint64_t rx_pa = fDmaPA + DMA_RX_OFFSET;
++		dmaWr32(DMA_INT_FLAG, 0);
++		if (is_wrrd) {
++			memcpy(fDmaVA, wbuf, wlen);
++			flush_dcache64((addr64_t)tx_pa, wlen, TRUE);
++			flush_dcache64((addr64_t)rx_pa, rlen, TRUE);
++			dmaWr32(DMA_CON, DMA_CON_SKIP_CONFIG | DMA_CON_ASYNC_MODE | DMA_CON_DIR_CHANGE);
++			dmaWr32(DMA_TX_4G_MODE, (uint32_t)(tx_pa >> 32));
++			dmaWr32(DMA_RX_4G_MODE, (uint32_t)(rx_pa >> 32));
++			dmaWr32(DMA_TX_MEM_ADDR, (uint32_t)tx_pa);
++			dmaWr32(DMA_RX_MEM_ADDR, (uint32_t)rx_pa);
++			dmaWr32(DMA_TX_LEN, wlen);
++			dmaWr32(DMA_RX_LEN, rlen);
++		} else if (is_rd) {
++			flush_dcache64((addr64_t)rx_pa, rlen, TRUE);
++			dmaWr32(DMA_CON, DMA_CON_RX | DMA_CON_SKIP_CONFIG | DMA_CON_ASYNC_MODE);
++			dmaWr32(DMA_RX_4G_MODE, (uint32_t)(rx_pa >> 32));
++			dmaWr32(DMA_RX_MEM_ADDR, (uint32_t)rx_pa);
++			dmaWr32(DMA_RX_LEN, rlen);
++		} else {
++			memcpy(fDmaVA, wbuf, wlen);
++			flush_dcache64((addr64_t)tx_pa, wlen, TRUE);
++			dmaWr32(DMA_CON, DMA_CON_TX | DMA_CON_SKIP_CONFIG | DMA_CON_ASYNC_MODE);
++			dmaWr32(DMA_TX_4G_MODE, (uint32_t)(tx_pa >> 32));
++			dmaWr32(DMA_TX_MEM_ADDR, (uint32_t)tx_pa);
++			dmaWr32(DMA_TX_LEN, wlen);
++		}
++		__builtin_arm_dsb(0xf);
++		dmaWr32(DMA_EN, DMA_START_EN);
++	} else if (wlen > 0) {
++		for (uint32_t i = 0; i < wlen; i++) {
++			wr8(I2C_DATA_PORT, wbuf[i]);
++		}
++	}
++
++	__builtin_arm_dsb(0xf);
++	wr16(I2C_START, I2C_TRANSAC_START);
++
++	uint16_t stat = 0;
++	for (uint32_t i = 0; i < 50000u; i++) {
++		stat |= rd16(I2C_INTR_STAT);
++		if (stat & I2C_TRANSAC_COMP) {
++			break;
++		}
++		IODelay(2);
++	}
++	wr16(I2C_INTR_STAT, stat);
++
++	if (!(stat & I2C_TRANSAC_COMP)) {
++		wr16(I2C_FIFO_ADDR_CLR, I2C_FIFO_CLR);
++		initHW();
++		return kIOReturnTimeout;
++	}
++	if (stat & (I2C_ACKERR | I2C_HS_NACKERR | I2C_ARB_LOST)) {
++		initHW();
++		return kIOReturnNotResponding;
++	}
++	if (rlen > 0) {
++		if (use_dma) {
++			uint64_t rx_pa = fDmaPA + DMA_RX_OFFSET;
++			flush_dcache64((addr64_t)rx_pa, rlen, TRUE);
++			memcpy(rbuf, fDmaVA + DMA_RX_OFFSET, rlen);
++		} else {
++			for (uint32_t i = 0; i < rlen; i++) {
++				rbuf[i] = rd8(I2C_DATA_PORT);
++			}
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++VivaI2C::xfer(uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen)
++{
++	if ((wlen == 0 && rlen == 0) || (wlen > 0 && wbuf == NULL) || (rlen > 0 && rbuf == NULL)) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	IOReturn ret = doTransferLocked(addr, wbuf, wlen, rbuf, rlen);
++	IOLockUnlock(fLock);
++	return ret;
++}
+ #endif
+diff --git a/iokit/Kernel/arm/VivaIO.h b/iokit/Kernel/arm/VivaIO.h
+index 896681c..e0667f1 100644
+--- a/iokit/Kernel/arm/VivaIO.h
++++ b/iokit/Kernel/arm/VivaIO.h
+@@ -4,9 +4,12 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ 
+ #define MT6789_GPIO_MAX_PINS    188u
+ #define MT6789_GPIO_BANKS       6u
++#define MT6789_I2C_MAX_BUSES    10u
++#define MT6983_I2C_FIFO_SIZE    16u
+ 
+ class VivaGPIO : public IOService {
+ 	OSDeclareDefaultStructors(VivaGPIO);
+@@ -35,4 +38,52 @@ private:
+ 	uint32_t     fModeMask[MT6789_GPIO_BANKS];
+ };
+ 
++class VivaI2C : public IOService {
++	OSDeclareDefaultStructors(VivaI2C);
++
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++
++	IOReturn xfer(uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
++	IOReturn write(uint8_t addr, const uint8_t *wbuf, uint32_t wlen) { return xfer(addr, wbuf, wlen, NULL, 0); }
++	IOReturn read(uint8_t addr, uint8_t *rbuf, uint32_t rlen) { return xfer(addr, NULL, 0, rbuf, rlen); }
++	bool     hasDMA(void) const { return fDmaRegs != 0 && fDmaBuf != NULL; }
++	uint32_t busIndex(void) const { return fBusIndex; }
++
++	static VivaI2C *bus(int index);
++
++private:
++	void     ungateClocks(IOService *provider);
++	bool     calcTiming(uint32_t parent_clk, uint32_t clk_div, uint32_t target_hz);
++	void     initHW(void);
++	IOReturn doTransferLocked(uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
++
++	inline uint8_t  rd8(uint32_t off)  { return *(volatile uint8_t *)(fRegs + off); }
++	inline void     wr8(uint32_t off, uint8_t v)  { *(volatile uint8_t *)(fRegs + off) = v; }
++	inline uint16_t rd16(uint32_t off) { return *(volatile uint16_t *)(fRegs + off); }
++	inline void     wr16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(fRegs + off) = v; }
++	inline uint32_t dmaRd32(uint32_t off) { return *(volatile uint32_t *)(fDmaRegs + off); }
++	inline void     dmaWr32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fDmaRegs + off) = v; }
++
++	IOMemoryMap              *fMap;
++	IOMemoryMap              *fDmaMap;
++	IOBufferMemoryDescriptor *fDmaBuf;
++	vm_offset_t               fRegs;
++	vm_offset_t               fDmaRegs;
++	uint8_t                  *fDmaVA;
++	uint64_t                  fDmaPA;
++	IOLock                   *fLock;
++	uint32_t                  fBusIndex;
++	uint32_t                  fSpeedHz;
++	uint32_t                  fParentHz;
++	uint32_t                  fClkDiv;
++	uint16_t                  fHtiming;
++	uint16_t                  fLtiming;
++	uint16_t                  fHsReg;
++	uint16_t                  fExtConf;
++	uint16_t                  fSdaTiming;
++	uint16_t                  fInterClkDiv;
++};
++
+ #endif
+diff --git a/iokit/Kernel/arm/hid/MindOneCST66xx.cpp b/iokit/Kernel/arm/hid/MindOneCST66xx.cpp
+new file mode 100644
+index 0000000..8d2b517
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/MindOneCST66xx.cpp
+@@ -0,0 +1,475 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include <kern/thread_call.h>
++#include "SweetHIDTouch.h"
++#include "../VivaIO.h"
++
++extern "C" void sweet_fb_register_power_hook(void (*fn)(int on));
++
++#define CST66XX_DEFAULT_ADDR    0x58u
++#define CST66XX_DEFAULT_RST     152u
++#define CST66XX_DEFAULT_VDD     153u
++#define CST66XX_DEFAULT_MAX_X   1080u
++#define CST66XX_DEFAULT_MAX_Y   1240u
++#define CST66XX_MAX_CONTACTS    5u
++
++#define CST66XX_CMD_REPORT      0xd0070000u
++#define CST66XX_CMD_TPINFO      0xd0030000u
++#define CST66XX_CMD_ACK         0xd00002abu
++#define CST66XX_CMD_LP_DISABLE  0xd0000400u
++#define CST66XX_CMD_NORMAL_0    0xd0000000u
++#define CST66XX_CMD_NORMAL_C    0xd0000c00u
++#define CST66XX_CMD_NORMAL_1    0xd0000100u
++#define CST66XX_CMD_DEEPSLEEP   0xd00022abu
++
++class MindOneCST66xx : public SweetHIDTouch {
++	OSDeclareDefaultStructors(MindOneCST66xx);
++
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++
++private:
++	static void interruptOccurred(OSObject *owner, IOInterruptEventSource *src, int count);
++	static void displayPowerCallback(int on);
++	static void powerThreadCall(thread_call_param_t p0, thread_call_param_t p1);
++
++	IOReturn writeCmd32(uint32_t cmd);
++	IOReturn readReg(uint32_t reg, uint8_t *buf, uint32_t len, bool le_subaddr);
++	IOReturn readData(uint8_t *buf, uint32_t len);
++	void     resetChip(void);
++	IOReturn setNormalMode(void);
++	void     probeInfo(void);
++	void     releaseAll(void);
++	void     handleTouch(void);
++	void     applyDisplayPower(bool on);
++
++	VivaI2C                *fI2C;
++	VivaGPIO               *fGPIO;
++	IOWorkLoop             *fWorkLoop;
++	IOInterruptEventSource *fInterrupt;
++	thread_call_t           fPowerCall;
++	uint8_t                 fAddr;
++	uint32_t                fResetGpio;
++	int32_t                 fVddGpio;
++	uint32_t                fMaxX;
++	uint32_t                fMaxY;
++	uint32_t                fMaxContacts;
++	bool                    fSwapXY;
++	bool                    fRevX;
++	bool                    fRevY;
++	bool                    fAsleep;
++	uint32_t                fActiveMask;
++	int                     fLastX[CST66XX_MAX_CONTACTS];
++	int                     fLastY[CST66XX_MAX_CONTACTS];
++};
++
++static MindOneCST66xx *gMindOneTouch;
++
++OSDefineMetaClassAndStructors(MindOneCST66xx, SweetHIDTouch);
++
++static bool
++cstDtU32(IOService *p, const char *key, uint32_t *out)
++{
++	OSData *d = OSDynamicCast(OSData, p->getProperty(key));
++	if (d == NULL || d->getLength() < sizeof(uint32_t)) {
++		return false;
++	}
++	*out = *(const uint32_t *)d->getBytesNoCopy();
++	return true;
++}
++
++static uint16_t
++cstSum16(uint16_t init, const uint8_t *buf, uint32_t len)
++{
++	uint16_t sum = init;
++	for (uint32_t i = 0; i < len; i++) {
++		sum = (uint16_t)(sum + buf[i]);
++	}
++	return sum;
++}
++
++IOWorkLoop *
++MindOneCST66xx::getWorkLoop(void) const
++{
++	return fWorkLoop;
++}
++
++IOReturn
++MindOneCST66xx::writeCmd32(uint32_t cmd)
++{
++	uint8_t buf[4] = {
++		(uint8_t)(cmd >> 24),
++		(uint8_t)(cmd >> 16),
++		(uint8_t)(cmd >> 8),
++		(uint8_t)cmd,
++	};
++	return fI2C->write(fAddr, buf, sizeof(buf));
++}
++
++IOReturn
++MindOneCST66xx::readData(uint8_t *buf, uint32_t len)
++{
++	if (len == 0) {
++		return kIOReturnSuccess;
++	}
++	if (fI2C->hasDMA() || len <= MT6983_I2C_FIFO_SIZE) {
++		return fI2C->read(fAddr, buf, len);
++	}
++	uint32_t off = 0;
++	while (off < len) {
++		uint32_t chunk = len - off;
++		if (chunk > MT6983_I2C_FIFO_SIZE) {
++			chunk = MT6983_I2C_FIFO_SIZE;
++		}
++		IOReturn ret = fI2C->read(fAddr, buf + off, chunk);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		off += chunk;
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++MindOneCST66xx::readReg(uint32_t reg, uint8_t *buf, uint32_t len, bool le_subaddr)
++{
++	if (fI2C->hasDMA() || len <= MT6983_I2C_FIFO_SIZE) {
++		IOReturn ret = writeCmd32(reg);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		return fI2C->read(fAddr, buf, len);
++	}
++	uint32_t off = 0;
++	uint32_t cur = reg;
++	while (off < len) {
++		uint32_t chunk = len - off;
++		if (chunk > MT6983_I2C_FIFO_SIZE) {
++			chunk = MT6983_I2C_FIFO_SIZE;
++		}
++		IOReturn ret = writeCmd32(cur);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		ret = fI2C->read(fAddr, buf + off, chunk);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		off += chunk;
++		if (le_subaddr) {
++			uint16_t lo = (uint16_t)(((cur >> 8) & 0xffu) | ((cur & 0xffu) << 8));
++			lo = (uint16_t)(lo + chunk);
++			cur = (cur & 0xffff0000u) | ((uint32_t)(lo & 0xffu) << 8) | ((lo >> 8) & 0xffu);
++		} else {
++			cur += chunk;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++void
++MindOneCST66xx::resetChip(void)
++{
++	if (fGPIO == NULL) {
++		return;
++	}
++	(void)fGPIO->setOutput(fResetGpio, 0);
++	IOSleep(8);
++	(void)fGPIO->setOutput(fResetGpio, 1);
++}
++
++IOReturn
++MindOneCST66xx::setNormalMode(void)
++{
++	(void)writeCmd32(CST66XX_CMD_LP_DISABLE);
++	IOSleep(1);
++	(void)writeCmd32(CST66XX_CMD_LP_DISABLE);
++	IOReturn r = writeCmd32(CST66XX_CMD_NORMAL_0);
++	r |= writeCmd32(CST66XX_CMD_NORMAL_C);
++	r |= writeCmd32(CST66XX_CMD_NORMAL_1);
++	return r;
++}
++
++void
++MindOneCST66xx::probeInfo(void)
++{
++	uint8_t buf[50];
++	bzero(buf, sizeof(buf));
++	for (int retry = 0; retry < 4; retry++) {
++		(void)setNormalMode();
++		if (readReg(CST66XX_CMD_TPINFO, buf, sizeof(buf), true) == kIOReturnSuccess &&
++		    buf[2] == 0xcau && buf[3] == 0xcau) {
++			uint16_t rx = (uint16_t)(buf[28] | (buf[29] << 8));
++			uint16_t ry = (uint16_t)(buf[30] | (buf[31] << 8));
++			uint32_t chip = ((uint32_t)buf[3] << 24) | ((uint32_t)buf[2] << 16) |
++			    ((uint32_t)buf[1] << 8) | buf[0];
++			uint32_t fw = ((uint32_t)buf[35] << 24) | ((uint32_t)buf[34] << 16) |
++			    ((uint32_t)buf[33] << 8) | buf[32];
++			uint32_t proj = ((uint32_t)buf[39] << 24) | ((uint32_t)buf[38] << 16) |
++			    ((uint32_t)buf[37] << 8) | buf[36];
++			IOLog("MINDONE CST66XX: chip 0x%08x fw 0x%08x proj 0x%08x res %ux%u tx %u rx %u\n",
++			    chip, fw, proj, rx, ry, buf[48], buf[49]);
++			return;
++		}
++		IOSleep(2);
++	}
++	IOLog("MINDONE CST66XX: tpinfo probe did not return 0xCACA signature\n");
++}
++
++void
++MindOneCST66xx::releaseAll(void)
++{
++	for (uint32_t id = 0; id < fMaxContacts; id++) {
++		if (fActiveMask & (1u << id)) {
++			touch((int)id, false, fLastX[id], fLastY[id]);
++		}
++	}
++	fActiveMask = 0;
++}
++
++void
++MindOneCST66xx::handleTouch(void)
++{
++	if (fAsleep) {
++		return;
++	}
++	uint8_t buf[64];
++	uint8_t report_typ = 0, finger_num = 0, key_num = 0;
++	bool ok = false;
++
++	for (int retry = 0; retry < 2; retry++) {
++		bzero(buf, sizeof(buf));
++		IOReturn ret = readReg(CST66XX_CMD_REPORT, buf, 9, true);
++		if (ret == kIOReturnSuccess) {
++			report_typ = buf[2];
++			finger_num = buf[3] & 0x0fu;
++			key_num = (buf[3] >> 4) & 0x0fu;
++			uint32_t total = (uint32_t)finger_num + (uint32_t)key_num;
++			if (total <= fMaxContacts && total > 0) {
++				if (total > 1) {
++					ret = readData(&buf[9], (total - 1u) * 5u);
++				}
++				if (ret == kIOReturnSuccess) {
++					uint16_t got = (uint16_t)(buf[0] | (buf[1] << 8));
++					uint16_t calc = cstSum16(0x55u, &buf[4], total * 5u);
++					if (got == calc) {
++						ok = true;
++					}
++				}
++			}
++		}
++		(void)writeCmd32(CST66XX_CMD_ACK);
++		if (ok) {
++			break;
++		}
++	}
++	if (!ok || report_typ != 0xffu) {
++		return;
++	}
++	if (finger_num == 0) {
++		releaseAll();
++		return;
++	}
++
++	uint32_t seen = 0;
++	uint32_t down_cnt = 0;
++	for (uint32_t i = 0; i < finger_num; i++) {
++		uint32_t idx = ((uint32_t)key_num + i) * 5u;
++		uint32_t id = buf[idx + 8] & 0x0fu;
++		uint32_t ev = (buf[idx + 8] >> 4) & 0x0fu;
++		int x = (int)(buf[idx + 4] | ((uint16_t)(buf[idx + 7] & 0x0fu) << 8));
++		int y = (int)(buf[idx + 5] | ((uint16_t)(buf[idx + 7] & 0xf0u) << 4));
++		if (fSwapXY) {
++			int tmp = x;
++			x = y;
++			y = tmp;
++		}
++		if (id >= fMaxContacts || x < 0 || y < 0 || (uint32_t)x > fMaxX || (uint32_t)y > fMaxY) {
++			continue;
++		}
++		if (fRevX) {
++			x = (int)fMaxX - x;
++		}
++		if (fRevY) {
++			y = (int)fMaxY - y;
++		}
++		fLastX[id] = x;
++		fLastY[id] = y;
++		if (ev != 0) {
++			seen |= (1u << id);
++			down_cnt++;
++			touch((int)id, true, x, y);
++		} else {
++			touch((int)id, false, x, y);
++		}
++	}
++	if (down_cnt == 0) {
++		releaseAll();
++		return;
++	}
++	uint32_t stale = fActiveMask & ~seen;
++	for (uint32_t id = 0; id < fMaxContacts; id++) {
++		if (stale & (1u << id)) {
++			touch((int)id, false, fLastX[id], fLastY[id]);
++		}
++	}
++	fActiveMask = seen;
++}
++
++void
++MindOneCST66xx::interruptOccurred(OSObject *owner, IOInterruptEventSource *src __unused, int count __unused)
++{
++	MindOneCST66xx *self = OSDynamicCast(MindOneCST66xx, owner);
++	if (self != NULL) {
++		self->handleTouch();
++	}
++}
++
++void
++MindOneCST66xx::applyDisplayPower(bool on)
++{
++	fWorkLoop->runActionBlock(^IOReturn {
++		if (!on && !fAsleep) {
++			fAsleep = true;
++			if (fInterrupt != NULL) {
++				fInterrupt->disable();
++			}
++			releaseAll();
++			(void)writeCmd32(CST66XX_CMD_LP_DISABLE);
++			IOSleep(1);
++			(void)writeCmd32(CST66XX_CMD_LP_DISABLE);
++			(void)writeCmd32(CST66XX_CMD_DEEPSLEEP);
++			IOLog("MINDONE CST66XX: sleep\n");
++		} else if (on && fAsleep) {
++			resetChip();
++			IOSleep(50);
++			(void)setNormalMode();
++			fAsleep = false;
++			if (fInterrupt != NULL) {
++				fInterrupt->enable();
++			}
++			IOLog("MINDONE CST66XX: wake\n");
++		}
++		return kIOReturnSuccess;
++	});
++}
++
++void
++MindOneCST66xx::powerThreadCall(thread_call_param_t p0, thread_call_param_t p1)
++{
++	MindOneCST66xx *self = (MindOneCST66xx *)p0;
++	if (self != NULL) {
++		self->applyDisplayPower(p1 != NULL);
++	}
++}
++
++void
++MindOneCST66xx::displayPowerCallback(int on)
++{
++	MindOneCST66xx *self = gMindOneTouch;
++	if (self != NULL && self->fPowerCall != NULL) {
++		thread_call_enter1(self->fPowerCall, (thread_call_param_t)(uintptr_t)(on ? 1 : 0));
++	}
++}
++
++bool
++MindOneCST66xx::start(IOService *provider)
++{
++	fI2C = OSDynamicCast(VivaI2C, provider->getProvider());
++	fGPIO = VivaGPIO::shared();
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fI2C == NULL || fWorkLoop == NULL) {
++		IOLog("MINDONE CST66XX: missing i2c/workloop\n");
++		return false;
++	}
++
++	uint32_t v = CST66XX_DEFAULT_ADDR;
++	if (!cstDtU32(provider, "i2c-address", &v)) {
++		(void)cstDtU32(provider, "reg", &v);
++	}
++	fAddr = (uint8_t)(v & 0x7fu);
++
++	fResetGpio = CST66XX_DEFAULT_RST;
++	(void)cstDtU32(provider, "reset-gpio", &fResetGpio);
++
++	uint32_t vdd = CST66XX_DEFAULT_VDD;
++	fVddGpio = cstDtU32(provider, "vdd-gpio", &vdd) ? (int32_t)vdd : (int32_t)CST66XX_DEFAULT_VDD;
++
++	fMaxX = CST66XX_DEFAULT_MAX_X;
++	fMaxY = CST66XX_DEFAULT_MAX_Y;
++	fMaxContacts = CST66XX_MAX_CONTACTS;
++	(void)cstDtU32(provider, "max-x", &fMaxX);
++	(void)cstDtU32(provider, "max-y", &fMaxY);
++	(void)cstDtU32(provider, "max-touch-number", &fMaxContacts);
++	if (fMaxContacts == 0 || fMaxContacts > CST66XX_MAX_CONTACTS) {
++		fMaxContacts = CST66XX_MAX_CONTACTS;
++	}
++
++	uint32_t fl = 0;
++	fSwapXY = cstDtU32(provider, "pos-swap", &fl) && fl != 0;
++	fl = 0;
++	fRevX = cstDtU32(provider, "posx-reverse", &fl) && fl != 0;
++	fl = 0;
++	fRevY = cstDtU32(provider, "posy-reverse", &fl) && fl != 0;
++
++	if (fGPIO != NULL) {
++		(void)fGPIO->setOutput(fResetGpio, 0);
++		if (fVddGpio >= 0) {
++			(void)fGPIO->setOutput((uint32_t)fVddGpio, 1);
++			IOSleep(10);
++		}
++		IOSleep(5);
++		(void)fGPIO->setOutput(fResetGpio, 1);
++		IOSleep(50);
++	}
++
++	probeInfo();
++
++	if (!SweetHIDTouch::start(provider)) {
++		return false;
++	}
++
++	fInterrupt = IOInterruptEventSource::interruptEventSource(this,
++	    &MindOneCST66xx::interruptOccurred, provider, 0);
++	if (fInterrupt == NULL || fWorkLoop->addEventSource(fInterrupt) != kIOReturnSuccess) {
++		IOLog("MINDONE CST66XX: no interrupt\n");
++		return false;
++	}
++	fPowerCall = thread_call_allocate(&MindOneCST66xx::powerThreadCall, this);
++	gMindOneTouch = this;
++	sweet_fb_register_power_hook(&MindOneCST66xx::displayPowerCallback);
++	fInterrupt->enable();
++	IOLog("MINDONE CST66XX: ready at i2c%u 0x%02x (%ux%u max %u rst %u vdd %d)\n",
++	    fI2C->busIndex(), fAddr, fMaxX, fMaxY, fMaxContacts, fResetGpio, fVddGpio);
++	return true;
++}
++
++void
++MindOneCST66xx::free(void)
++{
++	if (gMindOneTouch == this) {
++		sweet_fb_register_power_hook(NULL);
++		gMindOneTouch = NULL;
++	}
++	if (fInterrupt != NULL) {
++		fInterrupt->disable();
++		if (fWorkLoop != NULL) {
++			fWorkLoop->removeEventSource(fInterrupt);
++		}
++	}
++	if (fPowerCall != NULL) {
++		thread_call_cancel_wait(fPowerCall);
++		thread_call_free(fPowerCall);
++		fPowerCall = NULL;
++	}
++	OSSafeReleaseNULL(fInterrupt);
++	OSSafeReleaseNULL(fWorkLoop);
++	SweetHIDTouch::free();
++}
++#endif
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..f06505c 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -28,6 +28,8 @@
+ #include "IOHIDKeys.h"
+ #include "IOHIDPrivateKeys.h"
+ #include "IOHIDUsageTables.h"
++#include "SweetHIDTouch.h"
++#include <pexpert/device_tree.h>
+ 
+ extern "C" uint64_t mach_absolute_time(void);
+ 
+@@ -342,37 +344,6 @@ private:
+ };
+ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+ 
+-/*
+- * Touch screen: digitizer collection events with finger children,
+- * coordinates normalized to 0..1 like IOHIDEventDriver produces for
+- * absolute digitizers.
+- */
+-#define SWEET_TOUCH_FINGERS 10
+-/*
+- * Contacts that start this close to a panel edge (pixels, ~3 mm) carry
+- * kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's touch
+- * firmware reports them. UIKit derives UITouch's edge type from that bit
+- * (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
+- * app-switcher gesture.
+- */
+-#define SWEET_TOUCH_EDGE_PX 48
+-class SweetHIDTouch : public IOHIDEventService {
+-	OSDeclareDefaultStructors(SweetHIDTouch);
+-public:
+-	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+-	void touch(int finger, bool down, int x, int y);
+-protected:
+-	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+-	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+-	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
+-private:
+-	IOLock *fLock;
+-	int fLogicalW, fLogicalH, fOffX, fOffY;
+-	bool fDown[SWEET_TOUCH_FINGERS];
+-	bool fEdge[SWEET_TOUCH_FINGERS];
+-	IOFixed fX[SWEET_TOUCH_FINGERS];
+-	IOFixed fY[SWEET_TOUCH_FINGERS];
+-};
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
+ static SweetHIDButtons *gSweetButtons;
+@@ -428,23 +399,58 @@ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+ bool
+ SweetHIDTouch::start(IOService *provider)
+ {
++	uint32_t backend = 1;
++	PE_parse_boot_argn("sweettouch", &backend, sizeof(backend));
++	if (getMetaClass() == SweetHIDTouch::metaClass) {
++		DTEntry dt_i2c;
++		if (backend == 0 || SecureDTLookupEntry(NULL, "/arm-io/i2c0", &dt_i2c) == kSuccess) {
++			return false;
++		}
++	}
+ 	fLock = IOLockAlloc();
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
++	fPanelW = 0;
++	fPanelH = 0;
++	OSData *mx = OSDynamicCast(OSData, provider->getProperty("max-x"));
++	OSData *my = OSDynamicCast(OSData, provider->getProperty("max-y"));
++	if (mx && mx->getLength() >= sizeof(uint32_t) && my && my->getLength() >= sizeof(uint32_t)) {
++		fPanelW = (int)*(const uint32_t *)mx->getBytesNoCopy();
++		fPanelH = (int)*(const uint32_t *)my->getBytesNoCopy();
++	}
++	if (fPanelW <= 0 || fPanelH <= 0) {
++		PE_Video video;
++		PE_current_console(&video);
++		if (video.v_width > 0 && video.v_height > 0) {
++			fPanelW = (int)video.v_width;
++			fPanelH = (int)video.v_height;
++		} else {
++			fPanelW = 1080;
++			fPanelH = 2400;
++		}
++	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? 2400 : 2436;
+-	fOffX = (fLogicalW - 1080) / 2;
+-	fOffY = (fLogicalH - 2400) / 2;
+-	/* The digitizer covers the main display (backboardd maps it 1:1). */
++	if (fPanelW == 1080 && fPanelH == 1240) {
++		fLogicalW = 1080;
++		fLogicalH = 1240;
++		fOffX = 0;
++		fOffY = 0;
++		setProperty("SurfaceWidth", (unsigned long long)(66 << 16), 32);
++		setProperty("SurfaceHeight", (unsigned long long)(76 << 16), 32);
++	} else {
++		fLogicalW = native ? fPanelW : 1125;
++		fLogicalH = native ? fPanelH : 2436;
++		fOffX = (fLogicalW - fPanelW) / 2;
++		fOffY = (fLogicalH - fPanelH) / 2;
++		setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);
++		setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
++	}
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+-	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+-	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+ 	gSweetTouch = this;
+ 	registerService();
+-	IOLog("SWEET HID: touch registered\n");
++	IOLog("SWEET HID: touch registered (%dx%d -> %dx%d)\n", fPanelW, fPanelH, fLogicalW, fLogicalH);
+ 	return true;
+ }
+ 
+@@ -455,15 +461,16 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	IOHIDEvent *collection;
+ 	bool any = false;
+ 
+-	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
++	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS || fPanelW <= 0 || fPanelH <= 0) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	int maxX = fPanelW - 1;
++	int maxY = fPanelH - 1;
++	x = x < 0 ? 0 : (x > maxX ? maxX : x);
++	y = y < 0 ? 0 : (y > maxY ? maxY : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+ 	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+ 	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+@@ -472,8 +479,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > maxX - SWEET_TOUCH_EDGE_PX ||
++		    y < SWEET_TOUCH_EDGE_PX || y > maxY - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+@@ -552,6 +559,14 @@ sweet_hid_key(int key, int down)
+ 	}
+ }
+ 
++extern "C" void
++sweet_hid_consumer_key(UInt32 usage, int down)
++{
++	if (gSweetButtons && usage != 0) {
++		gSweetButtons->key(usage, down != 0);
++	}
++}
++
+ extern "C" void
+ sweet_hid_touch(int finger, int down, int x, int y)
+ {
+diff --git a/iokit/Kernel/arm/hid/SweetHIDTouch.h b/iokit/Kernel/arm/hid/SweetHIDTouch.h
+new file mode 100644
+index 0000000..04df20f
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/SweetHIDTouch.h
+@@ -0,0 +1,28 @@
++#ifndef _IOKIT_ARM_HID_SWEETHIDTOUCH_H
++#define _IOKIT_ARM_HID_SWEETHIDTOUCH_H
++
++#include "IOHIDEventService.h"
++#include "IOHIDUsageTables.h"
++
++#define SWEET_TOUCH_FINGERS 10
++#define SWEET_TOUCH_EDGE_PX 48
++
++class SweetHIDTouch : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDTouch);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void touch(int finger, bool down, int x, int y);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
++	IOLock *fLock;
++	int fPanelW, fPanelH;
++	int fLogicalW, fLogicalH, fOffX, fOffY;
++	bool fDown[SWEET_TOUCH_FINGERS];
++	bool fEdge[SWEET_TOUCH_FINGERS];
++	IOFixed fX[SWEET_TOUCH_FINGERS];
++	IOFixed fY[SWEET_TOUCH_FINGERS];
++};
++
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2fce832..4cc353e 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -74,6 +74,16 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'mediatek,mt6366-pmic';"
+     "   },"
+     "   {"
++    "     'IOClass'         = VivaI2C;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = ('mediatek,mt6789-i2c', 'mediatek,mt6983-i2c');"
++    "   },"
++    "   {"
++    "     'IOClass'         = MindOneCST66xx;"
++    "     'IOProviderClass' = VivaDTNub;"
++    "     'IONameMatch'     = 'hyn,66xx';"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleKeyStore;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleKeyStore;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index d215901..c90330c 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -22,6 +22,7 @@ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/MindOneCST66xx.cpp                          optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp

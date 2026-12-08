@@ -1,0 +1,1517 @@
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index 7629fdd..f3d3f27 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -27,6 +27,7 @@ extern void thread_deallocate(thread_t);
+ extern int viva_kern_rename(const char *from, const char *to);
+ extern int viva_kern_mkdir(const char *path, int mode);
+ extern void viva_gpu_link(const char *args, char *out, size_t outLen);
++extern void viva_disp_link(const char *args, char *out, size_t outLen);
+ extern void sweet_ps(const char *arg, char *out, size_t len);
+ extern void sweet_kill(const char *arg, char *out, size_t len);
+ extern int sweet_console_muted;
+@@ -1093,6 +1094,14 @@ vl_command(void)
+ 		gpu_reply[0] = 0;
+ 		viva_gpu_link(rest, gpu_reply, sizeof(gpu_reply));
+ 		vl_reply("%s", gpu_reply);
++	} else if (IS("disp")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		static char disp_reply[4000];
++		disp_reply[0] = 0;
++		viva_disp_link(rest, disp_reply, sizeof(disp_reply));
++		vl_reply("%s", disp_reply);
+ 	} else if (IS("console")) {
+ 		while (*rest == ' ') {
+ 			rest++;
+@@ -1104,7 +1113,7 @@ vl_command(void)
+ 		}
+ 		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | gpu [ARGS] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 51b9d23..6aea5ae 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,10 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" void (*sweet_fb_panic_hook)(void);
++extern "C" void viva_disp_link(const char *args, char *out, size_t outLen);
++extern "C" void sweet_fb_gpu_done(void);
++volatile uint32_t sweet_fb_gpu_waits = 0;
+ static void (*gSweetDisplayPowerHook)(int on);
+ 
+ extern "C" void
+@@ -55,6 +59,8 @@ sweet_fb_register_power_hook(void (*fn)(int on))
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/system.h>
++#include <libkern/OSAtomic.h>
++#include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+@@ -74,6 +80,7 @@ enum {
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+ #define SWEET_FB_LAYERS                 4
++#define SWEET_FB_QUEUE                  4
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+@@ -122,38 +129,114 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	uint64_t            fVsyncCount;
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	static void earlyFired(OSObject *owner, IOTimerEventSource *sender);
++	void flushFrames(bool early, uint64_t count);
+ 
+ public:
++	void earlyKick(void);
+ 	uint64_t      fPhys;
++	uint64_t      fVramSize;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+-	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
++	uint32_t      fLogicalW, fLogicalH;
+ 	uint32_t      fDotPitch;
++	uint32_t      fPanelHz, fTargetHz;
+ 	SweetSurface *fDefault;
+ 	IOBufferMemoryDescriptor *fDefaultBuf;
+-	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+-	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
++	int32_t       fOffX, fOffY;
++	uintptr_t     fPixels;
+ 	IOMemoryMap  *fMap;
+-	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+-	IOLock       *fLock;            /* swaps and client list */
++	SweetSurface *fSurface;
++	IOLock       *fLock;
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+-	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];
+ 	bool          fDirty;
+-	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+-	bool          fPowerOff;      /* RequestPowerChange(0) */
+-	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	uint8_t       fQueue[SWEET_FB_QUEUE][SWEET_FB_SWAP_REC_SIZE];
++	uint64_t      fQueueSeq[SWEET_FB_QUEUE];
++	uint32_t      fQueueCount;
++	uint64_t      fSeq;
++	uint32_t      fFlushTicks;
++	uint32_t      fDuty;
++	uint64_t      fNextCopy;
++	uint64_t      fCopies, fCopyNs;
++	bool          fPowerOff;
++	uint32_t      fFadeStep;
++	bool          fRetry;
++	uint32_t      fGpuTicks;
++	uint32_t      fGpuWaitMax;
++	uint64_t      fGpuWaits, fGpuRecopies, fGpuForced;
++	IOTimerEventSource *fEarlyTimer;
++	bool          fEarly;
++	volatile UInt32 fEarlyPending;
++	uint64_t      fEarlyRuns, fEarlyShown;
++
++	IOLock       *fScanLock;
++	IOMemoryMap  *fDispMap[4];
++	vm_offset_t   fDisp[4];
++	int           fScanOvl;
++	uint32_t      fScanAddrReg, fScanPitchReg, fScanPitchMsbReg;
++	uint32_t      fLkAddr, fLkPitch, fLkPitchMsb;
++	char          fScanLayer[16];
++	bool          fScanOn;
++	uint64_t      fScanFrames, fScanFallbacks;
++	const char   *fScanWhy;
++
++	struct Target {
++		uint32_t      addr, pitch, pitchMsb;
++		int           buf;
++		SweetSurface *surface;
++	};
++	Target        fShown, fNext;
++	bool          fNextValid;
++	uintptr_t     fBufKVA[2];
++	uint64_t      fBufPA[2];
++	IOMemoryMap  *fBuf1Map;
++	bool          fFlipAllowed;
++	bool          fFlipTried, fFlipReady;
++	const char   *fFlipWhy;
++	int           fVblankOvl;
++	bool          fVblankInten;
++	uint64_t      fPeriod, fLastVblank, fLead, fSlack;
++	uint32_t      fTickFrames;
++	uint32_t      fMisses;
++	bool          fResync;
++	uint64_t      fFlips, fFlipMissed, fFlipUnsure, fFlipEarly, fInPlace, fPolls, fPollAbs;
++
++	bool dispMap(void);
++	bool findLKLayer(char **out, char *end);
++	bool layerReads(uint64_t lo, uint64_t hi);
++	bool scanout(const uint8_t *rec);
++	bool layersIdle(const uint8_t *rec, uint64_t *jobs);
++	void scanoutStop(void);
++	void clearLKBuffers(void);
++	void dispCommand(const char *args, char *out, size_t len);
++	Target bufTarget(int buf);
++	void layerWrite(const Target &t);
++	void layerApply(const Target &t);
++	void show(const Target &t);
++	void dropNext(void);
++	bool flipSetup(char **out, char *end);
++	bool vblankCalibrate(char **out, char *end);
++	uint64_t vblankPoll(uint64_t budget, const Target *t, bool *applied);
++	void vblankSeen(uint64_t at);
++	void vblankTick(void);
++	void rearm(IOTimerEventSource *timer);
++	void updateRate(uint32_t hz);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	SweetSurface *defaultSurface(void);
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	void present(const uint8_t *rec);
++	bool present(const uint8_t *rec, bool force, uint64_t jobs);
++	int presentQueued(const uint8_t *recs, uint32_t n, bool early);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++static AppleCLCD *gSweetFB;
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -226,25 +309,32 @@ AppleCLCD::defaultSurface(void)
+ 		if (own && fLogicalW == fWidth && fLogicalH == fHeight) {
+ 			uint32_t rowBytes = ((fLogicalW * 4u) + 63u) & ~63u;
+ 			uint32_t allocSize = (uint32_t)round_page((uint64_t)rowBytes * fLogicalH);
++			IOOptionBits opts = kIODirectionInOut | kIOMemoryKernelUserShared |
++			    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache;
+ 			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+-			    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+-			    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+-			    allocSize, 0);
++			    kernel_task, opts, allocSize, 0x00000000ffffc000ull);
++			if (buf == NULL) {
++				buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, allocSize, 0);
++			}
+ 			if (buf != NULL) {
+ 				IOByteCount seg = 0;
+ 				addr64_t phys = buf->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+ 				if (phys != 0 && seg >= allocSize) {
+-					bzero(buf->getBytesNoCopy(), allocSize);
++					volatile uint64_t *p = (volatile uint64_t *)buf->getBytesNoCopy();
++					for (size_t i = 0; i < allocSize / 8; i++) {
++						p[i] = 0;
++					}
+ 					fDefault = sweet_surface_create_physical(phys, fLogicalW, fLogicalH, rowBytes, SWEET_FB_FORMAT_BGRA);
+ 					if (fDefault != NULL) {
++						fDefault->contig = phys + allocSize <= (1ull << 32);
+ 						fDefaultBuf = buf;
+ 						buf = NULL;
+ 					}
+ 				}
+ 				OSSafeReleaseNULL(buf);
+ 			}
+-			IOLog("SWEET FB: default surface %u (%s, stride %u)\n", fDefault ? fDefault->id : 0,
+-			    fDefault ? "own" : "boot-fb", rowBytes);
++			IOLog("SWEET FB: default surface %u (%s, stride %u, contig %d)\n", fDefault ? fDefault->id : 0,
++			    fDefault ? "own" : "boot-fb", rowBytes, fDefault && fDefault->contig ? 1 : 0);
+ 		}
+ 		if (fDefault == NULL) {
+ 			fDefault = fSurface;
+@@ -256,6 +346,37 @@ AppleCLCD::defaultSurface(void)
+ 	return s;
+ }
+ 
++static uint64_t
++sweet_fb_dt_vram_size(uint64_t minSize)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath("/sweet-fbcon", gIODTPlane);
++	uint64_t size = 0;
++	if (e != NULL) {
++		OSData *d = OSDynamicCast(OSData, e->getProperty("reg"));
++		if (d != NULL && d->getLength() >= 2 * sizeof(uint64_t)) {
++			const uint64_t *reg = (const uint64_t *)d->getBytesNoCopy();
++			size = reg[1];
++		}
++		e->release();
++	}
++	if (size < minSize) {
++		size = MAX(3ull * 0x52e000ull, 3ull * minSize);
++	}
++	return size;
++}
++
++void
++AppleCLCD::updateRate(uint32_t hz)
++{
++	uint32_t panel = fPanelHz ? fPanelHz : 60u;
++	fTargetHz = hz;
++	if (hz == 0 || hz >= panel) {
++		fTickFrames = 1;
++	} else {
++		fTickFrames = (uint32_t)MAX((panel + hz / 2) / hz, 1u);
++	}
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -273,7 +394,16 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
++	fVramSize = sweet_fb_dt_vram_size((uint64_t)fRowBytes * fHeight);
+ 	bool isMindOne = (fWidth == SWEET_FB_MINDONE_W && fHeight == SWEET_FB_MINDONE_H);
++	fPanelHz = isMindOne ? 90u : 60u;
++	OSData *rc = OSDynamicCast(OSData, provider->getProperty("refresh-centihz"));
++	if (rc != NULL && rc->getLength() >= sizeof(uint32_t)) {
++		uint32_t chz = *(const uint32_t *)rc->getBytesNoCopy();
++		if (chz >= 2000 && chz <= 24000) {
++			fPanelHz = (chz + 50u) / 100u;
++		}
++	}
+ 	int native = isMindOne ? 1 : 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+@@ -289,13 +419,14 @@ AppleCLCD::start(IOService *provider)
+ 		sweet_fb_native_dt(fLogicalW, fLogicalH);
+ 	}
+ 	fLock = IOLockAlloc();
++	fScanLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++	if (fLock == NULL || fScanLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+-		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
++		OSSafeReleaseNULL(fSurface);
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
+@@ -304,17 +435,56 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	uint32_t hz = 10;
+-	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+-	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	int early = 1;
++	PE_parse_boot_argn("sweetfb_early", &early, sizeof(early));
++	fEarlyTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::earlyFired);
++	if (fEarlyTimer != NULL && fWorkLoop->addEventSource(fEarlyTimer) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fEarlyTimer);
++	}
++	fEarly = early != 0 && fEarlyTimer != NULL;
++	fTargetHz = 0;
++	fTickFrames = 1;
++	fFlushTicks = 0;
++	uint32_t hz = 0;
++	if (PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz))) {
++		updateRate(hz);
++		if (hz > 0 && hz < fPanelHz) {
++			fFlushTicks = (uint32_t)MAX((fPanelHz + hz / 2) / hz, 1u);
++		}
++	}
++	fDuty = 25;
++	PE_parse_boot_argn("sweetfb_duty", &fDuty, sizeof(fDuty));
++	fDuty = MIN(MAX(fDuty, 1u), 100u);
++	fGpuWaitMax = 12;
++	PE_parse_boot_argn("sweetfb_gpuwait", &fGpuWaitMax, sizeof(fGpuWaitMax));
++	fScanOvl = -1;
++	fShown.buf = 0;
++	fBufKVA[0] = fPixels;
++	fBufPA[0] = fPhys;
++	fVblankOvl = -1;
++	int flip = 1;
++	PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
++	fFlipAllowed = flip != 0;
++	uint32_t us = 1000;
++	PE_parse_boot_argn("sweetfb_lead", &us, sizeof(us));
++	nanoseconds_to_absolutetime((uint64_t)MIN(MAX(us, 200u), 4000u) * 1000, &fLead);
++	nanoseconds_to_absolutetime(20 * 1000, &fSlack);
++	uint32_t scan = 0;
++	if (PE_parse_boot_argn("vivascanout", &scan, sizeof(scan)) && scan != 0) {
++		sweet_surface_scanout_w = fLogicalW;
++		sweet_surface_scanout_h = fLogicalH;
++		fScanOn = true;
++	}
++	gSweetFB = this;
++	fVsync->setTimeoutUS(fPanelHz ? 1000000u / fPanelHz : SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+-	IOLog("SWEET FB: AppleCLCD %ux%u stride %u (align %u) ppi %u at 0x%llx, default surface %u, presented as %ux%u\n",
+-	    fWidth, fHeight, fRowBytes, SWEET_FB_MINDONE_STRIDE, fDotPitch, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	IOLog("SWEET FB: AppleCLCD %ux%u stride %u ppi %u at 0x%llx (vram 0x%llx) %uHz, default surface %u, presented as %ux%u, scanout %d\n",
++	    fWidth, fHeight, fRowBytes, fDotPitch, fPhys, fVramSize, fPanelHz, fSurface->id, fLogicalW, fLogicalH,
++	    fScanOn ? 1 : 0);
+ 	return true;
+ }
+ 
+@@ -322,6 +492,7 @@ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
++	fb->vblankTick();
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	uint64_t values[6] = {
+@@ -337,38 +508,148 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	if (fb->fPowerOff) {
+-		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+ 			fb->fFadeStep = step + 1;
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
++			IOLockLock(fb->fScanLock);
++			fb->dropNext();
++			if (fb->fShown.buf < 0) {
++				fb->layerApply(fb->bufTarget(0));
++			}
++			uintptr_t px = fb->fBufKVA[fb->fShown.buf];
++			IOLockUnlock(fb->fScanLock);
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				volatile uint32_t *row = (volatile uint32_t *)(px + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->rearm(sender);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+-	uint8_t *rec = NULL;
++	IOLockUnlock(fb->fLock);
++	fb->flushFrames(false, count);
++	fb->rearm(sender);
++}
++
++void
++AppleCLCD::earlyKick(void)
++{
++	if (fEarly && fDirty && OSCompareAndSwap(0, 1, &fEarlyPending)) {
++		fEarlyTimer->setTimeoutUS(1);
++	}
++}
++
++void
++AppleCLCD::earlyFired(OSObject *owner, IOTimerEventSource *sender __unused)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++	fb->fEarlyPending = 0;
++	fb->fEarlyRuns++;
++	fb->flushFrames(true, 0);
++}
++
++void
++AppleCLCD::flushFrames(bool early, uint64_t count)
++{
++	uint64_t now = mach_absolute_time();
++	IOLockLock(fLock);
++	bool flush;
++	if (early) {
++		flush = fDirty && !fPowerOff && fFlushTicks == 0 && (fScanOn || now >= fNextCopy);
++	} else {
++		bool due = fFlushTicks ? (count % fFlushTicks) == 0 : now >= fNextCopy;
++		flush = fDirty && (fScanOn || fRetry || due);
++	}
++	uint8_t *recs = NULL;
++	uint64_t seqs[SWEET_FB_QUEUE];
++	uint32_t n = 0;
+ 	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+-		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			fb->fDirty = false;
++		recs = (uint8_t *)IOMallocData(SWEET_FB_QUEUE * SWEET_FB_SWAP_REC_SIZE);
++		if (recs != NULL) {
++			if (fQueueCount != 0) {
++				n = fQueueCount;
++				memcpy(recs, fQueue, n * SWEET_FB_SWAP_REC_SIZE);
++				memcpy(seqs, fQueueSeq, n * sizeof(seqs[0]));
++			} else {
++				n = 1;
++				memcpy(recs, fPending, SWEET_FB_SWAP_REC_SIZE);
++				seqs[0] = 0;
++			}
++			fDirty = false;
+ 		}
+ 	}
+-	IOLockUnlock(fb->fLock);
+-	if (rec != NULL) {
+-		fb->present(rec);
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++	IOLockUnlock(fLock);
++	if (n != 0) {
++		int shown = presentQueued(recs, n, early);
++		IOLockLock(fLock);
++		if (shown >= 0 && seqs[shown] != 0) {
++			uint32_t keep = 0;
++			for (uint32_t i = 0; i < fQueueCount; i++) {
++				if (fQueueSeq[i] > seqs[shown]) {
++					if (keep != i) {
++						memmove(fQueue[keep], fQueue[i], SWEET_FB_SWAP_REC_SIZE);
++						fQueueSeq[keep] = fQueueSeq[i];
++					}
++					keep++;
++				}
++			}
++			fQueueCount = keep;
++		}
++		if (shown >= 0) {
++			fRetry = false;
++			fEarlyShown += early;
++		} else if (!early) {
++			fRetry = true;
++		}
++		if (shown < 0 || fQueueCount != 0) {
++			fDirty = true;
++		}
++		IOLockUnlock(fLock);
++	}
++	if (recs != NULL) {
++		IOFreeData(recs, SWEET_FB_QUEUE * SWEET_FB_SWAP_REC_SIZE);
++	}
++}
++
++extern "C" void
++sweet_fb_gpu_done(void)
++{
++	if (gSweetFB != NULL) {
++		gSweetFB->earlyKick();
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++}
++
++void
++AppleCLCD::rearm(IOTimerEventSource *timer)
++{
++	IOLockLock(fScanLock);
++	bool flipReady = fFlipReady;
++	uint32_t panelHz = fPanelHz;
++	uint32_t tickFrames = MAX(fTickFrames, 1u);
++	uint64_t period = fPeriod;
++	uint64_t lastVblank = fLastVblank;
++	uint64_t lead = fLead;
++	IOLockUnlock(fScanLock);
++
++	uint64_t step = period * tickFrames;
++	if (!flipReady || step == 0) {
++		uint32_t us = panelHz ? 1000000u / panelHz : SWEET_FB_VSYNC_US;
++		timer->setTimeoutUS(us * tickFrames);
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	uint64_t next = lastVblank + step;
++	uint64_t min = 0;
++	nanoseconds_to_absolutetime(300 * 1000, &min);
++	if (next < now + lead + min) {
++		next += ((now + lead + min - next) / step + 1) * step;
++	}
++	timer->wakeAtTime(next - lead);
+ }
+ 
+ void
+@@ -452,9 +733,16 @@ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	if (fQueueCount == SWEET_FB_QUEUE) {
++		memmove(fQueue[0], fQueue[1], (SWEET_FB_QUEUE - 1) * SWEET_FB_SWAP_REC_SIZE);
++		memmove(&fQueueSeq[0], &fQueueSeq[1], (SWEET_FB_QUEUE - 1) * sizeof(fQueueSeq[0]));
++		fQueueCount--;
++	}
++	memcpy(fQueue[fQueueCount], rec, SWEET_FB_SWAP_REC_SIZE);
++	fQueueSeq[fQueueCount++] = ++fSeq;
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+-	/* the format of every layer CoreAnimation sets (SwapSetLayer), logged when it changes */
++	earlyKick();
+ 	uint32_t mask = get32(rec, 0x104);
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+@@ -463,7 +751,6 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		}
+ 		SweetSurface *s = sweet_surface_copy(id);
+ 		if (s != NULL && s->pixelFormat != sweet_fb_layer_format[layer]) {
+-			/* every format change of a layer (SwapSetLayer), whatever the swap count */
+ 			char was[5], now[5];
+ 			sweet_fb_fourcc(sweet_fb_layer_format[layer], was);
+ 			sweet_fb_fourcc(s->pixelFormat, now);
+@@ -481,22 +768,97 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
+-void
+-AppleCLCD::present(const uint8_t *rec)
++bool
++AppleCLCD::layersIdle(const uint8_t *rec, uint64_t *jobs)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	bool idle = true;
++	*jobs = 0;
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		if (s == NULL || s == fSurface) {
++			OSSafeReleaseNULL(s);
++			continue;
++		}
++		uint64_t n = 0;
++		if (!viva_gpu_surface_idle(s, &n)) {
++			idle = false;
++		}
++		*jobs += n;
++		s->release();
++	}
++	return idle;
++}
++
++int
++AppleCLCD::presentQueued(const uint8_t *recs, uint32_t n, bool early)
++{
++	uint64_t jobs = 0;
++	int pick = -1;
++	for (int i = (int)n - 1; i >= 0; i--) {
++		if (layersIdle(recs + (size_t)i * SWEET_FB_SWAP_REC_SIZE, &jobs)) {
++			pick = i;
++			break;
++		}
++	}
++	bool force = false;
++	if (pick < 0) {
++		if (early) {
++			return -1;
++		}
++		if (fGpuWaitMax != 0 && fGpuTicks < fGpuWaitMax) {
++			fGpuTicks++;
++			fGpuWaits++;
++			sweet_fb_gpu_waits++;
++			return -1;
++		}
++		pick = (int)n - 1;
++		force = true;
++		if (fGpuWaitMax != 0 && ++fGpuForced <= 8) {
++			IOLog("SWEET FB: frame shown after waiting %u vsyncs for the GPU\n", fGpuTicks);
++		}
++	}
++	return present(recs + (size_t)pick * SWEET_FB_SWAP_REC_SIZE, force, jobs) ? pick : -1;
++}
+ 
++bool
++AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
++{
++	uint32_t mask = get32(rec, 0x104);
++	uint64_t jobsAfter = 0;
+ 
++	IOLockLock(fScanLock);
++	if (fFlipAllowed && !fFlipTried) {
++		fFlipTried = true;
++		flipSetup(NULL, NULL);
++	}
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;
+ 		fConsolePaused = true;
+ 		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+-			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+-			 * writes the read-only-late cons_ops_index and panics. */
+ 			sweet_console_muted = 1;
++			clearLKBuffers();
+ 		}
+ 	}
++	if (fScanOn && scanout(rec)) {
++		IOLockUnlock(fScanLock);
++		fGpuTicks = 0;
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time();
+ 
++	struct Blit {
++		SweetSurface *s;
++		uintptr_t     src;
++		int32_t       sx, sy, dx, dy, w, h;
++		uint32_t      bpe;
++	} blit[SWEET_FB_LAYERS];
++	uint32_t nblit = 0;
++	bool full = false, usesDefault = false;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -517,11 +879,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+ 		if (s == NULL || s == fSurface) {
++			usesDefault |= s != NULL;
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+-		viva_gpu_surface_wait(s, 50);
+-		sweet_surface_before_cpu_access(s);
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+@@ -534,7 +895,6 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
+-		/* Logical (presented) display coordinates -> panel coordinates. */
+ 		dx -= fOffX;
+ 		dy -= fOffY;
+ 		if (dx < 0) {
+@@ -568,21 +928,750 @@ AppleCLCD::present(const uint8_t *rec)
+ 		uint32_t fmt = s->pixelFormat;
+ 		bool convert = fmt == SWEET_FB_FORMAT_W30R || fmt == SWEET_FB_FORMAT_L10R ||
+ 		    ((fmt == SWEET_FB_FORMAT_W40A || fmt == SWEET_FB_FORMAT_W40M) && bpe == 8);
+-		if (src != 0 && convert) {
+-			for (int32_t y = 0; y < h; y++) {
+-				sweet_fb_convert_row((uint32_t *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const uint8_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * bpe),
+-				    w, fmt);
++		if (src != 0 && !convert && bpe != 4) {
++			src = 0;
++		}
++		if (src != 0 && dx == 0 && dy == 0 && w == (int32_t)fWidth && h == (int32_t)fHeight) {
++			full = true;
++		}
++		blit[nblit++] = { s, src, sx, sy, dx, dy, w, h, bpe };
++	}
++
++	int shownBuf = fShown.buf;
++	int buf;
++	if (!sweet_console_muted || usesDefault) {
++		buf = 0;
++	} else if (fFlipReady && full) {
++		buf = shownBuf == 0 ? 1 : 0;
++	} else {
++		buf = shownBuf >= 0 ? shownBuf : 0;
++	}
++	uintptr_t dst = fBufKVA[buf];
++	for (uint32_t i = 0; i < nblit; i++) {
++		Blit *bl = &blit[i];
++		SweetSurface *s = bl->s;
++		if (bl->src != 0) {
++			if (force) {
++				viva_gpu_surface_wait(s, 50);
+ 			}
+-		} else if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
++			sweet_surface_before_cpu_access(s);
++			uint32_t fmt = s->pixelFormat;
++			bool convert = fmt == SWEET_FB_FORMAT_W30R || fmt == SWEET_FB_FORMAT_L10R ||
++			    ((fmt == SWEET_FB_FORMAT_W40A || fmt == SWEET_FB_FORMAT_W40M) && bl->bpe == 8);
++			for (int32_t y = 0; y < bl->h; y++) {
++				uint32_t *to = (uint32_t *)(dst + (uint64_t)(bl->dy + y) * fRowBytes + (uint64_t)bl->dx * 4);
++				const uint8_t *from = (const uint8_t *)(bl->src + s->offset +
++				    (uint64_t)(bl->sy + y) * s->bytesPerRow + (uint64_t)bl->sx * bl->bpe);
++				if (convert) {
++					sweet_fb_convert_row(to, from, bl->w, fmt);
++				} else {
++					memcpy(to, from, (size_t)bl->w * 4);
++				}
+ 			}
+ 		}
+ 		s->release();
+ 	}
++	uint64_t t1 = mach_absolute_time(), ns;
++	fNextCopy = t1 + (t1 - t0) * (100 - fDuty) / fDuty;
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	fCopies++;
++	fCopyNs += ns;
++	if (!force && (!layersIdle(rec, &jobsAfter) || jobsAfter != jobs)) {
++		IOLockUnlock(fScanLock);
++		fGpuTicks++;
++		fGpuRecopies++;
++		return false;
++	}
++	if (buf == shownBuf) {
++		dropNext();
++		fInPlace++;
++	} else {
++		show(bufTarget(buf));
++	}
++	IOLockUnlock(fScanLock);
++	fGpuTicks = 0;
++	return true;
++}
++
++#define DISP_OVL0_PA            0x14005000ull
++#define DISP_OVL0_2L_PA         0x14006000ull
++#define SMI_LARB0_PA            0x14003000ull
++#define SMI_LARB1_PA            0x14004000ull
++#define OVL_INTEN               0x004
++#define OVL_INTSTA              0x008
++#define OVL_INT_FME_CPL         (1u << 1)
++#define OVL_EN                  0x00c
++#define OVL_ROI_SIZE            0x020
++#define OVL_SRC_CON             0x02c
++#define OVL_L_CON(n)            (0x030 + 0x20 * (n))
++#define OVL_L_SRC_SIZE(n)       (0x038 + 0x20 * (n))
++#define OVL_L_OFFSET(n)         (0x03c + 0x20 * (n))
++#define OVL_L_PITCH_MSB(n)      (0x040 + 0x20 * (n))
++#define OVL_L_PITCH(n)          (0x044 + 0x20 * (n))
++#define OVL_ADDCON_DBG          0x244
++#define OVL_DATAPATH_EXT_CON    0x324
++#define OVL_EL_CON(k)           (0x330 + 0x20 * (k))
++#define OVL_EL_SRC_SIZE(k)      (0x338 + 0x20 * (k))
++#define OVL_EL_PITCH_MSB(k)     (0x340 + 0x20 * (k))
++#define OVL_EL_PITCH(k)         (0x344 + 0x20 * (k))
++#define OVL_L_ADDR(n)           (0xf40 + 0x20 * (n))
++#define OVL_EL_ADDR(k)          (0xfb0 + 4 * (k))
++#define LARB_NON_SEC_CON(p)     (0x380 + 4 * (p))
++
++static inline uint32_t
++disp_rd(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint32_t *)(b + o);
++}
++
++static inline void
++disp_wr(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	*(volatile uint32_t *)(b + o) = v;
++}
++
++static void
++disp_say(char **p, char *end, const char *fmt, ...) __printflike(3, 4);
++
++static void
++disp_say(char **p, char *end, const char *fmt, ...)
++{
++	if (p == NULL || *p >= end - 1) {
++		return;
++	}
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(*p, (size_t)(end - *p), fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		*p += MIN((size_t)n, (size_t)(end - *p - 1));
++	}
++}
++
++static void
++sweet_fb_zero_surface(uintptr_t kva, uint32_t width, uint32_t height, uint32_t rowBytes)
++{
++	if (kva == 0 || width == 0 || height == 0 || rowBytes < width * 4) {
++		return;
++	}
++	uint32_t qwords = (width * 4u) / 8u;
++	for (uint32_t y = 0; y < height; y++) {
++		volatile uint64_t *row = (volatile uint64_t *)(kva + (uint64_t)y * rowBytes);
++		for (uint32_t x = 0; x < qwords; x++) {
++			row[x] = 0;
++		}
++	}
++}
++
++static void
++sweet_fb_panic_show(void)
++{
++	AppleCLCD *fb = gSweetFB;
++	if (fb != NULL && fb->fScanOvl >= 0) {
++		vm_offset_t base = fb->fDisp[fb->fScanOvl];
++		disp_wr(base, fb->fScanPitchMsbReg, (fb->fLkPitchMsb & ~0xfu) | ((fb->fRowBytes >> 16) & 0xfu));
++		disp_wr(base, fb->fScanPitchReg, (fb->fLkPitch & ~0xffffu) | (fb->fRowBytes & 0xffffu));
++		disp_wr(base, fb->fScanAddrReg, (uint32_t)fb->fBufPA[0]);
++	}
++}
++
++void
++AppleCLCD::clearLKBuffers(void)
++{
++	for (int b = 0; b < 2; b++) {
++		if (fBufKVA[b] == 0 || (b == 1 && fBufPA[1] == fBufPA[0])) {
++			continue;
++		}
++		sweet_fb_zero_surface(fBufKVA[b], fWidth, fHeight, fRowBytes);
++	}
++	if (fScanOvl >= 0 && fLkAddr >= fPhys && fLkAddr < fPhys + fVramSize &&
++	    fLkAddr != fBufPA[0] && fLkAddr != fBufPA[1]) {
++		uint32_t lkPitch = fLkPitch & 0xffffu;
++		if (lkPitch >= fWidth * 4u && (uint64_t)fLkAddr + (uint64_t)lkPitch * fHeight <= fPhys + fVramSize) {
++			uint64_t sz = round_page((uint64_t)lkPitch * fHeight);
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fLkAddr, sz, kIODirectionInOut);
++			IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++			OSSafeReleaseNULL(md);
++			if (map != NULL) {
++				sweet_fb_zero_surface((uintptr_t)map->getVirtualAddress(), fWidth, fHeight, lkPitch);
++				map->release();
++			}
++		}
++	}
++}
++
++bool
++AppleCLCD::dispMap(void)
++{
++	static const uint64_t pa[4] = { DISP_OVL0_PA, DISP_OVL0_2L_PA, SMI_LARB0_PA, SMI_LARB1_PA };
++	for (int i = 0; i < 4; i++) {
++		if (fDispMap[i] != NULL) {
++			continue;
++		}
++		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa[i], 0x1000, kIODirectionInOut);
++		fDispMap[i] = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
++		OSSafeReleaseNULL(md);
++		if (fDispMap[i] == NULL) {
++			return false;
++		}
++		fDisp[i] = (vm_offset_t)fDispMap[i]->getVirtualAddress();
++	}
++	return true;
++}
++
++bool
++AppleCLCD::findLKLayer(char **out, char *end)
++{
++	uint64_t lo = fPhys, hi = fPhys + fVramSize;
++	if (!dispMap()) {
++		disp_say(out, end, "display registers not mappable\n");
++		return false;
++	}
++	for (int o = 0; o < 2; o++) {
++		vm_offset_t b = fDisp[o];
++		if (!(disp_rd(b, OVL_EN) & 1)) {
++			continue;
++		}
++		for (int n = 0; n < (o ? 2 : 4); n++) {
++			uint32_t addr = disp_rd(b, OVL_L_ADDR(n));
++			if ((disp_rd(b, OVL_SRC_CON) & (1u << n)) && addr >= lo && addr < hi) {
++				fScanOvl = o;
++				fScanAddrReg = OVL_L_ADDR(n);
++				fScanPitchReg = OVL_L_PITCH(n);
++				fScanPitchMsbReg = OVL_L_PITCH_MSB(n);
++				snprintf(fScanLayer, sizeof(fScanLayer), "%s L%d", o ? "OVL0_2L" : "OVL0", n);
++			}
++		}
++		for (int k = 0; o == 0 && k < 3; k++) {
++			uint32_t addr = disp_rd(b, OVL_EL_ADDR(k));
++			if ((disp_rd(b, OVL_DATAPATH_EXT_CON) & (1u << k)) && addr >= lo && addr < hi) {
++				fScanOvl = o;
++				fScanAddrReg = OVL_EL_ADDR(k);
++				fScanPitchReg = OVL_EL_PITCH(k);
++				fScanPitchMsbReg = OVL_EL_PITCH_MSB(k);
++				snprintf(fScanLayer, sizeof(fScanLayer), "OVL0 EL%d", k);
++			}
++		}
++	}
++	if (fScanOvl < 0) {
++		disp_say(out, end, "no enabled OVL layer reads the panel memory 0x%llx..0x%llx\n", lo, hi);
++		return false;
++	}
++	vm_offset_t b = fDisp[fScanOvl];
++	fLkAddr = disp_rd(b, fScanAddrReg);
++	fLkPitch = disp_rd(b, fScanPitchReg);
++	fLkPitchMsb = disp_rd(b, fScanPitchMsbReg);
++	sweet_fb_panic_hook = sweet_fb_panic_show;
++	vm_offset_t larb = fDisp[fScanOvl ? 3 : 2];
++	uint32_t p0 = disp_rd(larb, LARB_NON_SEC_CON(fScanOvl ? 0 : 1));
++	uint32_t p1 = disp_rd(larb, LARB_NON_SEC_CON(fScanOvl ? 1 : 2));
++	disp_say(out, end, "LK layer %s: addr 0x%08x pitch 0x%08x (msb 0x%x), larb ports 0x%08x 0x%08x%s\n", fScanLayer,
++	    fLkAddr, fLkPitch, fLkPitchMsb, p0, p1, ((p0 | p1) & 1) ? " (bit 0 set: may go through the M4U!)" : "");
++	return true;
++}
++
++bool
++AppleCLCD::scanout(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104), layers = 0, id = 0, idx = 0;
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		if ((mask & (1u << l)) && get32(rec, 0x54 + 4 * l) != 0) {
++			layers++;
++			id = get32(rec, 0x54 + 4 * l);
++			idx = l;
++		}
++	}
++	const uint8_t *a = rec + 0x64 + 16 * idx, *b = rec + 0xc4 + 16 * idx;
++	SweetSurface *s = layers == 1 ? sweet_surface_copy(id) : NULL;
++	const char *why = NULL;
++	uint64_t pa = 0;
++	if (layers != 1) {
++		why = "not exactly one layer";
++	} else if (s == NULL || !s->contig) {
++		why = "surface not contiguous";
++	} else if (s->width != fLogicalW || s->height != fLogicalH || s->bytesPerElement != 4 ||
++	    s->pixelFormat != SWEET_FB_FORMAT_BGRA || s->bytesPerRow > 0xfffff) {
++		why = "not a full-screen BGRA surface";
++	} else if (get32(a, 0) != 0 || get32(a, 4) != 0 || get32(b, 0) != 0 || get32(b, 4) != 0 ||
++	    (get32(b, 8) != 0 && get32(b, 8) != fLogicalW) || (get32(b, 12) != 0 && get32(b, 12) != fLogicalH)) {
++		why = "layer not at the origin, full size";
++	} else {
++		IOByteCount len = 0;
++		pa = s->memory->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len < s->allocSize || pa + s->allocSize > (1ull << 32)) {
++			why = "memory not one range below 4 GiB";
++		}
++	}
++	if (why == NULL && fScanOvl < 0 && !findLKLayer(NULL, NULL)) {
++		why = "LK's layer not found";
++	}
++	if (why != NULL) {
++		if (fScanWhy != why) {
++			IOLog("SWEET FB: scanout: copying (%s)\n", why);
++			fScanWhy = why;
++		}
++		OSSafeReleaseNULL(s);
++		if (!fFlipReady) {
++			scanoutStop();
++		}
++		fScanFallbacks++;
++		return false;
++	}
++	viva_gpu_surface_wait(s, 50);
++	sweet_surface_before_device_read(s);
++	Target t;
++	t.addr = (uint32_t)(pa + s->offset + (uint64_t)fOffY * s->bytesPerRow + (uint64_t)fOffX * 4);
++	t.pitchMsb = (fLkPitchMsb & ~0xfu) | ((s->bytesPerRow >> 16) & 0xfu);
++	t.pitch = (fLkPitch & ~0xffffu) | (s->bytesPerRow & 0xffffu);
++	t.buf = -1;
++	t.surface = s;
++	if (fShown.buf >= 0 || fScanWhy != NULL) {
++		IOLog("SWEET FB: scanout: %s reads surface %u at 0x%08x (pitch %u)%s\n", fScanLayer, s->id, t.addr,
++		    s->bytesPerRow, fFlipReady ? " from the next frame end" : "");
++		fScanWhy = NULL;
++	}
++	show(t);
++	fScanFrames++;
++	return true;
++}
++
++void
++AppleCLCD::scanoutStop(void)
++{
++	dropNext();
++	if (fShown.buf < 0 || (fScanOvl >= 0 && (fLkAddr != fBufPA[0] || (fLkPitch & 0xffffu) != fRowBytes))) {
++		layerApply(bufTarget(0));
++	}
++}
++
++AppleCLCD::Target
++AppleCLCD::bufTarget(int buf)
++{
++	Target t;
++	t.addr = (uint32_t)fBufPA[buf];
++	t.pitch = (fLkPitch & ~0xffffu) | (fRowBytes & 0xffffu);
++	t.pitchMsb = (fLkPitchMsb & ~0xfu) | ((fRowBytes >> 16) & 0xfu);
++	t.buf = buf;
++	t.surface = NULL;
++	return t;
++}
++
++void
++AppleCLCD::layerWrite(const Target &t)
++{
++	if (fScanOvl < 0) {
++		return;
++	}
++	vm_offset_t base = fDisp[fScanOvl];
++	disp_wr(base, fScanPitchMsbReg, t.pitchMsb);
++	disp_wr(base, fScanPitchReg, t.pitch);
++	disp_wr(base, fScanAddrReg, t.addr);
++}
++
++void
++AppleCLCD::layerApply(const Target &t)
++{
++	layerWrite(t);
++	SweetSurface *old = fShown.surface;
++	fShown = t;
++	OSSafeReleaseNULL(old);
++}
++
++void
++AppleCLCD::show(const Target &t)
++{
++	if (!fFlipReady) {
++		layerApply(t);
++		return;
++	}
++	dropNext();
++	fNext = t;
++	fNextValid = true;
++}
++
++void
++AppleCLCD::dropNext(void)
++{
++	if (fNextValid) {
++		OSSafeReleaseNULL(fNext.surface);
++		fNextValid = false;
++	}
++}
++
++bool
++AppleCLCD::layerReads(uint64_t lo, uint64_t hi)
++{
++	for (int o = 0; o < 2; o++) {
++		vm_offset_t b = fDisp[o];
++		if (!(disp_rd(b, OVL_EN) & 1)) {
++			continue;
++		}
++		for (int n = 0; n < (o ? 2 : 4); n++) {
++			uint32_t addr = disp_rd(b, OVL_L_ADDR(n));
++			if ((disp_rd(b, OVL_SRC_CON) & (1u << n)) && addr >= lo && addr < hi &&
++			    !(o == fScanOvl && OVL_L_ADDR(n) == fScanAddrReg)) {
++				return true;
++			}
++		}
++		for (int k = 0; o == 0 && k < 3; k++) {
++			uint32_t addr = disp_rd(b, OVL_EL_ADDR(k));
++			if ((disp_rd(b, OVL_DATAPATH_EXT_CON) & (1u << k)) && addr >= lo && addr < hi &&
++			    !(o == fScanOvl && OVL_EL_ADDR(k) == fScanAddrReg)) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++bool
++AppleCLCD::flipSetup(char **out, char *end)
++{
++	fFlipReady = false;
++	dropNext();
++	uint64_t size = round_page((uint64_t)fRowBytes * fHeight);
++	uint64_t pa1 = fPhys + size;
++	const char *why = NULL;
++	if (fScanOvl < 0 && !findLKLayer(out, end)) {
++		why = "LK's layer not found";
++	} else if (fLkAddr < fPhys || fLkAddr >= fPhys + fVramSize) {
++		why = "LK's layer outside boot VRAM";
++	} else if (pa1 + size > fPhys + fVramSize || pa1 + size > (1ull << 32)) {
++		why = "LK's next buffer outside VRAM or above 4 GiB";
++	} else if (layerReads(pa1, pa1 + size)) {
++		why = "another OVL layer reads LK's next buffer";
++	} else {
++		if (fBuf1Map == NULL) {
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa1, size, kIODirectionInOut);
++			fBuf1Map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++			OSSafeReleaseNULL(md);
++		}
++		if (fBuf1Map == NULL) {
++			why = "LK's next buffer not mappable";
++		} else {
++			fBufKVA[1] = (uintptr_t)fBuf1Map->getVirtualAddress();
++			fBufPA[1] = pa1;
++			if (!vblankCalibrate(out, end)) {
++				why = "no frame-end status from the OVL";
++			}
++		}
++	}
++	if (fScanOvl >= 0 && (fLkAddr != fPhys || (fLkPitch & 0xffffu) != fRowBytes)) {
++		layerApply(bufTarget(0));
++		IOLog("SWEET FB: aligned %s from 0x%08x/%u to 0x%08llx/%u\n",
++		    fScanLayer, fLkAddr, fLkPitch & 0xffffu, fBufPA[0], fRowBytes);
++	}
++	fFlipWhy = why;
++	if (why != NULL) {
++		IOLog("SWEET FB: double buffer off (%s): copies go to the buffer on screen\n", why);
++		disp_say(out, end, "double buffer off: %s\n", why);
++		return false;
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(fPeriod, &ns);
++	IOLog("SWEET FB: double buffer: 0x%llx / 0x%llx, frame end from %s INTSTA%s, panel frame %llu us (%u Hz), vsync every %u frame(s)\n",
++	    fBufPA[0], fBufPA[1], fVblankOvl ? "OVL0_2L" : "OVL0", fVblankInten ? " (INTEN set)" : "",
++	    ns / 1000, fPanelHz, fTickFrames);
++	disp_say(out, end, "double buffer on: 0x%llx / 0x%llx, frame %llu us (%u Hz)\n",
++	    fBufPA[0], fBufPA[1], ns / 1000, fPanelHz);
++	fMisses = 0;
++	fResync = false;
++	fFlipReady = true;
++	return true;
++}
++
++bool
++AppleCLCD::vblankCalibrate(char **out, char *end)
++{
++	uint64_t limit, lo, hi;
++	nanoseconds_to_absolutetime(40 * 1000 * 1000, &limit);
++	nanoseconds_to_absolutetime(4 * 1000 * 1000, &lo);
++	nanoseconds_to_absolutetime(40 * 1000 * 1000, &hi);
++	for (int k = 0; k < 2; k++) {
++		int o = k == 0 ? fScanOvl : 1 - fScanOvl;
++		vm_offset_t b = fDisp[o];
++		if (!(disp_rd(b, OVL_EN) & 1)) {
++			continue;
++		}
++		for (int inten = 0; inten < 2; inten++) {
++			uint32_t was = disp_rd(b, OVL_INTEN);
++			if (inten) {
++				if (was & OVL_INT_FME_CPL) {
++					break;
++				}
++				disp_wr(b, OVL_INTEN, was | OVL_INT_FME_CPL);
++			}
++			fVblankOvl = o;
++			uint64_t t[3] = { 0, 0, 0 };
++			bool applied;
++			for (int i = 0; i < 3; i++) {
++				t[i] = vblankPoll(limit, NULL, &applied);
++				if (t[i] == 0) {
++					break;
++				}
++			}
++			uint64_t p1 = t[1] - t[0], p2 = t[2] - t[1];
++			if (t[2] != 0 && p1 >= lo && p1 <= hi && (p1 > p2 ? p1 - p2 : p2 - p1) <= p1 / 10) {
++				fVblankInten = inten != 0;
++				fPeriod = (t[2] - t[0]) / 2;
++				fLastVblank = t[2];
++				uint64_t pns = 0;
++				absolutetime_to_nanoseconds(fPeriod, &pns);
++				uint64_t pus = pns / 1000;
++				if (pus > 0) {
++					fPanelHz = (uint32_t)((1000000ull + pus / 2) / pus);
++				}
++				updateRate(fTargetHz);
++				return true;
++			}
++			disp_say(out, end, "%s INTSTA (INTEN %s): frame ends at +0 / +%llu / +%llu ticks: not usable\n",
++			    o ? "OVL0_2L" : "OVL0", inten ? "set" : "as LK left it", t[1] ? p1 : 0, t[2] ? p2 : 0);
++			if (inten) {
++				disp_wr(b, OVL_INTEN, was);
++			}
++		}
++	}
++	fVblankOvl = -1;
++	return false;
++}
++
++uint64_t
++AppleCLCD::vblankPoll(uint64_t budget, const Target *t, bool *applied)
++{
++	vm_offset_t b = fDisp[fVblankOvl];
++	*applied = false;
++	disp_wr(b, OVL_INTSTA, disp_rd(b, OVL_INTSTA) & ~OVL_INT_FME_CPL);
++	uint64_t t0 = mach_absolute_time(), prev = t0, now = t0, edge = 0;
++	while (now - t0 < budget) {
++		boolean_t was = ml_set_interrupts_enabled(FALSE);
++		uint32_t s = disp_rd(b, OVL_INTSTA);
++		now = mach_absolute_time();
++		if (s & OVL_INT_FME_CPL) {
++			if (t != NULL && now - prev <= fSlack) {
++				layerWrite(*t);
++				*applied = true;
++			}
++			ml_set_interrupts_enabled(was);
++			disp_wr(b, OVL_INTSTA, disp_rd(b, OVL_INTSTA) & ~OVL_INT_FME_CPL);
++			edge = now;
++			break;
++		}
++		ml_set_interrupts_enabled(was);
++		prev = now;
++	}
++	fPolls++;
++	fPollAbs += now - t0;
++	return edge;
++}
++
++void
++AppleCLCD::vblankSeen(uint64_t at)
++{
++	if (fLastVblank != 0 && at > fLastVblank) {
++		uint64_t n = (at - fLastVblank + fPeriod / 2) / fPeriod;
++		if (n >= 1 && n <= 600) {
++			fPeriod = (fPeriod * 7 + (at - fLastVblank) / n) / 8;
++		}
++	}
++	fLastVblank = at;
++}
++
++void
++AppleCLCD::vblankTick(void)
++{
++	IOLockLock(fScanLock);
++	if (!fFlipReady || !fNextValid) {
++		IOLockUnlock(fScanLock);
++		return;
++	}
++	uint64_t now = mach_absolute_time(), margin;
++	nanoseconds_to_absolutetime(500 * 1000, &margin);
++	uint64_t next = fLastVblank + fPeriod;
++	if (next < now) {
++		next += ((now - next) / fPeriod + 1) * fPeriod;
++	}
++	uint64_t budget;
++	if (fResync) {
++		budget = fPeriod + fPeriod / 4;
++	} else if (next - now <= fLead + margin) {
++		budget = next - now + margin;
++	} else {
++		fFlipEarly++;
++		IOLockUnlock(fScanLock);
++		return;
++	}
++	bool applied = false;
++	uint64_t at = vblankPoll(budget, &fNext, &applied);
++	if (at != 0) {
++		vblankSeen(at);
++		fResync = false;
++		fMisses = 0;
++	}
++	if (applied) {
++		SweetSurface *old = fShown.surface;
++		fShown = fNext;
++		OSSafeReleaseNULL(old);
++		fNextValid = false;
++		fFlips++;
++	} else if (at != 0) {
++		fFlipUnsure++;
++	} else {
++		fFlipMissed++;
++		fResync = true;
++		if (++fMisses >= 8) {
++			fFlipReady = false;
++			fFlipWhy = "frame ends stopped";
++			IOLog("SWEET FB: double buffer off: no frame end in 8 tries\n");
++			layerApply(fNext);
++			fNextValid = false;
++		}
++	}
++	IOLockUnlock(fScanLock);
++}
++
++void
++AppleCLCD::dispCommand(const char *args, char *out, size_t len)
++{
++	char *p = out, *end = out + len;
++	out[0] = 0;
++	while (*args == ' ') {
++		args++;
++	}
++	bool setDirty = false;
++	int setScanOn = -1;
++	bool clearFlushTicks = false;
++	IOLockLock(fScanLock);
++	if (strncmp(args, "regs", 4) == 0) {
++		if (!dispMap()) {
++			disp_say(&p, end, "display registers not mappable\n");
++		} else {
++			for (int o = 0; o < 2; o++) {
++				vm_offset_t b = fDisp[o];
++				disp_say(&p, end, "%s: en 0x%08x roi 0x%08x src_con 0x%08x ext 0x%08x inten 0x%08x intsta 0x%08x addcon_dbg 0x%08x\n",
++				    o ? "OVL0_2L" : "OVL0", disp_rd(b, OVL_EN), disp_rd(b, OVL_ROI_SIZE),
++				    disp_rd(b, OVL_SRC_CON), disp_rd(b, OVL_DATAPATH_EXT_CON), disp_rd(b, OVL_INTEN),
++				    disp_rd(b, OVL_INTSTA), disp_rd(b, OVL_ADDCON_DBG));
++				for (int n = 0; n < (o ? 2 : 4); n++) {
++					disp_say(&p, end, "  L%d con 0x%08x size 0x%08x off 0x%08x pitch 0x%08x/0x%x addr 0x%08x\n", n,
++					    disp_rd(b, OVL_L_CON(n)), disp_rd(b, OVL_L_SRC_SIZE(n)), disp_rd(b, OVL_L_OFFSET(n)),
++					    disp_rd(b, OVL_L_PITCH(n)), disp_rd(b, OVL_L_PITCH_MSB(n)), disp_rd(b, OVL_L_ADDR(n)));
++				}
++				for (int k = 0; o == 0 && k < 3; k++) {
++					disp_say(&p, end, "  EL%d con 0x%08x size 0x%08x pitch 0x%08x addr 0x%08x\n", k,
++					    disp_rd(b, OVL_EL_CON(k)), disp_rd(b, OVL_EL_SRC_SIZE(k)), disp_rd(b, OVL_EL_PITCH(k)),
++					    disp_rd(b, OVL_EL_ADDR(k)));
++				}
++			}
++			disp_say(&p, end, "larb0 ports 0-3: 0x%08x 0x%08x 0x%08x 0x%08x | larb1 ports 0-3: 0x%08x 0x%08x 0x%08x 0x%08x\n",
++			    disp_rd(fDisp[2], LARB_NON_SEC_CON(0)), disp_rd(fDisp[2], LARB_NON_SEC_CON(1)),
++			    disp_rd(fDisp[2], LARB_NON_SEC_CON(2)), disp_rd(fDisp[2], LARB_NON_SEC_CON(3)),
++			    disp_rd(fDisp[3], LARB_NON_SEC_CON(0)), disp_rd(fDisp[3], LARB_NON_SEC_CON(1)),
++			    disp_rd(fDisp[3], LARB_NON_SEC_CON(2)), disp_rd(fDisp[3], LARB_NON_SEC_CON(3)));
++			if (fScanOvl < 0) {
++				findLKLayer(&p, end);
++			}
++		}
++	} else if (strncmp(args, "kv", 2) == 0) {
++		disp_say(&p, end, "width=%u\nheight=%u\nlogical_width=%u\nlogical_height=%u\nscanout=%d\nscanout_live=%d\n",
++		    fWidth, fHeight, fLogicalW, fLogicalH, fScanOn ? 1 : 0, fShown.buf < 0 ? 1 : 0);
++		disp_say(&p, end, "frames_scanned=%llu\nframes_copied=%llu\nswaps=%llu\ngpu_waits=%llu\nframes_forced=%llu\n"
++		    "copies=%llu\ncopy_avg_us=%llu\nearly_shown=%llu\nflip=%d\npanel_hz=%u\ntick_frames=%u\n",
++		    fScanFrames, fScanFallbacks, sweet_fb_swap_count, fGpuWaits, fGpuForced, fCopies,
++		    fCopies ? fCopyNs / fCopies / 1000 : 0, fEarlyShown, fFlipReady ? 1 : 0, fPanelHz, fTickFrames);
++		disp_say(&p, end, "shown_surface=%u\noffset_x=%d\noffset_y=%d\n",
++		    fShown.surface ? fShown.surface->id : 0, fOffX, fOffY);
++	} else if (strncmp(args, "scanout on", 10) == 0) {
++		if (fScanOvl >= 0 || findLKLayer(&p, end)) {
++			setScanOn = 1;
++			sweet_surface_scanout_w = fLogicalW;
++			sweet_surface_scanout_h = fLogicalH;
++			setDirty = true;
++			disp_say(&p, end, "scanout on\n");
++		}
++	} else if (strncmp(args, "scanout off", 11) == 0) {
++		setScanOn = 0;
++		scanoutStop();
++		setDirty = true;
++		disp_say(&p, end, "scanout off\n");
++	} else if (strncmp(args, "early on", 8) == 0) {
++		fEarly = fEarlyTimer != NULL;
++		disp_say(&p, end, "early present %s\n", fEarly ? "on" : "off");
++	} else if (strncmp(args, "early off", 9) == 0) {
++		fEarly = false;
++		disp_say(&p, end, "early present off\n");
++	} else if (strncmp(args, "flip on", 7) == 0) {
++		fFlipAllowed = fFlipTried = true;
++		if (fFlipReady || flipSetup(&p, end)) {
++			setDirty = true;
++			disp_say(&p, end, "double buffer on\n");
++		}
++	} else if (strncmp(args, "flip off", 8) == 0) {
++		fFlipAllowed = false;
++		fFlipReady = false;
++		fFlipWhy = "disp flip off";
++		dropNext();
++		if (fShown.buf == 1) {
++			layerApply(bufTarget(0));
++		}
++		setDirty = true;
++		disp_say(&p, end, "double buffer off\n");
++	} else if (strncmp(args, "hz", 2) == 0) {
++		const char *q = args + 2;
++		while (*q == ' ') {
++			q++;
++		}
++		if (*q >= '0' && *q <= '9') {
++			uint32_t hz = 0;
++			while (*q >= '0' && *q <= '9' && hz < 1000) {
++				hz = hz * 10 + (uint32_t)(*q++ - '0');
++			}
++			updateRate(hz);
++			clearFlushTicks = true;
++		}
++		disp_say(&p, end, "panel %u Hz, target %u Hz, tick_frames %u\n", fPanelHz, fTargetHz, fTickFrames);
++	} else {
++		disp_say(&p, end, "display %ux%u (shown as %ux%u, %u Hz, tick_frames %u), scanout %s%s, layer %s, %llu scanned, %llu copied%s%s\n",
++		    fWidth, fHeight, fLogicalW, fLogicalH, fPanelHz, fTickFrames, fScanOn ? "on" : "off",
++		    fShown.buf < 0 ? " (active)" : "", fScanOvl >= 0 ? fScanLayer : "?", fScanFrames, fScanFallbacks,
++		    fScanWhy ? ", last reason: " : "", fScanWhy ? fScanWhy : "");
++		disp_say(&p, end, "copies: %llu, avg %llu us, refresh %s%u\n", fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0,
++		    fFlushTicks ? "every N vsyncs, N = " : "adaptive, CPU duty % = ", fFlushTicks ? fFlushTicks : fDuty);
++		disp_say(&p, end, "GPU sync: %llu waits, %llu recopies, %llu forced (sweetfb_gpuwait=%u); early %s (%llu tries, %llu shown)\n",
++		    fGpuWaits, fGpuRecopies, fGpuForced, fGpuWaitMax, fEarly ? "on" : "off", fEarlyRuns, fEarlyShown);
++		uint64_t pns = 0, polls = fPolls ? fPolls : 1, pollNs = 0;
++		absolutetime_to_nanoseconds(fPeriod, &pns);
++		absolutetime_to_nanoseconds(fPollAbs / polls, &pollNs);
++		disp_say(&p, end, "double buffer %s%s%s: on screen %s%d (surf %u), frame %llu us, %llu flips, %llu in-place, %llu missed, %llu unsure, %llu deferred; poll avg %llu us\n",
++		    fFlipReady ? "on" : "off", fFlipWhy ? ": " : "", fFlipWhy ? fFlipWhy : "",
++		    fShown.buf < 0 ? "surface" : "buffer ", fShown.buf < 0 ? 0 : fShown.buf,
++		    fShown.surface ? fShown.surface->id : 0, pns / 1000, fFlips, fInPlace, fFlipMissed, fFlipUnsure,
++		    fFlipEarly, pollNs / 1000);
++		disp_say(&p, end, "usage: disp [regs|kv|scanout on|off|flip on|off|early on|off|hz [N]]\n");
++	}
++	IOLockUnlock(fScanLock);
++	if (setDirty || setScanOn >= 0 || clearFlushTicks) {
++		IOLockLock(fLock);
++		if (setScanOn >= 0) {
++			fScanOn = setScanOn != 0;
++		}
++		if (clearFlushTicks) {
++			fFlushTicks = 0;
++		}
++		if (setDirty) {
++			fDirty = true;
++		}
++		IOLockUnlock(fLock);
++	}
++}
++
++extern "C" void
++viva_disp_link(const char *args, char *out, size_t outLen)
++{
++	if (gSweetFB == NULL) {
++		snprintf(out, outLen, "disp: no AppleCLCD\n");
++		return;
++	}
++	gSweetFB->dispCommand(args, out, outLen);
+ }
+ 
+ bool
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 2eff3c0..3bba3f9 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -84,6 +84,9 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
++uint32_t             sweet_surface_scanout_w, sweet_surface_scanout_h;
++static uint64_t      sweet_surface_contig;
++#define SWEET_SURFACE_CONTIG_MAX        (96ull << 20)
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+@@ -93,6 +96,9 @@ SweetSurface::free()
+ {
+ 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
++		if (contig) {
++			OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_contig);
++		}
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
+ 	OSSafeReleaseNULL(memory);
+@@ -753,8 +759,21 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			if (sweet_surface_scanout_w != 0 && s->width == sweet_surface_scanout_w &&
++			    s->height == sweet_surface_scanout_h && s->bytesPerElement == 4 && s->planeCount == 0 &&
++			    sweet_surface_contig + s->allocSize <= SWEET_SURFACE_CONTIG_MAX) {
++				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
++				    kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, s->allocSize,
++				    0x00000000ffffc000ull);
++				if (mem != NULL) {
++					OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_contig);
++					s->contig = true;
++				}
++			}
++			if (mem == NULL) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			}
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 9c09d17..822d33f 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -45,6 +45,7 @@ public:
+ 	OSObject                 *gpuPrev;
+ 	uint64_t                  gpuJobs;
+ 	OSDictionary             *values;
++	bool                      contig;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -70,6 +71,8 @@ void sweet_surface_device_wrote(SweetSurface *surface);
+ bool viva_gpu_surface_idle(SweetSurface *surface, uint64_t *jobs);
+ IOReturn viva_gpu_surface_wait(SweetSurface *surface, uint32_t timeoutMs);
+ 
++extern uint32_t sweet_surface_scanout_w, sweet_surface_scanout_h;
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 

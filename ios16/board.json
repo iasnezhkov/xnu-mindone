@@ -1,0 +1,428 @@
+{
+  "schema_version": 1,
+  "device": "iKKO MindOne",
+  "soc": "MT6789",
+  "stage": "hardware-mboot-verified",
+  "hardware_tested": true,
+  "source_config": {
+    "kernel_revision": "7243c7c84031f3577ba56c993cb48062cea345da",
+    "device_revision": "01771004b7d771d3d0c7a54c10f4aeb24bbfe3e8",
+    "cpu": {
+      "little": {
+        "model": "Cortex-A55",
+        "count": 6
+      },
+      "big": {
+        "model": "Cortex-A76",
+        "count": 2
+      },
+      "boot_method": "PSCI",
+      "timer_hz": 13000000,
+      "gic": "v3",
+      "evidence": "arch/arm64/boot/dts/mediatek/mt6789.dtsi"
+    },
+    "android_boot": {
+      "header_version": 4,
+      "boot_partition_bytes": 67108864,
+      "vendor_boot_partition_bytes": 67108864,
+      "dtbo_partition_bytes": 8388608,
+      "evidence": "device/ikko/mindone/BoardConfig.mk"
+    },
+    "display_target": {
+      "panel": "SD5302H",
+      "width": 1080,
+      "height": 1240,
+      "dsi_lanes": 4,
+      "dsi_format": "RGB888",
+      "dsi_mode": "video-sync-pulse",
+      "pixel_clock_khz": 143270,
+      "horizontal_front_sync_back": [
+        28,
+        4,
+        36
+      ],
+      "vertical_front_sync_back": [
+        42,
+        8,
+        10
+      ],
+      "runtime_selection_verified": true,
+      "evidence": "mindone/modules/panel_sd5302h_fhd1240_dsi_vdo_amoled_ocp2133_61/panel-sd5302h-fhd1240-dsi-vdo-amoled-ocp2133.c"
+    },
+    "touch_target": {
+      "compatible": "hyn,66xx",
+      "protocol": "CST66xx",
+      "i2c_bus": 0,
+      "i2c_base": "0x11e00000",
+      "i2c_spi": 144,
+      "i2c_slave_addr_reg": "0x94",
+      "i2c_address": "0x58",
+      "eint_pin": 9,
+      "reset_gpio": 152,
+      "vdd_gpio": 153,
+      "maximum_contacts": 5,
+      "coordinate_bounds_inclusive": [
+        0,
+        0,
+        1080,
+        1240
+      ],
+      "swap_xy": false,
+      "reverse_x": false,
+      "reverse_y": false,
+      "chip_revision": null,
+      "evidence": "arch/arm64/boot/dts/mediatek/mindone-overlay.dtso"
+    },
+    "gpu_target": {
+      "model": "Mali-G57 MC2",
+      "architecture": "Valhall v9 JM",
+      "gpu_id": "0x90930010",
+      "mali_base": "0x13000000",
+      "mfg_top_base": "0x13fbf000",
+      "spis": {
+        "gpu": 396,
+        "mmu": 397,
+        "job": 398
+      },
+      "mfgpll_con0": "0x268",
+      "clk_cfg_4": "0x50",
+      "opp_khz_range": [
+        390000,
+        1100000
+      ],
+      "evidence": "mindone/dts/mt6789-gpu.dtsi, mindone/dts/mt6789-power.dtsi"
+    },
+    "storage_target": {
+      "type": "ufs",
+      "ufshci_base": "0x11270000",
+      "spi": 137,
+      "user_lun": 2,
+      "sector_bytes": 4096,
+      "lsdbs_cap_bit29_quirk": true,
+      "evidence": "mindone/dts/mt6789-storage.dtsi, live MindOne board capture"
+    },
+    "pmic_and_peripherals": {
+      "pmic": "MT6366 (mt6358-compat)",
+      "pwrap_arb_base": "0x10026000",
+      "pmic_eint": 137,
+      "eint_base": "0x1000b000",
+      "eint_spi": 244,
+      "kpd_base": "0x10010000",
+      "kpd_spi": 106,
+      "wdt_base": "0x10007000",
+      "lvts_base": "0x1100b000",
+      "lvts_spi": 201,
+      "lvts_controllers": 4,
+      "lvts_sensors": 13,
+      "afe_base": "0x11210000",
+      "afe_spi": 234,
+      "speaker_pa": "AW87339 (I2C2 0x11eb0000 addr 0x58)",
+      "haptics": "AW862xx (I2C7 0x11f00000 addr 0x58, rst GPIO 156)",
+      "chargers": "dual ETA6965 (I2C5/I2C6 addr 0x6b) + RT1715 TCPC (I2C6 addr 0x4e)",
+      "usb_base": "0x11200000",
+      "usb_tphy_v2_base": "0x11f40000",
+      "wifi": "MT6631 CONNSYS SOC2_2 (0x18000000, SPI 409, EMI 0x7e000000)",
+      "emimpu_forbidden_base": "0x10226000",
+      "evidence": "mindone/dts/mt6789-*.dtsi, live MindOne board capture"
+    },
+    "display_geometry_target": {
+      "native_pixels": [
+        1080,
+        1240
+      ],
+      "stride_bytes": 4352,
+      "format": "bgra8888",
+      "ovl0_base": "0x14005000",
+      "dsi0_base": "0x14013000",
+      "ccorr0_base": "0x1400b000",
+      "target_uikit_scale": 2,
+      "target_uikit_points": [
+        540,
+        620
+      ],
+      "letterbox_fallback_pixels": [
+        572,
+        1240
+      ],
+      "evidence": "live MindOne display register and videolfb capture"
+    }
+  },
+  "runtime_verified": {
+    "boot_id": "41185848-2aac-40af-8c4e-b62301774155",
+    "evidence": "live MindOne runtime capture (iomem, reserved-memory, cmdline, ufs-blocks, videolfb.hex)",
+    "memory_banks": [
+      {
+        "rank": 0,
+        "base": "0x40000000",
+        "size": "0x100000000"
+      },
+      {
+        "rank": 1,
+        "base": "0x140000000",
+        "size": "0x100000000"
+      }
+    ],
+    "reserved_ranges": [
+      {
+        "name": "mblock-9-aee_debug_kinfo",
+        "base": "0x48080000",
+        "size": "0x10000"
+      },
+      {
+        "name": "mblock-10-pstore",
+        "base": "0x48090000",
+        "size": "0xe0000"
+      },
+      {
+        "name": "mblock-11-minirdump",
+        "base": "0x48170000",
+        "size": "0x10000"
+      },
+      {
+        "name": "mblock-14-BL31-reserved",
+        "base": "0x48200000",
+        "size": "0x200000"
+      },
+      {
+        "name": "mblock-19-crypto_hw",
+        "base": "0x48401000",
+        "size": "0x1000"
+      },
+      {
+        "name": "mblock-12-aee_lk",
+        "base": "0x50700000",
+        "size": "0x800000"
+      },
+      {
+        "name": "mblock-18-tee-reserved",
+        "base": "0x70000000",
+        "size": "0x2000000"
+      },
+      {
+        "name": "mblock-32-consys_emi_reserved",
+        "base": "0x7e000000",
+        "size": "0x500000"
+      },
+      {
+        "name": "mblock-17-tee-secmem",
+        "base": "0x7ea00000",
+        "size": "0x800000"
+      },
+      {
+        "name": "mblock-6-gz-log",
+        "base": "0x7f200000",
+        "size": "0x41000"
+      },
+      {
+        "name": "mblock-5-unmap2",
+        "base": "0x7f400000",
+        "size": "0x400000"
+      },
+      {
+        "name": "mblock-4-gz",
+        "base": "0x7f800000",
+        "size": "0x600000"
+      },
+      {
+        "name": "mblock-16-MCUPM-reserved",
+        "base": "0x7feb0000",
+        "size": "0x100000"
+      },
+      {
+        "name": "mblock-7-log_store",
+        "base": "0x7ffbf000",
+        "size": "0x40000"
+      },
+      {
+        "name": "mblock-3-emi_mbist_buf",
+        "base": "0x7ffff000",
+        "size": "0x1000"
+      },
+      {
+        "name": "mblock-29-ap_md_c_smem",
+        "base": "0x8c000000",
+        "size": "0x16a0000"
+      },
+      {
+        "name": "mblock-28-ap_md_nc_smem",
+        "base": "0x8e000000",
+        "size": "0xe10000"
+      },
+      {
+        "name": "mblock-22-reserve-memory-scp_share",
+        "base": "0x8f000000",
+        "size": "0x7a0000"
+      },
+      {
+        "name": "mblock-31-sspm_ap-shared",
+        "base": "0x9f560000",
+        "size": "0x110000"
+      },
+      {
+        "name": "mblock-30-debug_met_res-ram",
+        "base": "0x9f670000",
+        "size": "0x800000"
+      },
+      {
+        "name": "mblock-15-SSPM-reserved",
+        "base": "0x9fe70000",
+        "size": "0x180000"
+      },
+      {
+        "name": "mblock-33-shared-dma-pool_wifi-reserve-memory_dma",
+        "base": "0xbf000000",
+        "size": "0x600000"
+      },
+      {
+        "name": "mblock-23-ccci_tag_mem",
+        "base": "0xbf7f0000",
+        "size": "0x10000"
+      },
+      {
+        "name": "mblock-21-SCP-reserved",
+        "base": "0xbf800000",
+        "size": "0x600000"
+      },
+      {
+        "name": "mblock-8-atf-log-reserved",
+        "base": "0xbfe00000",
+        "size": "0x200000"
+      },
+      {
+        "name": "mblock-24-md_mem_usage",
+        "base": "0xde000000",
+        "size": "0x1410000"
+      },
+      {
+        "name": "mblock-25-md_mem_usage",
+        "base": "0xdfc00000",
+        "size": "0x430000"
+      },
+      {
+        "name": "mblock-26-md_mem_usage",
+        "base": "0xe0800000",
+        "size": "0x2c50000"
+      },
+      {
+        "name": "mblock-27-md_mem_usage",
+        "base": "0xe5200000",
+        "size": "0xe00000"
+      },
+      {
+        "name": "mblock-20-platform-debug_dfdmcu_dump",
+        "base": "0xfe000000",
+        "size": "0x100000"
+      },
+      {
+        "name": "mblock-13-framebuffer",
+        "base": "0xfefc9000",
+        "size": "0x1036000"
+      },
+      {
+        "name": "mblock-1-dramc-rk0",
+        "base": "0x13ffff000",
+        "size": "0x1000"
+      },
+      {
+        "name": "mblock-2-dramc-rk1",
+        "base": "0x23ffff000",
+        "size": "0x1000"
+      }
+    ],
+    "framebuffer_base": "0xfefc9000",
+    "framebuffer_vram_size": "0xf90000",
+    "framebuffer_mblock_size": "0x1036000",
+    "framebuffer_stride": 4352,
+    "framebuffer_format": "XRGB8888",
+    "framebuffer_fps_centihz": 9049,
+    "active_panel": "sd5302h_fhd1240_dsi_vdo_amoled_ocp2133",
+    "gpu_info": "Mali-G57 2 cores r0p1 0x09000903",
+    "touch_driver": "66xx (i2c-0@0x58)",
+    "haptics_driver": "haptic_nv (aw862xx_haptic.bin, f0=1761, i2c-7@0x58)",
+    "ufs_user_lun": {
+      "lun": 2,
+      "sectors_512b": 499843072,
+      "logical_block_bytes": 4096,
+      "physical_block_bytes": 4096,
+      "blocks_4k": 62480384,
+      "scsi_enumeration_note": "sda/sdb/sdc order swaps across boots; always address by LUN 2"
+    },
+    "xnu_load_ranges": {
+      "rank1_windows": [
+        {
+          "base": "0x140100000",
+          "size": "0xffd00000"
+        }
+      ],
+      "viva_lowmem_lt4g": [
+        {
+          "base": "0x40100000",
+          "size": "0x7e00000"
+        },
+        {
+          "base": "0x48600000",
+          "size": "0x8000000"
+        },
+        {
+          "base": "0x51000000",
+          "size": "0x1ef00000"
+        },
+        {
+          "base": "0x72100000",
+          "size": "0xbe00000"
+        },
+        {
+          "base": "0x80100000",
+          "size": "0xbe00000"
+        },
+        {
+          "base": "0x8f900000",
+          "size": "0xfb00000"
+        },
+        {
+          "base": "0xa0100000",
+          "size": "0x1ee00000"
+        },
+        {
+          "base": "0xc0100000",
+          "size": "0x1de00000"
+        },
+        {
+          "base": "0xe3600000",
+          "size": "0x1b00000"
+        },
+        {
+          "base": "0xe6100000",
+          "size": "0x17e00000"
+        },
+        {
+          "base": "0xfe200000",
+          "size": "0xc00000"
+        }
+      ],
+      "viva_lowmem_lt4g_total_bytes": 2907701248,
+      "viva_lowmem_below_rk1_windows_count": 12,
+      "viva_lowmem_below_rk1_total_bytes": 3978297344,
+      "mblock_collisions": 0
+    },
+    "safe_log_range": {
+      "base": "0x9f670000",
+      "size": "0xe0000",
+      "console_size": "0x90000",
+      "console_phys_base": "0x9f68e000",
+      "console_effective_size": "0x80000",
+      "pmsg_size": "0x40000",
+      "lk_pstore_base": "0x48090000"
+    },
+    "ovl0_dsi0_live_regs_verified": true,
+    "ovl0_src_con_at_entry": "0x2",
+    "ovl0_active_layer": 1,
+    "linux_entry_el_verified": true,
+    "linux_entry_el": 1,
+    "sctlr_el1_at_entry": "0x30d00800",
+    "dtb_pa_at_entry": "0x47c80000",
+    "boot_transport": "mboot-boot-v4-single-gzip-verified-on-slot-b",
+    "return_to_android": "slot-a-untouched-misc-oneshot-verified",
+    "mboot_live_boot_id": "d5ca9bfd-426f-4498-b6d5-b587d14a637c"
+  }
+}

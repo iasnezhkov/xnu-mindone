@@ -1,0 +1,217 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3464ac3..296ae66 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -49,6 +49,7 @@ sweet_fb_register_power_hook(void (*fn)(int on))
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -77,6 +78,12 @@ enum {
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
++#define SWEET_FB_MINDONE_W              1080u
++#define SWEET_FB_MINDONE_H              1240u
++#define SWEET_FB_MINDONE_STRIDE         4352u
++#define SWEET_FB_DOT_PITCH_MINDONE      409u
++#define SWEET_FB_MINDONE_SCALE          2u
++#define SWEET_FB_MINDONE_SUBTYPE        2436u
+ /*
+  * The iOS userland only has status bar / layout data for real iPhone
+  * screens (UIKit: "No status bar visual provider for screen", the red
+@@ -110,6 +117,9 @@ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
++	uint32_t      fDotPitch;
++	SweetSurface *fDefault;
++	IOBufferMemoryDescriptor *fDefaultBuf;
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+@@ -125,6 +135,7 @@ public:
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	SweetSurface *defaultSurface(void);
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+@@ -156,6 +167,85 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++static void
++sweet_fb_dt_u32s(const char *path, const char *key, const uint32_t *v, unsigned n)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath(path, gIODTPlane);
++	if (e == NULL) {
++		IOLog("SWEET FB: native: no %s in device tree\n", path);
++		return;
++	}
++	OSData *d = OSData::withBytes(v, n * (unsigned)sizeof(uint32_t));
++	if (d != NULL) {
++		e->setProperty(key, d);
++		d->release();
++	}
++	e->release();
++}
++
++static void
++sweet_fb_native_dt(uint32_t w, uint32_t h)
++{
++	uint32_t scale = SWEET_FB_MINDONE_SCALE;
++	uint32_t subtype = SWEET_FB_MINDONE_SUBTYPE;
++	uint32_t corner = 0;
++	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
++	PE_parse_boot_argn("sweetfb_subtype", &subtype, sizeof(subtype));
++	PE_parse_boot_argn("sweetfb_corner", &corner, sizeof(corner));
++	if (scale == 0 || scale > 3) {
++		scale = SWEET_FB_MINDONE_SCALE;
++	}
++	uint32_t radius[2] = { corner, corner ? scale : 1u };
++	sweet_fb_dt_u32s("/arm-io/disp0", "canvas-width", &w, 1);
++	sweet_fb_dt_u32s("/arm-io/disp0", "canvas-height", &h, 1);
++	sweet_fb_dt_u32s("/chosen", "display-scale", &scale, 1);
++	sweet_fb_dt_u32s("/product", "artwork-scale-factor", &scale, 1);
++	sweet_fb_dt_u32s("/product", "artwork-device-subtype", &subtype, 1);
++	sweet_fb_dt_u32s("/product", "display-corner-radius", radius, 2);
++	IOLog("SWEET FB: native %ux%u @%ux: subtype %u corner %u/%u pt\n",
++	    w, h, scale, subtype, radius[0], radius[1]);
++}
++
++SweetSurface *
++AppleCLCD::defaultSurface(void)
++{
++	IOLockLock(fLock);
++	if (fDefault == NULL) {
++		uint32_t own = 1;
++		PE_parse_boot_argn("sweetfb_ownsurface", &own, sizeof(own));
++		if (own && fLogicalW == fWidth && fLogicalH == fHeight) {
++			uint32_t rowBytes = ((fLogicalW * 4u) + 63u) & ~63u;
++			uint32_t allocSize = (uint32_t)round_page((uint64_t)rowBytes * fLogicalH);
++			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++			    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
++			    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
++			    allocSize, 0x00000000ffffc000ull);
++			if (buf != NULL) {
++				IOByteCount seg = 0;
++				addr64_t phys = buf->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++				if (phys != 0 && seg >= allocSize) {
++					bzero(buf->getBytesNoCopy(), allocSize);
++					fDefault = sweet_surface_create_physical(phys, fLogicalW, fLogicalH, rowBytes, SWEET_FB_FORMAT_BGRA);
++					if (fDefault != NULL) {
++						fDefaultBuf = buf;
++						buf = NULL;
++					}
++				}
++				OSSafeReleaseNULL(buf);
++			}
++			IOLog("SWEET FB: default surface %u (%s, stride %u)\n", fDefault ? fDefault->id : 0,
++			    fDefault ? "own" : "boot-fb", rowBytes);
++		}
++		if (fDefault == NULL) {
++			fDefault = fSurface;
++			fDefault->retain();
++		}
++	}
++	SweetSurface *s = fDefault;
++	IOLockUnlock(fLock);
++	return s;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -173,7 +263,8 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+-	int native = 0;
++	bool isMindOne = (fWidth == SWEET_FB_MINDONE_W && fHeight == SWEET_FB_MINDONE_H);
++	int native = isMindOne ? 1 : 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+@@ -183,6 +274,10 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	fDotPitch = (native && isMindOne) ? SWEET_FB_DOT_PITCH_MINDONE : SWEET_FB_DOT_PITCH;
++	if (native && fLogicalW == fWidth && fLogicalH == fHeight) {
++		sweet_fb_native_dt(fLogicalW, fLogicalH);
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -208,8 +303,8 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+-	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+-	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	IOLog("SWEET FB: AppleCLCD %ux%u stride %u (align %u) ppi %u at 0x%llx, default surface %u, presented as %ux%u\n",
++	    fWidth, fHeight, fRowBytes, SWEET_FB_MINDONE_STRIDE, fDotPitch, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+ }
+ 
+@@ -489,7 +584,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface:
+-		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
++		out[0] = sweet_surface_port_in_task(fFB->defaultSurface(), fTask);
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBSwapBegin:
+@@ -523,7 +618,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBGetDotPitch:
+-		out[0] = SWEET_FB_DOT_PITCH;
++		out[0] = fFB->fDotPitch;
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBNotifications:
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index f06505c..e8adafe 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -430,23 +430,17 @@ SweetHIDTouch::start(IOService *provider)
+ 			fPanelH = 2400;
+ 		}
+ 	}
+-	int native = 0;
++	bool isMindOne = (fPanelW == 1080 && fPanelH == 1240);
++	int native = isMindOne ? 1 : 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	if (fPanelW == 1080 && fPanelH == 1240) {
+-		fLogicalW = 1080;
+-		fLogicalH = 1240;
+-		fOffX = 0;
+-		fOffY = 0;
+-		setProperty("SurfaceWidth", (unsigned long long)(66 << 16), 32);
+-		setProperty("SurfaceHeight", (unsigned long long)(76 << 16), 32);
+-	} else {
+-		fLogicalW = native ? fPanelW : 1125;
+-		fLogicalH = native ? fPanelH : 2436;
+-		fOffX = (fLogicalW - fPanelW) / 2;
+-		fOffY = (fLogicalH - fPanelH) / 2;
+-		setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);
+-		setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+-	}
++	fLogicalW = native ? fPanelW : 1125;
++	fLogicalH = native ? fPanelH : 2436;
++	fOffX = (fLogicalW - fPanelW) / 2;
++	fOffY = (fLogicalH - fPanelH) / 2;
++	unsigned long long surfW = isMindOne ? (6706ULL * 65536ULL / 100ULL) : (68ULL << 16);
++	unsigned long long surfH = isMindOne ? (7700ULL * 65536ULL / 100ULL) : (151ULL << 16);
++	setProperty("SurfaceWidth", surfW, 32);
++	setProperty("SurfaceHeight", surfH, 32);
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	gSweetTouch = this;
+ 	registerService();

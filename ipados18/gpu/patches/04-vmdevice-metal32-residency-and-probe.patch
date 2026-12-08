@@ -1,0 +1,21 @@
+diff --git a/driver/metal/VMDevice.m b/driver/metal/VMDevice.m
+index 6bc43f7..7cf4659 100644
+--- a/driver/metal/VMDevice.m
++++ b/driver/metal/VMDevice.m
+@@ -290,6 +290,16 @@ - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+ - (BOOL)supportsRaytracing { return NO; }
+ - (BOOL)supportsRaytracingFromRender { return NO; }
+ - (BOOL)supportsFunctionPointers { return NO; }
++- (id)newResidencySetWithDescriptor:(id)desc error:(NSError **)error {
++    (void)desc;
++    if (error) *error = [NSError errorWithDomain:@"MTLResidencySetErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Residency sets unsupported on VivaMTLDriver Apple3"}];
++    return nil;
++}
++- (id)newLogStateWithDescriptor:(id)desc error:(NSError **)error {
++    (void)desc;
++    if (error) *error = [NSError errorWithDomain:@"MTLLogStateErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Shader log state unsupported on VivaMTLDriver Apple3"}];
++    return nil;
++}
+ - (BOOL)supportsFunctionPointersFromRender { return NO; }
+ - (BOOL)supportsDynamicLibraries { return NO; }
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }

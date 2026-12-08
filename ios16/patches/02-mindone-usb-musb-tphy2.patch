@@ -1,0 +1,1490 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/viva_usb.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void viva_usb_probe(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_VER         0x08
+@@ -1439,6 +1440,7 @@
+ int
+ sweet_ufs_rootdev(dev_t *dev)
+ {
++	viva_usb_probe();
+ 	if (!su.ready) {
+ 		int error = sweet_ufs_init();
+ 		if (error) {
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/viva_usb.c
+@@ -0,0 +1,1392 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
++#include <sys/stat.h>
++#include <sys/conf.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/debug.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/locks.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint64_t sweet_log_position(void);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int viva_kern_rename(const char *from, const char *to);
++extern int viva_kern_mkdir(const char *path, int mode);
++
++void viva_usb_probe(void);
++void viva_usb_set_pwrap_read(int (*fn)(uint32_t, uint32_t *));
++void viva_usb_set_i2c_xfer(int (*fn)(int, uint8_t, const uint8_t *, uint32_t, uint8_t *, uint32_t));
++
++static int (*g_pwrap_read_fn)(uint32_t, uint32_t *);
++static int (*g_i2c_xfer_fn)(int, uint8_t, const uint8_t *, uint32_t, uint8_t *, uint32_t);
++
++void
++viva_usb_set_pwrap_read(int (*fn)(uint32_t, uint32_t *))
++{
++	g_pwrap_read_fn = fn;
++}
++
++void
++viva_usb_set_i2c_xfer(int (*fn)(int, uint8_t, const uint8_t *, uint32_t, uint8_t *, uint32_t))
++{
++	g_i2c_xfer_fn = fn;
++}
++
++#define TOPCKGEN_PA             0x10000000u
++#define CLK_CFG_UPDATE1         0x008u
++#define CLK_CFG_9               0x0a0u
++#define CLK_CFG_9_SET           0x0a4u
++#define CLK_CFG_9_CLR           0x0a8u
++#define CLK_USB_TOP_GATE_BIT    (1u << 31)
++#define CLK_USB_TOP_UPD_BIT     (1u << 8)
++
++#define INFRA_AO_PA             0x10001000u
++#define INFRA_CG_STA0           0x090u
++#define INFRA_CG_STA1           0x094u
++#define INFRA_CG_SET2           0x0a4u
++#define INFRA_CG_CLR2           0x0a8u
++#define INFRA_CG_STA2           0x0acu
++#define INFRA_CG_STA3           0x0c8u
++#define INFRA_CG_STA4           0x0e8u
++#define INFRA_CG_STA5           0x0d8u
++#define INFRA_SSUSB_BIT         (1u << 1)
++
++#define APMIXED_PA              0x1000c000u
++#define USBPLL_CON0             0x3c4u
++#define USBPLL_PWR              0x3ccu
++#define USBPLL_PWR_ON           (1u << 0)
++#define USBPLL_ISO_EN           (1u << 1)
++#define USBPLL_EN               (1u << 2)
++#define USBPLL_RST_BAR          (1u << 23)
++
++#define TOPRGU_PA               0x10007000u
++#define WDT_MODE                0x00u
++#define WDT_SWRST               0x14u
++#define WDT_SWRST_KEY           0x1209u
++
++#define EMIMPU_FORBIDDEN_START  0x10226000ull
++#define EMIMPU_FORBIDDEN_END    0x10228000ull
++
++#define MUSB_DEFAULT_PA         0x11200000u
++#define MUSB_DEFAULT_SIZE       0x10000u
++#define TPHY_DEFAULT_PA         0x11f40000u
++#define TPHY_DEFAULT_SIZE       0x1000u
++#define TPHY_COM_OFF            0x300u
++
++#define U3P_USBPHYACR0          0x000u
++#define U3P_USBPHYACR1          0x004u
++#define U3P_USBPHYACR5          0x014u
++#define U3P_USBPHYACR6          0x018u
++#define U3P_USBPHYACR3          0x01cu
++#define U3P_U2PHYACR4           0x020u
++#define U3P_U2PHYDTM0           0x068u
++#define U3P_U2PHYDTM1           0x06cu
++
++#define PA0_INTR_EN             (1u << 5)
++#define PA1_VRT_MASK            (7u << 12)
++#define PA1_VRT_VAL             (4u << 12)
++#define PA1_TERM_MASK           (7u << 8)
++#define PA1_TERM_VAL            (4u << 8)
++#define PA5_HS_100U_U3_EN       (1u << 11)
++#define PA6_REV6_MASK           (3u << 30)
++#define PA6_REV6_VAL            (1u << 30)
++#define PA6_REV4_EN             (1u << 28)
++#define PA6_BC11_SW_EN          (1u << 23)
++#define PA6_OTG_VBUSCMP_EN      (1u << 20)
++#define PA6_DISCTH_MASK         (0xfu << 4)
++#define PA6_DISCTH_VAL          (7u << 4)
++#define PA6_SQTH_MASK           0xfu
++#define PA6_SQTH_VAL            5u
++#define PA3_PUPD_BIST_EN        (1u << 12)
++#define PA3_EN_PU_DP            (1u << 9)
++#define P2C_GPIO_CTR_MSK        (3u << 8)
++#define P2C_FORCE_UART_EN       (1u << 26)
++#define P2C_FORCE_SUSPENDM      (1u << 18)
++#define P2C_RG_SUSPENDM         (1u << 3)
++#define P2C_DTM0_CLEAR_MASK     0x00be3cf4u
++#define P2C_RG_UART_EN          (1u << 16)
++#define P2C_RG_SESSEND          (1u << 4)
++#define P2C_DTM1_DEVICE_MASK    0x3f2fu
++
++#define MUSB_FADDR              0x00u
++#define MUSB_POWER              0x01u
++#define MUSB_INTRTX             0x02u
++#define MUSB_INTRRX             0x04u
++#define MUSB_INTRTXE            0x06u
++#define MUSB_INTRRXE            0x08u
++#define MUSB_INTRUSB            0x0au
++#define MUSB_INTRUSBE           0x0bu
++#define MUSB_INDEX              0x0eu
++#define MUSB_TXMAXP             0x10u
++#define MUSB_CSR0               0x12u
++#define MUSB_TXCSR              0x12u
++#define MUSB_RXMAXP             0x14u
++#define MUSB_RXCSR              0x16u
++#define MUSB_COUNT0             0x18u
++#define MUSB_RXCOUNT            0x18u
++#define MUSB_FIFO(n)            (0x20u + 4u * (n))
++#define MUSB_DEVCTL             0x60u
++#define MUSB_TXFIFOSZ           0x62u
++#define MUSB_RXFIFOSZ           0x63u
++#define MUSB_TXFIFOADD          0x64u
++#define MUSB_RXFIFOADD          0x66u
++#define MUSB_HWVERS             0x6cu
++#define MUSB_SWRST              0x74u
++#define MUSB_EPINFO             0x78u
++#define MTK_L1INTS              0xa0u
++#define MTK_L1INTM              0xa4u
++#define MUSB_HSDMA_CTRL(ch)     (0x204u + 0x10u * (ch))
++
++#define POWER_HSMODE            0x10u
++#define POWER_HSENAB            0x20u
++#define POWER_SOFTCONN          0x40u
++#define DEVCTL_SESSION          0x01u
++#define INTR_SUSPEND            0x01u
++#define INTR_RESUME             0x02u
++#define INTR_RESET              0x04u
++#define INTR_DISCON             0x20u
++
++#define CSR0_RXPKTRDY           0x0001u
++#define CSR0_TXPKTRDY           0x0002u
++#define CSR0_SENTSTALL          0x0004u
++#define CSR0_DATAEND            0x0008u
++#define CSR0_SETUPEND           0x0010u
++#define CSR0_SENDSTALL          0x0020u
++#define CSR0_SVDRXPKTRDY        0x0040u
++#define CSR0_SVDSETUPEND        0x0080u
++
++#define TXCSR_TXPKTRDY          0x0001u
++#define TXCSR_FIFONOTEMPTY      0x0002u
++#define TXCSR_UNDERRUN          0x0004u
++#define TXCSR_FLUSHFIFO         0x0008u
++#define TXCSR_SENTSTALL         0x0020u
++#define TXCSR_CLRDATATOG        0x0040u
++#define TXCSR_MODE              0x2000u
++
++#define RXCSR_RXPKTRDY          0x0001u
++#define RXCSR_FLUSHFIFO         0x0010u
++#define RXCSR_CLRDATATOG        0x0080u
++
++#define EP1_TXFIFO              64u
++#define EP1_RXFIFO              (64u + 512u)
++
++#define VL_PUSH_BUF             (64u << 10)
++#define VL_PUSH_MAX             (512ull << 20)
++#define VL_PUSH_IDLE_MS         10000u
++#define VL_OUT_RING             (64u << 10)
++
++static inline uint32_t rd32(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline uint16_t rd16(vm_offset_t b, uint32_t o) { return *(volatile uint16_t *)(b + o); }
++static inline uint8_t  rd8(vm_offset_t b, uint32_t o)  { return *(volatile uint8_t *)(b + o); }
++static inline void wr32(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++static inline void wr16(vm_offset_t b, uint32_t o, uint16_t v) { *(volatile uint16_t *)(b + o) = v; }
++static inline void wr8(vm_offset_t b, uint32_t o, uint8_t v)   { *(volatile uint8_t *)(b + o) = v; }
++static inline void set32(vm_offset_t b, uint32_t o, uint32_t m) { wr32(b, o, rd32(b, o) | m); }
++static inline void clr32(vm_offset_t b, uint32_t o, uint32_t m) { wr32(b, o, rd32(b, o) & ~m); }
++
++static struct {
++	vm_offset_t musb;
++	vm_offset_t toprgu;
++	int         sleep_chan;
++	enum { EP0_IDLE, EP0_IN, EP0_STATUS } ep0;
++	const uint8_t *in_data;
++	uint32_t    in_left;
++	bool        in_zlp;
++	uint8_t     new_addr;
++	bool        configured;
++	bool        hs;
++	uint8_t     ep0_buf[256];
++	char        cmd[512];
++	char        reply[4096];
++	uint32_t    reply_len, reply_pos;
++	bool        reply_end;
++	uint64_t    log_pos;
++	uint64_t    resets, setups, cmds, tx_pkts, rx_pkts, log_bytes;
++} vl;
++
++static struct {
++	bool        active;
++	vnode_t     vp;
++	char        path[256], tmp[272];
++	uint64_t    size, got;
++	uint32_t    fnv, want;
++	uint8_t    *buf;
++	uint32_t    buf_len;
++	uint64_t    last_ms;
++	int         error;
++} vpush;
++
++static struct {
++	bool        active;
++	vnode_t     vp;
++	uint64_t    off, size;
++	uint32_t    fnv;
++} vpull;
++
++LCK_GRP_DECLARE(vl_vivad_grp, "vivalink");
++LCK_MTX_DECLARE(vl_vivad_mtx, &vl_vivad_grp);
++static char     vd_cmds[4096];
++static uint32_t vd_cmd_len;
++static uint8_t  vd_out[VL_OUT_RING];
++static uint32_t vd_out_head, vd_out_tail;
++static uint64_t vd_out_dropped;
++static uint32_t vd_next_id = 1, vd_readers;
++static int      vd_pid;
++static bool     vd_node;
++
++static uint64_t
++vl_translate_armio(uint64_t child_addr)
++{
++	DTEntry armio;
++	void const *ranges = NULL;
++	unsigned int rsz = 0;
++	if (SecureDTLookupEntry(NULL, "/arm-io", &armio) != kSuccess ||
++	    SecureDTGetProperty(armio, "ranges", &ranges, &rsz) != kSuccess ||
++	    rsz < 3 * sizeof(uint64_t)) {
++		return child_addr;
++	}
++	const uint8_t *p = (const uint8_t *)ranges;
++	for (unsigned int off = 0; off + 3 * sizeof(uint64_t) <= rsz; off += 3 * sizeof(uint64_t)) {
++		uint64_t cbase, pbase, len;
++		memcpy(&cbase, p + off, 8);
++		memcpy(&pbase, p + off + 8, 8);
++		memcpy(&len, p + off + 16, 8);
++		if (child_addr >= cbase && (child_addr - cbase) < len) {
++			return pbase + (child_addr - cbase);
++		}
++	}
++	return child_addr;
++}
++
++static bool
++vl_dt_reg_idx(const char *path, unsigned int idx, uint64_t *pa, uint64_t *size)
++{
++	DTEntry node;
++	void const *reg = NULL;
++	unsigned int sz = 0;
++	unsigned int off = idx * 2u * (unsigned int)sizeof(uint64_t);
++	if (SecureDTLookupEntry(NULL, path, &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", &reg, &sz) != kSuccess ||
++	    sz < off + 2u * (unsigned int)sizeof(uint64_t)) {
++		return false;
++	}
++	uint64_t base, len;
++	memcpy(&base, (const uint8_t *)reg + off, 8);
++	memcpy(&len, (const uint8_t *)reg + off + 8, 8);
++	*pa = vl_translate_armio(base);
++	*size = len;
++	return true;
++}
++
++static bool
++vl_pa_forbidden(uint64_t pa, uint64_t bytes)
++{
++	if (bytes == 0 || pa + bytes < pa) {
++		return true;
++	}
++	return pa < EMIMPU_FORBIDDEN_END && (pa + bytes) > EMIMPU_FORBIDDEN_START;
++}
++
++static uint64_t
++vl_now_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++vl_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&vl.sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++vl_fifo_write(unsigned ep, const uint8_t *p, uint32_t n)
++{
++	uint32_t i = 0;
++	for (; i + 4 <= n; i += 4) {
++		uint32_t w = (uint32_t)p[i] | ((uint32_t)p[i + 1] << 8) |
++		    ((uint32_t)p[i + 2] << 16) | ((uint32_t)p[i + 3] << 24);
++		wr32(vl.musb, MUSB_FIFO(ep), w);
++	}
++	for (; i < n; i++) {
++		wr8(vl.musb, MUSB_FIFO(ep), p[i]);
++	}
++}
++
++static void
++vl_fifo_read(unsigned ep, uint8_t *p, uint32_t n)
++{
++	uint32_t i = 0;
++	for (; i + 4 <= n; i += 4) {
++		uint32_t w = rd32(vl.musb, MUSB_FIFO(ep));
++		p[i] = (uint8_t)w;
++		p[i + 1] = (uint8_t)(w >> 8);
++		p[i + 2] = (uint8_t)(w >> 16);
++		p[i + 3] = (uint8_t)(w >> 24);
++	}
++	for (; i < n; i++) {
++		p[i] = rd8(vl.musb, MUSB_FIFO(ep));
++	}
++}
++
++static const uint8_t vl_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
++	0x09, 0x12, 0x02, 0x00, 0x00, 0x01, 1, 2, 3, 1,
++};
++static const uint8_t vl_qual_desc[10] = {
++	10, 6, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0
++};
++static uint8_t vl_cfg_desc[32] = {
++	9, 2, 32, 0, 1, 1, 0, 0x80, 250,
++	9, 4, 0, 0, 2, 0xff, 0x56, 0x01, 0,
++	7, 5, 0x81, 2, 0x00, 0x02, 0,
++	7, 5, 0x01, 2, 0x00, 0x02, 0,
++};
++static const char *const vl_strings[] = { NULL, "ios-mindone", "mindone iOS link", "0001" };
++
++static uint32_t
++vl_mps(void)
++{
++	return vl.hs ? 512u : 64u;
++}
++
++static uint32_t
++vl_string(unsigned idx, uint8_t *out)
++{
++	if (idx == 0) {
++		out[0] = 4;
++		out[1] = 3;
++		out[2] = 0x09;
++		out[3] = 0x04;
++		return 4;
++	}
++	if (idx >= sizeof(vl_strings) / sizeof(vl_strings[0])) {
++		return 0;
++	}
++	const char *str = vl_strings[idx];
++	uint32_t n = 2;
++	for (; *str && n < 126; str++) {
++		out[n++] = (uint8_t)*str;
++		out[n++] = 0;
++	}
++	out[0] = (uint8_t)n;
++	out[1] = 3;
++	return n;
++}
++
++static void
++vl_ep1_config(void)
++{
++	uint16_t mps = (uint16_t)vl_mps();
++	wr8(vl.musb, MUSB_INDEX, 1);
++	wr16(vl.musb, MUSB_TXMAXP, mps);
++	wr8(vl.musb, MUSB_TXFIFOSZ, 6);
++	wr16(vl.musb, MUSB_TXFIFOADD, (uint16_t)(EP1_TXFIFO >> 3));
++	wr16(vl.musb, MUSB_TXCSR, TXCSR_MODE | TXCSR_CLRDATATOG);
++	if (rd16(vl.musb, MUSB_TXCSR) & TXCSR_FIFONOTEMPTY) {
++		wr16(vl.musb, MUSB_TXCSR, TXCSR_MODE | TXCSR_FLUSHFIFO);
++	}
++	wr16(vl.musb, MUSB_RXMAXP, mps);
++	wr8(vl.musb, MUSB_RXFIFOSZ, 6);
++	wr16(vl.musb, MUSB_RXFIFOADD, (uint16_t)(EP1_RXFIFO >> 3));
++	wr16(vl.musb, MUSB_RXCSR, RXCSR_FLUSHFIFO | RXCSR_CLRDATATOG);
++	wr16(vl.musb, MUSB_RXCSR, RXCSR_FLUSHFIFO | RXCSR_CLRDATATOG);
++	wr8(vl.musb, MUSB_INDEX, 0);
++}
++
++static void
++vl_ep0_in_next(void)
++{
++	uint32_t n = MIN(vl.in_left, 64u);
++	vl_fifo_write(0, vl.in_data, n);
++	vl.in_data += n;
++	vl.in_left -= n;
++	bool last = vl.in_left == 0 && !(n == 64 && vl.in_zlp);
++	if (n < 64) {
++		vl.in_zlp = false;
++	}
++	wr16(vl.musb, MUSB_CSR0, CSR0_TXPKTRDY | (last ? CSR0_DATAEND : 0));
++	vl.ep0 = last ? EP0_STATUS : EP0_IN;
++}
++
++static void
++vl_setup(void)
++{
++	uint8_t st[8];
++	uint16_t count = rd16(vl.musb, MUSB_COUNT0);
++	if (count != 8) {
++		wr16(vl.musb, MUSB_CSR0, CSR0_SVDRXPKTRDY | CSR0_SENDSTALL);
++		return;
++	}
++	vl_fifo_read(0, st, 8);
++	vl.setups++;
++	uint8_t type = st[0], req = st[1];
++	uint16_t value = (uint16_t)(st[2] | (st[3] << 8));
++	uint16_t index = (uint16_t)(st[4] | (st[5] << 8));
++	uint16_t length = (uint16_t)(st[6] | (st[7] << 8));
++	const uint8_t *data = NULL;
++	uint32_t n = 0;
++	bool ok = true;
++
++	if ((type & 0x60) != 0) {
++		ok = false;
++	} else if (req == 6 && (type & 0x80)) {
++		switch (value >> 8) {
++		case 1:
++			data = vl_dev_desc;
++			n = sizeof(vl_dev_desc);
++			break;
++		case 2:
++			vl.hs = (rd8(vl.musb, MUSB_POWER) & POWER_HSMODE) != 0;
++			vl_cfg_desc[22] = vl_cfg_desc[29] = (uint8_t)vl_mps();
++			vl_cfg_desc[23] = vl_cfg_desc[30] = (uint8_t)(vl_mps() >> 8);
++			data = vl_cfg_desc;
++			n = sizeof(vl_cfg_desc);
++			break;
++		case 3:
++			n = vl_string(value & 0xff, vl.ep0_buf);
++			data = vl.ep0_buf;
++			ok = n != 0;
++			break;
++		case 6:
++			data = vl_qual_desc;
++			n = sizeof(vl_qual_desc);
++			break;
++		default:
++			ok = false;
++			break;
++		}
++	} else if (req == 5 && type == 0x00) {
++		vl.new_addr = (uint8_t)(value & 0x7f);
++	} else if (req == 9 && type == 0x00) {
++		vl.configured = value != 0;
++		if (vl.configured) {
++			vl.hs = (rd8(vl.musb, MUSB_POWER) & POWER_HSMODE) != 0;
++			vl_ep1_config();
++			printf("VIVA LINK: configured, %s speed\n", vl.hs ? "high" : "full");
++		}
++	} else if (req == 8 && (type & 0x80)) {
++		vl.ep0_buf[0] = vl.configured ? 1 : 0;
++		data = vl.ep0_buf;
++		n = 1;
++	} else if (req == 0 && (type & 0x80)) {
++		vl.ep0_buf[0] = 0;
++		vl.ep0_buf[1] = 0;
++		data = vl.ep0_buf;
++		n = 2;
++	} else if (req == 10 && (type & 0x80)) {
++		vl.ep0_buf[0] = 0;
++		data = vl.ep0_buf;
++		n = 1;
++	} else if (req == 11 && type == 0x01) {
++	} else if (req == 1 && type == 0x02) {
++		if ((index & 0x7f) == 1) {
++			wr8(vl.musb, MUSB_INDEX, 1);
++			if (index & 0x80) {
++				wr16(vl.musb, MUSB_TXCSR, TXCSR_MODE | TXCSR_CLRDATATOG);
++			} else {
++				wr16(vl.musb, MUSB_RXCSR, RXCSR_CLRDATATOG);
++			}
++			wr8(vl.musb, MUSB_INDEX, 0);
++		}
++	} else {
++		ok = false;
++	}
++	if (!ok || (!(type & 0x80) && length != 0)) {
++		wr16(vl.musb, MUSB_CSR0, CSR0_SVDRXPKTRDY | CSR0_SENDSTALL);
++		vl.ep0 = EP0_IDLE;
++		return;
++	}
++	if (!(type & 0x80)) {
++		wr16(vl.musb, MUSB_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++		vl.ep0 = EP0_STATUS;
++		return;
++	}
++	if (n > length) {
++		n = length;
++	}
++	vl.in_data = data;
++	vl.in_left = n;
++	vl.in_zlp = n < length;
++	wr16(vl.musb, MUSB_CSR0, CSR0_SVDRXPKTRDY);
++	vl_ep0_in_next();
++}
++
++static void
++vl_ep0(void)
++{
++	wr8(vl.musb, MUSB_INDEX, 0);
++	uint16_t csr = rd16(vl.musb, MUSB_CSR0);
++	if (csr & CSR0_SENTSTALL) {
++		wr16(vl.musb, MUSB_CSR0, 0);
++		vl.ep0 = EP0_IDLE;
++		csr = rd16(vl.musb, MUSB_CSR0);
++	}
++	if (csr & CSR0_SETUPEND) {
++		wr16(vl.musb, MUSB_CSR0, CSR0_SVDSETUPEND);
++		vl.ep0 = EP0_IDLE;
++		csr = rd16(vl.musb, MUSB_CSR0);
++	}
++	switch (vl.ep0) {
++	case EP0_IN:
++		if (!(csr & CSR0_TXPKTRDY)) {
++			vl_ep0_in_next();
++		}
++		return;
++	case EP0_STATUS:
++		if (vl.new_addr) {
++			wr8(vl.musb, MUSB_FADDR, vl.new_addr);
++			vl.new_addr = 0;
++		}
++		vl.ep0 = EP0_IDLE;
++		break;
++	case EP0_IDLE:
++		break;
++	}
++	if (csr & CSR0_RXPKTRDY) {
++		vl_setup();
++	}
++}
++
++static void vl_reply(const char *fmt, ...) __printflike(1, 2);
++
++static void
++vl_reply(const char *fmt, ...)
++{
++	va_list ap;
++	if (vl.reply_len >= sizeof(vl.reply) - 1) {
++		return;
++	}
++	va_start(ap, fmt);
++	int n = vsnprintf(vl.reply + vl.reply_len, sizeof(vl.reply) - vl.reply_len, fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		vl.reply_len = MIN(vl.reply_len + (uint32_t)n, (uint32_t)sizeof(vl.reply) - 1);
++	}
++}
++
++static bool
++vl_arg(char **p, uint64_t *v)
++{
++	char *s = *p;
++	while (*s == ' ') {
++		s++;
++	}
++	if (*s == 0) {
++		return false;
++	}
++	char *end;
++	*v = strtouq(s, &end, 0);
++	if (end == s) {
++		return false;
++	}
++	*p = end;
++	return true;
++}
++
++static uint32_t
++vl_fnv(uint32_t h, const uint8_t *p, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		h = (h ^ p[i]) * 16777619u;
++	}
++	return h;
++}
++
++static bool
++vl_path_ok(const char *p)
++{
++	size_t n = strlen(p);
++	if (p[0] != '/' || n >= sizeof(vpush.path) || strncmp(p, "/dev/", 5) == 0) {
++		return false;
++	}
++	for (size_t i = 0; i + 2 < n + 1; i++) {
++		if (p[i] == '/' && p[i + 1] == '.' && p[i + 2] == '.' &&
++		    (p[i + 3] == '/' || p[i + 3] == 0)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++vl_push_flush(void)
++{
++	if (vpush.buf_len == 0 || vpush.error) {
++		vpush.buf_len = 0;
++		return;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0;
++	vpush.error = vn_rdwr(UIO_WRITE, vpush.vp, (caddr_t)vpush.buf, (int)vpush.buf_len,
++	    (off_t)(vpush.got - vpush.buf_len), UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (vpush.error == 0 && resid != 0) {
++		vpush.error = EIO;
++	}
++	vpush.buf_len = 0;
++}
++
++static void
++vl_push_finish(const char *why)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vl_push_flush();
++	vnode_close(vpush.vp, FWRITE, ctx);
++	vpush.vp = NULLVP;
++	bool complete = why == NULL && vpush.error == 0 && vpush.got == vpush.size;
++	if (complete && vpush.fnv != vpush.want) {
++		why = "checksum mismatch";
++	} else if (why == NULL && vpush.error) {
++		why = "write error";
++	}
++	int err = 0;
++	if (why == NULL) {
++		err = viva_kern_rename(vpush.tmp, vpush.path);
++		if (err) {
++			why = "rename failed";
++		}
++	}
++	vl.reply_len = vl.reply_pos = 0;
++	if (why == NULL) {
++		vl_reply("push %s: %llu bytes, fnv1a 0x%08x, ok\n", vpush.path, vpush.got, vpush.fnv);
++	} else {
++		vl_reply("push %s: FAILED (%s, error %d): %llu of %llu bytes, fnv1a 0x%08x (expected 0x%08x); left in %s\n",
++		    vpush.path, why, vpush.error ? vpush.error : err, vpush.got, vpush.size,
++		    vpush.fnv, vpush.want, vpush.tmp);
++	}
++	vl.reply_end = true;
++	kfree_data(vpush.buf, VL_PUSH_BUF);
++	vpush.buf = NULL;
++	vpush.active = false;
++}
++
++static void
++vl_push_start(char *rest)
++{
++	uint64_t size, mode, fnv;
++	if (!vl_arg(&rest, &size) || !vl_arg(&rest, &mode) || !vl_arg(&rest, &fnv)) {
++		vl_reply("usage: push SIZE MODE FNV1A PATH\n");
++		return;
++	}
++	while (*rest == ' ') {
++		rest++;
++	}
++	if (size == 0 || size > VL_PUSH_MAX || !vl_path_ok(rest)) {
++		vl_reply("push: bad size or path (at most %llu MiB)\n", VL_PUSH_MAX >> 20);
++		return;
++	}
++	if (rootvnode == NULLVP) {
++		vl_reply("push: no root file system yet\n");
++		return;
++	}
++	strlcpy(vpush.path, rest, sizeof(vpush.path));
++	snprintf(vpush.tmp, sizeof(vpush.tmp), "%s.vivapush", vpush.path);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(vpush.tmp, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW,
++	    (int)(mode & 07777), VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err == ENOENT) {
++		char dir[256];
++		strlcpy(dir, vpush.path, sizeof(dir));
++		for (char *s = dir + 1; *s; s++) {
++			if (*s == '/') {
++				*s = 0;
++				(void)viva_kern_mkdir(dir, 0755);
++				*s = '/';
++			}
++		}
++		err = vnode_open(vpush.tmp, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW,
++		    (int)(mode & 07777), VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	}
++	if (err) {
++		vl_reply("push %s: open error %d\n", vpush.tmp, err);
++		return;
++	}
++	vpush.buf = (uint8_t *)kalloc_data(VL_PUSH_BUF, Z_WAITOK);
++	if (vpush.buf == NULL) {
++		vnode_close(vp, FWRITE, ctx);
++		vl_reply("push: out of memory\n");
++		return;
++	}
++	vpush.vp = vp;
++	vpush.size = size;
++	vpush.got = 0;
++	vpush.fnv = 2166136261u;
++	vpush.want = (uint32_t)fnv;
++	vpush.buf_len = 0;
++	vpush.error = 0;
++	vpush.last_ms = vl_now_ms();
++	vpush.active = true;
++	vl.reply_end = false;
++}
++
++static void
++vl_push_data(void)
++{
++	uint16_t csr = rd16(vl.musb, MUSB_RXCSR);
++	if (!(csr & RXCSR_RXPKTRDY)) {
++		return;
++	}
++	uint32_t n = rd16(vl.musb, MUSB_RXCOUNT);
++	uint32_t left = (uint32_t)MIN(vpush.size - vpush.got, (uint64_t)512u);
++	if (n > left) {
++		n = left;
++	}
++	if (n > VL_PUSH_BUF - vpush.buf_len) {
++		vl_push_flush();
++	}
++	vl_fifo_read(1, vpush.buf + vpush.buf_len, n);
++	wr16(vl.musb, MUSB_RXCSR, 0);
++	vl.rx_pkts++;
++	vpush.fnv = vl_fnv(vpush.fnv, vpush.buf + vpush.buf_len, n);
++	vpush.buf_len += n;
++	vpush.got += n;
++	vpush.last_ms = vl_now_ms();
++	if (vpush.buf_len == VL_PUSH_BUF) {
++		vl_push_flush();
++	}
++	if (vpush.got == vpush.size) {
++		vl_push_finish(NULL);
++	}
++}
++
++static void
++vl_pull_start(char *rest)
++{
++	while (*rest == ' ') {
++		rest++;
++	}
++	if (rest[0] != '/' || rootvnode == NULLVP) {
++		vl_reply("pull: absolute path needed (and a mounted root)\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(rest, FREAD, 0, 0, &vp, ctx);
++	if (err) {
++		vl_reply("pull %s: error %d\n", rest, err);
++		return;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_vtype(vp) != VREG || vnode_getattr(vp, &va, ctx) != 0) {
++		vnode_close(vp, FREAD, ctx);
++		vl_reply("pull %s: not a regular file\n", rest);
++		return;
++	}
++	vpull.vp = vp;
++	vpull.off = 0;
++	vpull.size = va.va_data_size;
++	vpull.fnv = 2166136261u;
++	vpull.active = true;
++	strlcpy(vpush.path, rest, sizeof(vpush.path));
++}
++
++static uint32_t
++vl_pull_chunk(uint8_t *out, uint32_t max)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t n = (uint32_t)MIN((uint64_t)max, vpull.size - vpull.off);
++	int resid = 0, err = 0;
++	if (n > 0) {
++		err = vn_rdwr(UIO_READ, vpull.vp, (caddr_t)out, (int)n, (off_t)vpull.off,
++		    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		n -= (uint32_t)resid;
++	}
++	if (err || n == 0) {
++		vnode_close(vpull.vp, FREAD, ctx);
++		vpull.active = false;
++		vl_reply("pull %s: %llu bytes, fnv1a 0x%08x%s\n", vpush.path, vpull.off, vpull.fnv,
++		    err ? " (read error)" : "");
++		return 0;
++	}
++	vpull.fnv = vl_fnv(vpull.fnv, out, n);
++	vpull.off += n;
++	return n;
++}
++
++static int
++vivalink_open(__unused dev_t dev, __unused int flags, __unused int devtype, proc_t p)
++{
++	lck_mtx_lock(&vl_vivad_mtx);
++	vd_pid = proc_pid(p);
++	lck_mtx_unlock(&vl_vivad_mtx);
++	return 0;
++}
++
++static int
++vivalink_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
++{
++	return 0;
++}
++
++static int
++vivalink_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int err = 0;
++	lck_mtx_lock(&vl_vivad_mtx);
++	vd_readers++;
++	while (vd_cmd_len == 0 && err == 0) {
++		err = msleep(&vd_cmd_len, &vl_vivad_mtx, PCATCH | PSOCK, "vivalink", NULL);
++	}
++	vd_readers--;
++	if (err == 0) {
++		uint32_t n = 0;
++		while (n < vd_cmd_len && vd_cmds[n] != '\n') {
++			n++;
++		}
++		n = MIN(n + 1, vd_cmd_len);
++		uint32_t give = (uint32_t)MIN((user_ssize_t)n, uio_resid(uio));
++		err = uiomove(vd_cmds, (int)give, uio);
++		memmove(vd_cmds, vd_cmds + n, vd_cmd_len - n);
++		vd_cmd_len -= n;
++	}
++	lck_mtx_unlock(&vl_vivad_mtx);
++	return err;
++}
++
++static int
++vivalink_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	char chunk[512];
++	int err = 0;
++	while (err == 0 && uio_resid(uio) > 0) {
++		int n = (int)MIN((user_ssize_t)sizeof(chunk), uio_resid(uio));
++		err = uiomove(chunk, n, uio);
++		if (err) {
++			break;
++		}
++		lck_mtx_lock(&vl_vivad_mtx);
++		for (int i = 0; i < n; i++) {
++			if (vd_out_head - vd_out_tail >= VL_OUT_RING) {
++				vd_out_dropped += (uint64_t)(n - i);
++				break;
++			}
++			vd_out[vd_out_head++ % VL_OUT_RING] = (uint8_t)chunk[i];
++		}
++		lck_mtx_unlock(&vl_vivad_mtx);
++	}
++	return err;
++}
++
++static const struct cdevsw vivalink_cdevsw = {
++	.d_open = vivalink_open, .d_close = vivalink_close,
++	.d_read = vivalink_read, .d_write = vivalink_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
++	.d_ttys = NULL, .d_select = eno_select, .d_mmap = eno_mmap,
++	.d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++vl_vivad_node(void)
++{
++	if (vd_node || rootvnode == NULLVP) {
++		return;
++	}
++	vd_node = true;
++	int major = cdevsw_add(-1, &vivalink_cdevsw);
++	if (major < 0 ||
++	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "vivalink") == NULL) {
++		printf("VIVA LINK: no /dev/vivalink (major %d)\n", major);
++	}
++}
++
++static uint32_t
++vl_vivad_send(const char *text)
++{
++	uint32_t id = 0;
++	lck_mtx_lock(&vl_vivad_mtx);
++	size_t need = strlen(text) + 16;
++	if (vd_readers > 0 && vd_cmd_len + need < sizeof(vd_cmds)) {
++		id = vd_next_id++;
++		vd_cmd_len += (uint32_t)snprintf(vd_cmds + vd_cmd_len,
++		    sizeof(vd_cmds) - vd_cmd_len, "%u %s\n", id, text);
++		wakeup(&vd_cmd_len);
++	}
++	lck_mtx_unlock(&vl_vivad_mtx);
++	return id;
++}
++
++static uint32_t
++vl_vivad_out(uint8_t *out, uint32_t max)
++{
++	lck_mtx_lock(&vl_vivad_mtx);
++	uint32_t n = MIN(max, vd_out_head - vd_out_tail);
++	for (uint32_t i = 0; i < n; i++) {
++		out[i] = vd_out[vd_out_tail++ % VL_OUT_RING];
++	}
++	lck_mtx_unlock(&vl_vivad_mtx);
++	return n;
++}
++
++static void
++vl_command(void)
++{
++	char *c = vl.cmd, *rest;
++	uint64_t a, v, b, cnt;
++
++	vl.cmds++;
++	vl.reply_len = vl.reply_pos = 0;
++	vl.reply_end = true;
++	while (*c == ' ') {
++		c++;
++	}
++	for (rest = c; *rest && *rest != ' '; rest++) {
++	}
++	size_t len = (size_t)(rest - c);
++#define IS(word) (len == sizeof(word) - 1 && strncmp(c, word, len) == 0)
++	if (IS("ping")) {
++		vl_reply("pong\n");
++	} else if (IS("stat")) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		vl_reply("uptime %llu ms, %s speed, address %u, vivad pid %d\n", ns / NSEC_PER_MSEC,
++		    vl.hs ? "high" : "full", rd8(vl.musb, MUSB_FADDR), vd_pid);
++		vl_reply("log: total %llu bytes, sent up to %llu (%llu bytes this link)\n",
++		    sweet_log_position(), vl.log_pos, vl.log_bytes);
++		vl_reply("usb: %llu resets, %llu setups, %llu commands, %llu IN packets, %llu OUT packets\n",
++		    vl.resets, vl.setups, vl.cmds, vl.tx_pkts, vl.rx_pkts);
++	} else if (IS("peek") && vl_arg(&rest, &a)) {
++		uint64_t words = 1;
++		(void)vl_arg(&rest, &words);
++		words = MIN(MAX(words, 1ull), 64ull);
++		a &= ~3ull;
++		if (vl_pa_forbidden(a, words * 4ull)) {
++			vl_reply("peek: refused forbidden EMI-MPU range 0x%08llx\n", a);
++		} else {
++			for (uint64_t i = 0; i < words; i++) {
++				if (i % 4 == 0) {
++					vl_reply("%s%010llx:", i ? "\n" : "", a + 4 * i);
++				}
++				vl_reply(" %08x", ml_phys_read_word_64(a + 4 * i));
++			}
++			vl_reply("\n");
++		}
++	} else if (IS("poke") && vl_arg(&rest, &a) && vl_arg(&rest, &v)) {
++		a &= ~3ull;
++		if (vl_pa_forbidden(a, 4ull)) {
++			vl_reply("poke: refused forbidden EMI-MPU range 0x%08llx\n", a);
++		} else {
++			ml_phys_write_word_64(a, (unsigned int)v);
++			vl_reply("%010llx <- %08x, reads %08x\n", a, (unsigned int)v,
++			    ml_phys_read_word_64(a));
++		}
++	} else if (IS("pmic") && vl_arg(&rest, &a)) {
++		uint64_t words = 1;
++		(void)vl_arg(&rest, &words);
++		words = MIN(MAX(words, 1ull), 32ull);
++		if (g_pwrap_read_fn == NULL) {
++			vl_reply("pmic: pwrap not ready\n");
++		} else {
++			for (uint64_t i = 0; i < words; i++) {
++				uint32_t reg = (uint32_t)(a + 2 * i), val = 0;
++				int err = g_pwrap_read_fn(reg, &val);
++				if (err) {
++					vl_reply("pmic 0x%04x: error %d\n", reg, err);
++					break;
++				}
++				vl_reply("0x%04x: 0x%04x\n", reg, val & 0xffffu);
++			}
++		}
++	} else if ((IS("i2c") || IS("i2c8")) && vl_arg(&rest, &b) && vl_arg(&rest, &a)) {
++		bool reg8 = IS("i2c8");
++		uint64_t reg = 0;
++		cnt = 1;
++		if (g_i2c_xfer_fn == NULL) {
++			vl_reply("i2c: controller not ready\n");
++		} else if (!vl_arg(&rest, &reg)) {
++			vl_reply("usage: i2c[8] BUS ADDR REG [LEN]\n");
++		} else {
++			(void)vl_arg(&rest, &cnt);
++			cnt = MIN(MAX(cnt, 1ull), 64ull);
++			uint8_t wbuf[2], rbuf[64];
++			uint32_t wlen = reg8 ? 1u : 2u;
++			if (reg8) {
++				wbuf[0] = (uint8_t)reg;
++			} else {
++				wbuf[0] = (uint8_t)(reg >> 8);
++				wbuf[1] = (uint8_t)reg;
++			}
++			int err = g_i2c_xfer_fn((int)b, (uint8_t)a, wbuf, wlen, rbuf, (uint32_t)cnt);
++			if (err) {
++				vl_reply("i2c bus %llu addr 0x%02llx reg 0x%llx: error %d\n",
++				    b, a, reg, err);
++			} else {
++				vl_reply("i2c%llu 0x%02llx[0x%llx]:", b, a, reg);
++				for (uint64_t i = 0; i < cnt; i++) {
++					vl_reply(" %02x", rbuf[i]);
++				}
++				vl_reply("\n");
++			}
++		}
++	} else if (IS("push")) {
++		vl_push_start(rest);
++	} else if (IS("pull")) {
++		vl_pull_start(rest);
++	} else if (IS("run") || IS("vivad")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		char line[512];
++		snprintf(line, sizeof(line), "%s%s", IS("run") ? "run " : "", rest);
++		uint32_t id = vl_vivad_send(line);
++		if (id == 0) {
++			vl_reply("vivad: not listening (readers %u)\n", vd_readers);
++		} else {
++			vl_reply("queued %u\n", id);
++		}
++	} else if (IS("rewind")) {
++		uint64_t log_total = sweet_log_position(), back = UINT64_MAX;
++		(void)vl_arg(&rest, &back);
++		vl.log_pos = back >= log_total ? 0 : log_total - back;
++		vl_reply("log rewound to %llu\n", vl.log_pos);
++	} else if (IS("panic")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		panic("VIVA LINK: panic command: %s", rest);
++	} else if (IS("reboot")) {
++		printf("VIVA LINK: reboot (WDT_MODE 0x%08x)\n", rd32(vl.toprgu, WDT_MODE));
++		for (;;) {
++			wr32(vl.toprgu, WDT_SWRST, WDT_SWRST_KEY);
++			delay(5000);
++		}
++	} else if (IS("help")) {
++		vl_reply("ping | stat | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | rewind | panic | reboot\n");
++	} else {
++		vl_reply("unknown command: %s (try help)\n", c);
++	}
++#undef IS
++}
++
++static bool
++vl_tx(void)
++{
++	static uint8_t pkt[512];
++	uint16_t csr = rd16(vl.musb, MUSB_TXCSR);
++	if (csr & (TXCSR_UNDERRUN | TXCSR_SENTSTALL)) {
++		wr16(vl.musb, MUSB_TXCSR, TXCSR_MODE);
++		csr = rd16(vl.musb, MUSB_TXCSR);
++	}
++	if (csr & (TXCSR_TXPKTRDY | TXCSR_FIFONOTEMPTY)) {
++		return false;
++	}
++	uint32_t room = vl_mps() - 4u, n = 0;
++	uint8_t type = 0;
++	if (vpull.active && (n = vl_pull_chunk(pkt + 4, room)) > 0) {
++		type = 'F';
++	} else if (vl.reply_pos < vl.reply_len) {
++		n = MIN(room, vl.reply_len - vl.reply_pos);
++		memcpy(pkt + 4, vl.reply + vl.reply_pos, n);
++		vl.reply_pos += n;
++		type = 'R';
++	} else if (vl.reply_end) {
++		vl.reply_end = false;
++		n = 0;
++		type = 'E';
++	} else if ((n = vl_vivad_out(pkt + 4, room)) > 0) {
++		type = 'O';
++	} else {
++		n = sweet_log_copy(&vl.log_pos, (char *)pkt + 4, room);
++		if (n == 0) {
++			return false;
++		}
++		vl.log_bytes += n;
++		type = 'L';
++	}
++	pkt[0] = 'V';
++	pkt[1] = type;
++	pkt[2] = (uint8_t)n;
++	pkt[3] = (uint8_t)(n >> 8);
++	vl_fifo_write(1, pkt, n + 4u);
++	wr16(vl.musb, MUSB_TXCSR, TXCSR_MODE | TXCSR_TXPKTRDY);
++	vl.tx_pkts++;
++	return true;
++}
++
++static void
++vl_rx(void)
++{
++	if (vpush.active) {
++		vl_push_data();
++		if (vpush.active && vl_now_ms() - vpush.last_ms > VL_PUSH_IDLE_MS) {
++			vl_push_finish("timeout");
++		}
++		return;
++	}
++	uint16_t csr = rd16(vl.musb, MUSB_RXCSR);
++	if (!(csr & RXCSR_RXPKTRDY)) {
++		return;
++	}
++	uint32_t n = MIN((uint32_t)rd16(vl.musb, MUSB_RXCOUNT), (uint32_t)sizeof(vl.cmd) - 1u);
++	vl_fifo_read(1, (uint8_t *)vl.cmd, n);
++	wr16(vl.musb, MUSB_RXCSR, 0);
++	vl.rx_pkts++;
++	while (n > 0 && (vl.cmd[n - 1] == '\n' || vl.cmd[n - 1] == '\r' || vl.cmd[n - 1] == 0)) {
++		n--;
++	}
++	vl.cmd[n] = 0;
++	if (vl.reply_pos < vl.reply_len || vl.reply_end) {
++		return;
++	}
++	printf("VIVA LINK: command \"%s\"\n", vl.cmd);
++	vl_command();
++}
++
++static void
++vl_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		vl_vivad_node();
++		uint8_t usb = rd8(vl.musb, MUSB_INTRUSB);
++		uint16_t tx = rd16(vl.musb, MUSB_INTRTX);
++		uint16_t rx = rd16(vl.musb, MUSB_INTRRX);
++		if (usb) {
++			wr8(vl.musb, MUSB_INTRUSB, usb);
++		}
++		if (tx) {
++			wr16(vl.musb, MUSB_INTRTX, tx);
++		}
++		if (rx) {
++			wr16(vl.musb, MUSB_INTRRX, rx);
++		}
++		if (usb & INTR_RESET) {
++			vl.resets++;
++			vl.ep0 = EP0_IDLE;
++			vl.new_addr = 0;
++			vl.configured = false;
++			vl.hs = (rd8(vl.musb, MUSB_POWER) & POWER_HSMODE) != 0;
++			wr8(vl.musb, MUSB_FADDR, 0);
++			printf("VIVA LINK: bus reset (%s speed)\n", vl.hs ? "high" : "full");
++		}
++		if (usb & INTR_DISCON) {
++			vl.configured = false;
++		}
++		wr8(vl.musb, MUSB_INDEX, 0);
++		if ((tx & 1) || (vl.ep0 == EP0_IDLE && (rd16(vl.musb, MUSB_CSR0) & CSR0_RXPKTRDY))) {
++			vl_ep0();
++		}
++		if (vl.configured) {
++			wr8(vl.musb, MUSB_INDEX, 1);
++			vl_rx();
++			for (int i = 0; i < 64; i++) {
++				if (!vl_tx()) {
++					delay(20);
++					if (!vl_tx()) {
++						break;
++					}
++				}
++			}
++			wr8(vl.musb, MUSB_INDEX, 0);
++		}
++		vl_sleep_ms(1);
++	}
++}
++
++static void
++mt6789_usb_enable_clocks(vm_offset_t topck, vm_offset_t infra, vm_offset_t apmixed)
++{
++	uint32_t pwr = rd32(apmixed, USBPLL_PWR);
++	if (!(pwr & USBPLL_EN)) {
++		set32(apmixed, USBPLL_PWR, USBPLL_PWR_ON);
++		delay(2);
++		clr32(apmixed, USBPLL_PWR, USBPLL_ISO_EN);
++		delay(2);
++		set32(apmixed, USBPLL_PWR, USBPLL_EN);
++		delay(25);
++		set32(apmixed, USBPLL_CON0, USBPLL_RST_BAR);
++	}
++	if (rd32(topck, CLK_CFG_9) & CLK_USB_TOP_GATE_BIT) {
++		wr32(topck, CLK_CFG_9_CLR, CLK_USB_TOP_GATE_BIT);
++		wr32(topck, CLK_CFG_UPDATE1, CLK_USB_TOP_UPD_BIT);
++	}
++	if (rd32(infra, INFRA_CG_STA2) & INFRA_SSUSB_BIT) {
++		wr32(infra, INFRA_CG_CLR2, INFRA_SSUSB_BIT);
++	}
++	__builtin_arm_dsb(0xf);
++	delay(50);
++}
++
++static void
++mt6789_tphy_v2_power_on(vm_offset_t com)
++{
++	set32(com, U3P_USBPHYACR0, PA0_INTR_EN);
++
++	uint32_t acr1 = rd32(com, U3P_USBPHYACR1);
++	acr1 &= ~(PA1_VRT_MASK | PA1_TERM_MASK);
++	acr1 |= PA1_VRT_VAL | PA1_TERM_VAL;
++	wr32(com, U3P_USBPHYACR1, acr1);
++
++	clr32(com, U3P_USBPHYACR5, PA5_HS_100U_U3_EN);
++
++	uint32_t acr6 = rd32(com, U3P_USBPHYACR6);
++	acr6 &= ~(PA6_BC11_SW_EN | PA6_REV6_MASK | PA6_DISCTH_MASK | PA6_SQTH_MASK);
++	acr6 |= PA6_OTG_VBUSCMP_EN | PA6_REV6_VAL | PA6_REV4_EN | PA6_DISCTH_VAL | PA6_SQTH_VAL;
++	wr32(com, U3P_USBPHYACR6, acr6);
++
++	clr32(com, U3P_USBPHYACR3, PA3_PUPD_BIST_EN | PA3_EN_PU_DP);
++	clr32(com, U3P_U2PHYACR4, P2C_GPIO_CTR_MSK);
++
++	set32(com, U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
++	clr32(com, U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
++	set32(com, U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
++	delay(30);
++	clr32(com, U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM | P2C_RG_SUSPENDM);
++	clr32(com, U3P_U2PHYDTM0, P2C_FORCE_UART_EN | P2C_DTM0_CLEAR_MASK);
++
++	clr32(com, U3P_U2PHYDTM1, P2C_RG_UART_EN | P2C_RG_SESSEND);
++	set32(com, U3P_U2PHYDTM1, P2C_DTM1_DEVICE_MASK);
++	delay(800);
++	delay(1000);
++}
++
++static void
++viva_link_start(vm_offset_t tphy_com, vm_offset_t musb)
++{
++	thread_t thread;
++
++	vl.musb = musb;
++	vl.toprgu = ml_io_map(TOPRGU_PA, 0x1000);
++	vl.log_pos = 0;
++
++	mt6789_tphy_v2_power_on(tphy_com);
++	printf("VIVA LINK: tphy-v2 acr1 0x%08x acr6 0x%08x dtm0 0x%08x dtm1 0x%08x\n",
++	    rd32(tphy_com, U3P_USBPHYACR1), rd32(tphy_com, U3P_USBPHYACR6),
++	    rd32(tphy_com, U3P_U2PHYDTM0), rd32(tphy_com, U3P_U2PHYDTM1));
++
++	wr8(musb, MUSB_POWER, rd8(musb, MUSB_POWER) & (uint8_t)~POWER_SOFTCONN);
++	for (uint32_t ch = 0; ch < 8; ch++) {
++		wr32(musb, MUSB_HSDMA_CTRL(ch), 0);
++	}
++	wr8(musb, MUSB_SWRST, 0x03);
++	delay(50);
++	wr8(musb, MUSB_SWRST, 0x00);
++
++	wr32(musb, MTK_L1INTM, 0);
++	wr8(musb, MUSB_INTRUSBE, 0);
++	wr16(musb, MUSB_INTRTXE, 0);
++	wr16(musb, MUSB_INTRRXE, 0);
++	wr8(musb, MUSB_INTRUSB, rd8(musb, MUSB_INTRUSB));
++	wr16(musb, MUSB_INTRTX, rd16(musb, MUSB_INTRTX));
++	wr16(musb, MUSB_INTRRX, rd16(musb, MUSB_INTRRX));
++	wr8(musb, MUSB_FADDR, 0);
++	wr8(musb, MUSB_INDEX, 0);
++	wr16(musb, MUSB_INTRTXE, 0x0003);
++	wr16(musb, MUSB_INTRRXE, 0x0002);
++	wr8(musb, MUSB_INTRUSBE, INTR_RESET | INTR_RESUME | INTR_SUSPEND | INTR_DISCON);
++	wr8(musb, MUSB_DEVCTL, rd8(musb, MUSB_DEVCTL) | DEVCTL_SESSION);
++	wr8(musb, MUSB_POWER, POWER_HSENAB | POWER_SOFTCONN);
++	printf("VIVA LINK: connected (power 0x%02x devctl 0x%02x), waiting for host\n",
++	    rd8(musb, MUSB_POWER), rd8(musb, MUSB_DEVCTL));
++
++	if (kernel_thread_start(vl_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++void
++viva_usb_probe(void)
++{
++	static bool started;
++	uint32_t mode = 0;
++
++	if (started) {
++		return;
++	}
++	PE_parse_boot_argn("vivausb", &mode, sizeof(mode));
++	if (mode == 0) {
++		return;
++	}
++	started = true;
++
++	uint64_t musb_pa = MUSB_DEFAULT_PA, musb_sz = MUSB_DEFAULT_SIZE;
++	uint64_t tphy_pa = TPHY_DEFAULT_PA, tphy_sz = TPHY_DEFAULT_SIZE;
++	(void)vl_dt_reg_idx("/arm-io/usb", 0, &musb_pa, &musb_sz);
++	if (!vl_dt_reg_idx("/arm-io/usb", 1, &tphy_pa, &tphy_sz)) {
++		(void)vl_dt_reg_idx("/arm-io/usb-phy", 0, &tphy_pa, &tphy_sz);
++	}
++
++	vm_offset_t topck = ml_io_map(TOPCKGEN_PA, 0x1000);
++	vm_offset_t infra = ml_io_map(INFRA_AO_PA, 0x1000);
++	vm_offset_t apmixed = ml_io_map(APMIXED_PA, 0x1000);
++	vm_offset_t tphy_base = ml_io_map((vm_offset_t)tphy_pa, (vm_size_t)tphy_sz);
++	vm_offset_t musb = ml_io_map((vm_offset_t)musb_pa, (vm_size_t)musb_sz);
++	if (!topck || !infra || !apmixed || !tphy_base || !musb) {
++		printf("VIVA USB: ml_io_map failed\n");
++		return;
++	}
++
++	uint32_t cg0 = rd32(infra, INFRA_CG_STA0);
++	uint32_t cg1 = rd32(infra, INFRA_CG_STA1);
++	uint32_t cg2 = rd32(infra, INFRA_CG_STA2);
++	uint32_t cg3 = rd32(infra, INFRA_CG_STA3);
++	uint32_t cg4 = rd32(infra, INFRA_CG_STA4);
++	uint32_t cg5 = rd32(infra, INFRA_CG_STA5);
++	uint32_t cfg9 = rd32(topck, CLK_CFG_9);
++	uint32_t pll_con0 = rd32(apmixed, USBPLL_CON0);
++	uint32_t pll_pwr = rd32(apmixed, USBPLL_PWR);
++
++	printf("VIVA USB: mt6789 cg %08x %08x %08x %08x %08x %08x cfg9 %08x usbpll %08x/%08x\n",
++	    cg0, cg1, cg2, cg3, cg4, cg5, cfg9, pll_con0, pll_pwr);
++
++	if (mode >= 3) {
++		mt6789_usb_enable_clocks(topck, infra, apmixed);
++	} else if ((cg2 & INFRA_SSUSB_BIT) || (cfg9 & CLK_USB_TOP_GATE_BIT)) {
++		printf("VIVA USB: SSUSB gated (cg2 0x%08x cfg9 0x%08x), skipping MMIO probe\n",
++		    cg2, cfg9);
++		return;
++	}
++
++	vm_offset_t com = tphy_base + TPHY_COM_OFF;
++	uint32_t acr0 = rd32(com, U3P_USBPHYACR0);
++	uint32_t acr1 = rd32(com, U3P_USBPHYACR1);
++	uint32_t acr6 = rd32(com, U3P_USBPHYACR6);
++	uint32_t acr4 = rd32(com, U3P_U2PHYACR4);
++	uint32_t dtm0 = rd32(com, U3P_U2PHYDTM0);
++	uint32_t dtm1 = rd32(com, U3P_U2PHYDTM1);
++
++	uint16_t hwvers = rd16(musb, MUSB_HWVERS);
++	uint8_t epinfo = rd8(musb, MUSB_EPINFO);
++	uint8_t faddr = rd8(musb, MUSB_FADDR);
++	uint8_t power = rd8(musb, MUSB_POWER);
++	uint8_t devctl = rd8(musb, MUSB_DEVCTL);
++	uint8_t intrusbe = rd8(musb, MUSB_INTRUSBE);
++	uint16_t txe = rd16(musb, MUSB_INTRTXE);
++	uint16_t rxe = rd16(musb, MUSB_INTRRXE);
++	uint32_t l1intm = rd32(musb, MTK_L1INTM);
++
++	printf("VIVA USB: tphy@0x%llx+0x300 acr0=%08x acr1=%08x acr6=%08x acr4=%08x dtm0=%08x dtm1=%08x\n",
++	    tphy_pa, acr0, acr1, acr6, acr4, dtm0, dtm1);
++	printf("VIVA USB: musb@0x%llx hwvers=%04x epinfo=%02x faddr=%02x power=%02x devctl=%02x ie=%02x/%04x/%04x l1m=%08x\n",
++	    musb_pa, hwvers, epinfo, faddr, power, devctl, intrusbe, txe, rxe, l1intm);
++
++	if (mode == 2) {
++		panic("VIVA USB mt6789: cg2=%08x cfg9=%08x pll=%08x/%08x dtm=%08x/%08x musb=%04x/%02x pwr=%02x ctl=%02x",
++		    cg2, cfg9, pll_con0, pll_pwr, dtm0, dtm1, hwvers, epinfo, power, devctl);
++	}
++	if (mode == 3) {
++		viva_link_start(com, musb);
++	}
++}
++#endif
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -681,6 +681,11 @@
+ 	bsd_init_kprintf("calling bsd_bufferinit\n");
+ 	bsd_bufferinit();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void viva_usb_probe(void);
++	viva_usb_probe();
++#endif
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
+@@ -869,7 +874,9 @@
+ 	inittodr(0);
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void viva_usb_probe(void);
+ 	extern void sweet_ufs_early_probe(void);
++	viva_usb_probe();
+ 	sweet_ufs_early_probe();
+ #endif
+ 
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9705,6 +9705,17 @@
+ 	           uap->tofd, uap->to, UIO_USERSPACE, 0);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int viva_kern_rename(const char *from, const char *to);
++
++int
++viva_kern_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
++#endif
++
+ /*
+  * Make a directory file.
+  *
+@@ -14579,3 +14590,16 @@
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int viva_kern_mkdir(const char *path, int mode);
++
++int
++viva_kern_mkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++#endif

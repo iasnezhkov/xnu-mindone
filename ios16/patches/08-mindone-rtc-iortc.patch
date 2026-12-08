@@ -1,0 +1,146 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -18,7 +18,24 @@
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	void getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs) APPLE_KEXT_OVERRIDE;
++	void setUTCTimeOfDay(clock_sec_t secs, clock_nsec_t nsecs) APPLE_KEXT_OVERRIDE;
+ };
++
++extern "C" int viva_rtc_read(uint64_t *secs);
++
++void
++SweetPlatformExpert::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
++{
++	uint64_t s = 0;
++	*secs = viva_rtc_read(&s) == 0 ? (clock_sec_t)s : 0;
++	*nsecs = 0;
++}
++
++void
++SweetPlatformExpert::setUTCTimeOfDay(__unused clock_sec_t secs, __unused clock_nsec_t nsecs)
++{
++}
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+ 
+@@ -31,6 +48,19 @@
+ 	}
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
++	bool has_pwrap = false;
++	IORegistryEntry *armio = provider->childFromPath("arm-io", gIODTPlane);
++	if (armio != NULL) {
++		IORegistryEntry *pwrap = armio->childFromPath("pwrap", gIODTPlane);
++		if (pwrap != NULL) {
++			has_pwrap = true;
++			pwrap->release();
++		}
++		armio->release();
++	}
++	if (!has_pwrap) {
++		publishResource("IORTC");
++	}
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/arm/VivaPwrap.cpp b/iokit/Kernel/arm/VivaPwrap.cpp
+--- a/iokit/Kernel/arm/VivaPwrap.cpp
++++ b/iokit/Kernel/arm/VivaPwrap.cpp
+@@ -236,16 +236,64 @@
+ 	return (now & mask) == value ? kIOReturnSuccess : kIOReturnIOError;
+ }
+ 
++#define RTC_BASE 0x588u
++
++static uint64_t
++days_from_civil(int64_t y, uint32_t m, uint32_t d)
++{
++	y -= m <= 2;
++	int64_t era = (y >= 0 ? y : y - 399) / 400;
++	uint64_t yoe = (uint64_t)(y - era * 400);
++	uint64_t doy = (153u * (m + (m > 2 ? -3u : 9u)) + 2u) / 5u + d - 1u;
++	uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
++	return (uint64_t)(era * 146097 + (int64_t)doe - 719468);
++}
++
++extern "C" int
++viva_rtc_read(uint64_t *secs)
++{
++	static const uint32_t off[6] = { 0x0a, 0x0c, 0x0e, 0x10, 0x14, 0x16 };
++	static const uint32_t mask[6] = { 0x3f, 0x3f, 0x1f, 0x1f, 0x0f, 0x7f };
++	uint32_t v[6], again = 0;
++	if (gVivaPwrap == NULL || secs == NULL) {
++		return -1;
++	}
++	for (int tries = 0; tries < 3; tries++) {
++		for (int i = 0; i < 6; i++) {
++			if (viva_pwrap_usb_read(RTC_BASE + off[i], &v[i]) != 0) {
++				return -1;
++			}
++			v[i] &= mask[i];
++		}
++		if (viva_pwrap_usb_read(RTC_BASE + off[0], &again) != 0) {
++			return -1;
++		}
++		if ((again & mask[0]) == v[0]) {
++			break;
++		}
++	}
++	uint32_t year = 1968u + v[5];
++	if (v[0] > 59u || v[1] > 59u || v[2] > 23u || v[3] < 1u || v[3] > 31u ||
++	    v[4] < 1u || v[4] > 12u || year < 2020u) {
++		return -2;
++	}
++	*secs = days_from_civil(year, v[4], v[3]) * 86400ull +
++	    (uint64_t)v[2] * 3600ull + (uint64_t)v[1] * 60ull + (uint64_t)v[0];
++	return 0;
++}
++
+ bool
+ VivaPwrap::start(IOService *provider)
+ {
+ 	if (!IOService::start(provider)) {
++		publishResource("IORTC");
+ 		return false;
+ 	}
+ 	fMap = provider->mapDeviceMemoryWithIndex(0);
+ 	fLock = IOLockAlloc();
+ 	if (fMap == NULL || fLock == NULL) {
+ 		IOLog("VIVA PWRAP: map/lock failed\n");
++		publishResource("IORTC");
+ 		return false;
+ 	}
+ 	fRegs = (vm_offset_t)fMap->getVirtualAddress();
+@@ -253,6 +301,7 @@
+ 	uint32_t sta = rd32(PWRAP_SWINF_2_STA);
+ 	if (!(sta & PWRAP_STATE_INIT_DONE1)) {
+ 		IOLog("VIVA PWRAP: MT6789 SWINF_2 not initialized (sta 0x%08x)\n", sta);
++		publishResource("IORTC");
+ 		return false;
+ 	}
+ 	uint32_t dew = 0, hwcid = 0, top = 0;
+@@ -262,6 +311,7 @@
+ 	if (r1 != kIOReturnSuccess || dew != VIVA_PMIC_DEW_TEST_VAL || r2 != kIOReturnSuccess) {
+ 		IOLog("VIVA PWRAP: read test failed (r1 0x%x dew 0x%04x r2 0x%x hwcid 0x%04x)\n",
+ 		    r1, dew, r2, hwcid);
++		publishResource("IORTC");
+ 		return false;
+ 	}
+ 	gVivaPwrap = this;
+@@ -269,6 +319,13 @@
+ 	IOLog("VIVA PWRAP: MT6789 ARB SWINF_2 ready (sta 0x%08x hwcid 0x%04x top 0x%04x)\n",
+ 	    sta, hwcid, top);
+ 	registerService();
++	uint64_t now = 0;
++	if (viva_rtc_read(&now) == 0) {
++		IOLog("VIVA RTC: %llu s since 1970 (UTC)\n", now);
++	} else {
++		IOLog("VIVA RTC: unavailable, calendar stays at 1970\n");
++	}
++	publishResource("IORTC");
+ 	VivaDTNub::publishChildren(this, provider);
+ 	return true;
+ }

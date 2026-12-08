@@ -1,0 +1,1253 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 059f136..cb42e12 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/viva_usb.c			standard
++bsd/dev/viva_usb_host.c			standard
+ bsd/dev/viva_wifi.c			standard
+ bsd/dev/viva_wpa.c			standard
+ bsd/dev/viva_wlan.c			standard
+diff --git a/bsd/dev/viva_usb.c b/bsd/dev/viva_usb.c
+index c9d6ab4..51e7583 100644
+--- a/bsd/dev/viva_usb.c
++++ b/bsd/dev/viva_usb.c
+@@ -30,6 +30,8 @@ extern void viva_gpu_link(const char *args, char *out, size_t outLen);
+ extern void viva_disp_link(const char *args, char *out, size_t outLen);
+ extern void viva_cpufreq_link(const char *args, char *out, size_t outLen);
+ extern void viva_wifi_link(const char *args, char *out, size_t outLen);
++extern void viva_kbd_link(const char *args, char *out, size_t outLen);
++extern void viva_usb_host_start(vm_offset_t tphy_com, vm_offset_t musb, int dual_role);
+ extern void sweet_ps(const char *arg, char *out, size_t len);
+ extern void sweet_kill(const char *arg, char *out, size_t len);
+ extern int sweet_console_muted;
+@@ -53,6 +55,15 @@ viva_usb_set_i2c_xfer(int (*fn)(int, uint8_t, const uint8_t *, uint32_t, uint8_t
+ 	g_i2c_xfer_fn = fn;
+ }
+ 
++int
++viva_usb_i2c_xfer(int bus, uint8_t addr, const uint8_t *tx, uint32_t tx_len, uint8_t *rx, uint32_t rx_len)
++{
++	if (g_i2c_xfer_fn == NULL) {
++		return -19;
++	}
++	return g_i2c_xfer_fn(bus, addr, tx, tx_len, rx, rx_len);
++}
++
+ #define TOPCKGEN_PA             0x10000000u
+ #define CLK_CFG_UPDATE1         0x008u
+ #define CLK_CFG_9               0x0a0u
+@@ -1120,6 +1131,14 @@ vl_command(void)
+ 		wifi_reply[0] = 0;
+ 		viva_wifi_link(rest, wifi_reply, sizeof(wifi_reply));
+ 		vl_reply("%s", wifi_reply);
++	} else if (IS("kbd")) {
++		while (*rest == ' ') {
++			rest++;
++		}
++		static char kbd_reply[512];
++		kbd_reply[0] = 0;
++		viva_kbd_link(rest, kbd_reply, sizeof(kbd_reply));
++		vl_reply("%s", kbd_reply);
+ 	} else if (IS("console")) {
+ 		while (*rest == ' ') {
+ 			rest++;
+@@ -1131,7 +1150,7 @@ vl_command(void)
+ 		}
+ 		vl_reply("console %s\n", sweet_console_muted ? "off" : "on");
+ 	} else if (IS("help")) {
+-		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | wifi [status|detect|on|wmt|fw|cap|init|scan|up|join|leave|sta|ring|off] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
++		vl_reply("ping | stat | gpu [ARGS] | disp [regs|kv|scanout|flip|early|hz] | cpu [status|kv|gov|set|max|fast|boost|bg|reset] | wifi [status|detect|on|wmt|fw|cap|init|scan|up|join|leave|sta|ring|off] | kbd [status|HEX [0|1]|type TXT] | console [on|off] | peek PA [N] | poke PA VAL | pmic REG [N] | i2c[8] BUS ADDR REG [N] | push | pull | run | vivad | ps [NAME|PID] | kill PID [SIG] | rewind | panic | reboot\n");
+ 	} else {
+ 		vl_reply("unknown command: %s (try help)\n", c);
+ 	}
+@@ -1214,10 +1233,21 @@ vl_rx(void)
+ 	vl_command();
+ }
+ 
++static LCK_GRP_DECLARE(vl_lck_grp, "viva_usb_link");
++static LCK_MTX_DECLARE(vl_bus_mtx, &vl_lck_grp);
++static volatile bool g_vl_running;
++static bool g_vl_thread_started;
++
+ static void
+ vl_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	for (;;) {
++		lck_mtx_lock(&vl_bus_mtx);
++		if (!g_vl_running) {
++			lck_mtx_unlock(&vl_bus_mtx);
++			vl_sleep_ms(50);
++			continue;
++		}
+ 		vl_vivad_node();
+ 		uint8_t usb = rd8(vl.musb, MUSB_INTRUSB);
+ 		uint16_t tx = rd16(vl.musb, MUSB_INTRTX);
+@@ -1263,6 +1293,7 @@ vl_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 			wr8(vl.musb, MUSB_INDEX, 0);
+ 		}
++		lck_mtx_unlock(&vl_bus_mtx);
+ 		vl_sleep_ms(1);
+ 	}
+ }
+@@ -1324,14 +1355,31 @@ mt6789_tphy_v2_power_on(vm_offset_t com)
+ 	delay(1000);
+ }
+ 
+-static void
+-viva_link_start(vm_offset_t tphy_com, vm_offset_t musb)
++void
++viva_usb_device_deactivate(vm_offset_t musb)
++{
++	g_vl_running = false;
++	lck_mtx_lock(&vl_bus_mtx);
++	vl.configured = false;
++	vl.ep0 = EP0_IDLE;
++	wr8(musb, MUSB_POWER, rd8(musb, MUSB_POWER) & (uint8_t)~POWER_SOFTCONN);
++	wr8(musb, MUSB_DEVCTL, 0);
++	lck_mtx_unlock(&vl_bus_mtx);
++}
++
++void
++viva_usb_device_activate(vm_offset_t tphy_com, vm_offset_t musb)
+ {
+ 	thread_t thread;
+ 
++	lck_mtx_lock(&vl_bus_mtx);
+ 	vl.musb = musb;
+-	vl.toprgu = ml_io_map(TOPRGU_PA, 0x1000);
+-	vl.log_pos = 0;
++	if (!vl.toprgu) {
++		vl.toprgu = ml_io_map(TOPRGU_PA, 0x1000);
++	}
++	vl.configured = false;
++	vl.ep0 = EP0_IDLE;
++	vl.new_addr = 0;
+ 
+ 	mt6789_tphy_v2_power_on(tphy_com);
+ 	printf("VIVA LINK: tphy-v2 acr1 0x%08x acr6 0x%08x dtm0 0x%08x dtm1 0x%08x\n",
+@@ -1360,14 +1408,33 @@ viva_link_start(vm_offset_t tphy_com, vm_offset_t musb)
+ 	wr8(musb, MUSB_INTRUSBE, INTR_RESET | INTR_RESUME | INTR_SUSPEND | INTR_DISCON);
+ 	wr8(musb, MUSB_DEVCTL, rd8(musb, MUSB_DEVCTL) | DEVCTL_SESSION);
+ 	wr8(musb, MUSB_POWER, POWER_HSENAB | POWER_SOFTCONN);
++	g_vl_running = true;
+ 	printf("VIVA LINK: connected (power 0x%02x devctl 0x%02x), waiting for host\n",
+ 	    rd8(musb, MUSB_POWER), rd8(musb, MUSB_DEVCTL));
+ 
+-	if (kernel_thread_start(vl_thread, NULL, &thread) == KERN_SUCCESS) {
+-		thread_deallocate(thread);
++	bool start_thread = !g_vl_thread_started;
++	if (start_thread) {
++		g_vl_thread_started = true;
++	}
++	lck_mtx_unlock(&vl_bus_mtx);
++	if (start_thread) {
++		if (kernel_thread_start(vl_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			lck_mtx_lock(&vl_bus_mtx);
++			g_vl_thread_started = false;
++			lck_mtx_unlock(&vl_bus_mtx);
++		}
+ 	}
+ }
+ 
++static void
++viva_link_start(vm_offset_t tphy_com, vm_offset_t musb)
++{
++	vl.log_pos = 0;
++	viva_usb_device_activate(tphy_com, musb);
++}
++
+ void
+ viva_usb_probe(void)
+ {
+@@ -1450,6 +1517,12 @@ viva_usb_probe(void)
+ 	}
+ 	if (mode == 3) {
+ 		viva_link_start(com, musb);
++	} else if (mode == 4) {
++		mt6789_tphy_v2_power_on(com);
++		viva_usb_host_start(com, musb, 0);
++	} else if (mode == 5) {
++		mt6789_tphy_v2_power_on(com);
++		viva_usb_host_start(com, musb, 1);
+ 	}
+ }
+ #endif
+diff --git a/bsd/dev/viva_usb_host.c b/bsd/dev/viva_usb_host.c
+new file mode 100644
+index 0000000..eb16fcb
+--- /dev/null
++++ b/bsd/dev/viva_usb_host.c
+@@ -0,0 +1,789 @@
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int viva_usb_i2c_xfer(int bus, uint8_t addr, const uint8_t *tx, uint32_t tx_len, uint8_t *rx, uint32_t rx_len);
++extern void viva_usb_device_activate(vm_offset_t tphy_com, vm_offset_t musb);
++extern void viva_usb_device_deactivate(vm_offset_t musb);
++extern void sweet_hid_keyboard_key(uint32_t usagePage, uint32_t usage, int down);
++extern void sweet_hid_keyboard_report(const uint8_t *buf, uint32_t len, int is_boot);
++extern void sweet_hid_keyboard_set_connected(int connected, uint16_t vid, uint16_t pid);
++
++#define U3P_U2PHYDTM1           0x06cu
++#define P2C_RG_UART_EN          (1u << 16)
++#define P2C_DTM1_HOST_CLR       0x00000012u
++#define P2C_DTM1_HOST_SET       0x00003f2du
++
++#define MUSB_FADDR              0x00u
++#define MUSB_POWER              0x01u
++#define MUSB_INTRTX             0x02u
++#define MUSB_INTRRX             0x04u
++#define MUSB_INTRTXE            0x06u
++#define MUSB_INTRRXE            0x08u
++#define MUSB_INTRUSB            0x0au
++#define MUSB_INTRUSBE           0x0bu
++#define MUSB_INDEX              0x0eu
++#define MUSB_CSR0               0x12u
++#define MUSB_RXMAXP             0x14u
++#define MUSB_RXCSR              0x16u
++#define MUSB_RXCOUNT            0x18u
++#define MUSB_TYPE0              0x1au
++#define MUSB_NAKLIMIT0          0x1bu
++#define MUSB_RXTYPE             0x1cu
++#define MUSB_RXINTERVAL         0x1du
++#define MUSB_FIFO(ep)           (0x20u + 4u * (ep))
++#define MUSB_DEVCTL             0x60u
++#define MUSB_RXFIFOSZ           0x63u
++#define MUSB_RXFIFOADD          0x66u
++#define MUSB_SWRST              0x74u
++#define MTK_L1INTM              0xa4u
++#define MUSB_HSDMA_CTRL(ch)     (0x204u + 0x10u * (ch))
++#define MUSB_TXFUNCADDR(ep)     (0x480u + 8u * (ep))
++#define MUSB_RXFUNCADDR(ep)     (0x484u + 8u * (ep))
++
++#define POWER_RESET             0x08u
++#define POWER_HSMODE            0x10u
++#define POWER_HSENAB            0x20u
++#define POWER_SOFTCONN          0x40u
++
++#define DEVCTL_SESSION          0x01u
++#define DEVCTL_HM               0x04u
++#define DEVCTL_LSDEV            0x20u
++#define DEVCTL_FSDEV            0x40u
++
++#define INTR_CONN               0x10u
++#define INTR_DISCON             0x20u
++
++#define CSR0_RXPKTRDY           0x0001u
++#define CSR0_TXPKTRDY           0x0002u
++#define CSR0_H_RXSTALL          0x0004u
++#define CSR0_H_SETUPPKT         0x0008u
++#define CSR0_H_ERROR            0x0010u
++#define CSR0_H_REQPKT           0x0020u
++#define CSR0_H_STATUSPKT        0x0040u
++#define CSR0_H_NAKTIMEOUT       0x0080u
++#define CSR0_FLUSHFIFO          0x0100u
++
++#define RXCSR_RXPKTRDY          0x0001u
++#define RXCSR_H_ERROR           0x0004u
++#define RXCSR_DATAERROR         0x0008u
++#define RXCSR_FLUSHFIFO         0x0010u
++#define RXCSR_H_REQPKT          0x0020u
++#define RXCSR_H_RXSTALL         0x0040u
++#define RXCSR_CLRDATATOG        0x0080u
++
++#define ETA6965_I2C_BUS         5
++#define ETA6965_I2C_ADDR        0x6bu
++#define RT1715_I2C_BUS          6
++#define RT1715_I2C_ADDR         0x4eu
++#define RT1715_REG_CC_STATUS    0x1du
++
++#define USB_SPEED_HS            1u
++#define USB_SPEED_FS            2u
++#define USB_SPEED_LS            3u
++
++static inline uint8_t
++hrd8(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint8_t *)(b + o);
++}
++
++static inline void
++hwr8(vm_offset_t b, uint32_t o, uint8_t v)
++{
++	*(volatile uint8_t *)(b + o) = v;
++	__builtin_arm_dsb(0xf);
++}
++
++static inline uint16_t
++hrd16(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint16_t *)(b + o);
++}
++
++static inline void
++hwr16(vm_offset_t b, uint32_t o, uint16_t v)
++{
++	*(volatile uint16_t *)(b + o) = v;
++	__builtin_arm_dsb(0xf);
++}
++
++static inline uint32_t
++hrd32(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint32_t *)(b + o);
++}
++
++static inline void
++hwr32(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	*(volatile uint32_t *)(b + o) = v;
++	__builtin_arm_dsb(0xf);
++}
++
++static int vh_sleep_chan;
++
++static void
++vh_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&vh_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++vh_i2c_read8(int bus, uint8_t addr, uint8_t reg, uint8_t *val)
++{
++	return viva_usb_i2c_xfer(bus, addr, &reg, 1, val, 1);
++}
++
++static int
++vh_i2c_write8(int bus, uint8_t addr, uint8_t reg, uint8_t val)
++{
++	uint8_t buf[2] = { reg, val };
++	return viva_usb_i2c_xfer(bus, addr, buf, 2, NULL, 0);
++}
++
++static int
++vh_i2c_rmw8(int bus, uint8_t addr, uint8_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t cur = 0;
++	int r = vh_i2c_read8(bus, addr, reg, &cur);
++	if (r != 0) {
++		return r;
++	}
++	uint8_t next = (uint8_t)((cur & ~mask) | (val & mask));
++	return vh_i2c_write8(bus, addr, reg, next);
++}
++
++static int
++eta6965_set_otg(bool enable)
++{
++	int r;
++	if (enable) {
++		r = vh_i2c_rmw8(ETA6965_I2C_BUS, ETA6965_I2C_ADDR, 0x05u, 0x30u, 0x00u);
++		if (r != 0) {
++			return r;
++		}
++		r = vh_i2c_rmw8(ETA6965_I2C_BUS, ETA6965_I2C_ADDR, 0x02u, 0x80u, 0x80u);
++		if (r != 0) {
++			return r;
++		}
++		r = vh_i2c_rmw8(ETA6965_I2C_BUS, ETA6965_I2C_ADDR, 0x01u, 0x10u, 0x00u);
++		if (r != 0) {
++			return r;
++		}
++		return vh_i2c_rmw8(ETA6965_I2C_BUS, ETA6965_I2C_ADDR, 0x01u, 0x20u, 0x20u);
++	}
++	r = vh_i2c_rmw8(ETA6965_I2C_BUS, ETA6965_I2C_ADDR, 0x01u, 0x20u, 0x00u);
++	if (r != 0) {
++		return r;
++	}
++	return vh_i2c_rmw8(ETA6965_I2C_BUS, ETA6965_I2C_ADDR, 0x01u, 0x10u, 0x10u);
++}
++
++static int
++rt1715_detect_role(void)
++{
++	uint8_t cc = 0;
++	if (vh_i2c_read8(RT1715_I2C_BUS, RT1715_I2C_ADDR, RT1715_REG_CC_STATUS, &cc) != 0) {
++		return -1;
++	}
++	if (cc & 0x20u) {
++		return 0;
++	}
++	uint8_t cc1 = cc & 0x03u;
++	uint8_t cc2 = (cc >> 2) & 0x03u;
++	bool term_rd = (cc & 0x10u) != 0;
++	if (!term_rd) {
++		if (cc1 == 2u || cc2 == 2u) {
++			return 1;
++		}
++		return 0;
++	}
++	if (cc1 != 0 || cc2 != 0) {
++		return 2;
++	}
++	return 0;
++}
++
++static struct {
++	vm_offset_t tphy_com;
++	vm_offset_t musb;
++	int dual_role;
++	bool host_active;
++	bool dev_active;
++	bool otg_on;
++	bool enumerated;
++	uint8_t speed;
++	uint8_t ep0_maxp;
++	uint8_t dev_addr;
++	uint16_t vid;
++	uint16_t pid;
++	uint8_t hid_if;
++	uint8_t hid_ep;
++	uint16_t hid_maxp;
++	uint8_t hid_interval;
++	uint8_t hid_proto;
++	bool hid_boot_mode;
++	bool uac2_present;
++	uint32_t reports_rx;
++	uint32_t errors;
++} vh;
++
++static void
++vh_tphy_host_mode(vm_offset_t com)
++{
++	uint32_t v = hrd32(com, U3P_U2PHYDTM1);
++	v &= ~(P2C_RG_UART_EN | P2C_DTM1_HOST_CLR);
++	v |= P2C_DTM1_HOST_SET;
++	hwr32(com, U3P_U2PHYDTM1, v);
++	delay(800);
++}
++
++static void
++vh_fifo_write(vm_offset_t musb, uint8_t ep, const uint8_t *buf, uint32_t len)
++{
++	uint32_t off = MUSB_FIFO(ep);
++	for (uint32_t i = 0; i < len; i++) {
++		hwr8(musb, off, buf[i]);
++	}
++}
++
++static void
++vh_fifo_read(vm_offset_t musb, uint8_t ep, uint8_t *buf, uint32_t len)
++{
++	uint32_t off = MUSB_FIFO(ep);
++	for (uint32_t i = 0; i < len; i++) {
++		buf[i] = hrd8(musb, off);
++	}
++}
++
++static int
++vh_ep0_wait(vm_offset_t musb, uint16_t want_set, uint16_t want_clr, uint32_t timeout_ms)
++{
++	for (uint32_t t = 0; t < timeout_ms * 10u; t++) {
++		uint16_t csr = hrd16(musb, MUSB_CSR0);
++		if (csr & (CSR0_H_RXSTALL | CSR0_H_ERROR | CSR0_H_NAKTIMEOUT)) {
++			hwr16(musb, MUSB_CSR0, 0);
++			return -(int)(csr & 0x00ffu);
++		}
++		if (((csr & want_set) == want_set) && ((csr & want_clr) == 0)) {
++			return 0;
++		}
++		delay(100);
++	}
++	hwr16(musb, MUSB_CSR0, CSR0_FLUSHFIFO);
++	return -110;
++}
++
++static int
++vh_control_xfer(uint8_t addr, const uint8_t setup[8], uint8_t *data, uint16_t data_len, uint16_t *actual)
++{
++	vm_offset_t m = vh.musb;
++	bool dir_in = (setup[0] & 0x80u) != 0;
++
++	hwr8(m, MUSB_INDEX, 0);
++	hwr16(m, MUSB_TXFUNCADDR(0), addr);
++	hwr8(m, MUSB_TYPE0, (uint8_t)(vh.speed << 6));
++	hwr8(m, MUSB_NAKLIMIT0, 0x10u);
++
++	vh_fifo_write(m, 0, setup, 8);
++	hwr16(m, MUSB_CSR0, CSR0_H_SETUPPKT | CSR0_TXPKTRDY);
++	int r = vh_ep0_wait(m, 0, CSR0_TXPKTRDY, 250);
++	if (r != 0) {
++		return r;
++	}
++
++	uint16_t done = 0;
++	uint16_t maxp0 = vh.ep0_maxp ? vh.ep0_maxp : 64u;
++	if (data_len > 0 && dir_in) {
++		while (done < data_len) {
++			hwr16(m, MUSB_CSR0, CSR0_H_REQPKT);
++			r = vh_ep0_wait(m, CSR0_RXPKTRDY, 0, 250);
++			if (r != 0) {
++				return r;
++			}
++			uint16_t cnt = hrd16(m, MUSB_RXCOUNT);
++			uint16_t take = cnt;
++			if (done + take > data_len) {
++				take = (uint16_t)(data_len - done);
++			}
++			vh_fifo_read(m, 0, data + done, take);
++			for (uint16_t k = take; k < cnt; k++) {
++				(void)hrd8(m, MUSB_FIFO(0));
++			}
++			hwr16(m, MUSB_CSR0, 0);
++			done += take;
++			if (cnt < maxp0) {
++				break;
++			}
++		}
++		hwr16(m, MUSB_CSR0, CSR0_H_STATUSPKT | CSR0_TXPKTRDY);
++		r = vh_ep0_wait(m, 0, CSR0_TXPKTRDY, 250);
++	} else if (data_len > 0 && !dir_in) {
++		while (done < data_len) {
++			uint16_t chunk = (uint16_t)(data_len - done);
++			if (chunk > maxp0) {
++				chunk = maxp0;
++			}
++			vh_fifo_write(m, 0, data + done, chunk);
++			hwr16(m, MUSB_CSR0, CSR0_TXPKTRDY);
++			r = vh_ep0_wait(m, 0, CSR0_TXPKTRDY, 250);
++			if (r != 0) {
++				return r;
++			}
++			done += chunk;
++		}
++		hwr16(m, MUSB_CSR0, CSR0_H_STATUSPKT | CSR0_H_REQPKT);
++		r = vh_ep0_wait(m, CSR0_RXPKTRDY, 0, 250);
++		hwr16(m, MUSB_CSR0, 0);
++	} else {
++		hwr16(m, MUSB_CSR0, CSR0_H_STATUSPKT | CSR0_H_REQPKT);
++		r = vh_ep0_wait(m, CSR0_RXPKTRDY, 0, 250);
++		hwr16(m, MUSB_CSR0, 0);
++	}
++	if (actual != NULL) {
++		*actual = done;
++	}
++	return r;
++}
++
++static void
++vh_parse_config(const uint8_t *cfg, uint16_t len)
++{
++	uint8_t cur_if = 0xffu;
++	uint8_t cur_cls = 0;
++	uint8_t cur_proto = 0;
++	uint16_t pos = 0;
++
++	vh.hid_ep = 0;
++	vh.hid_if = 0;
++	vh.hid_maxp = 0;
++	vh.hid_interval = 4;
++	vh.hid_proto = 0;
++	vh.uac2_present = false;
++
++	while (pos + 2u <= len) {
++		uint8_t dlen = cfg[pos];
++		uint8_t dtype = cfg[pos + 1u];
++		if (dlen < 2u || pos + dlen > len) {
++			break;
++		}
++		if (dtype == 0x04u && dlen >= 9u) {
++			cur_if = cfg[pos + 2u];
++			cur_cls = cfg[pos + 5u];
++			cur_proto = cfg[pos + 7u];
++			if (cur_cls == 0x01u) {
++				vh.uac2_present = true;
++			}
++		} else if (dtype == 0x05u && dlen >= 7u && cur_cls == 0x03u) {
++			uint8_t ep_addr = cfg[pos + 2u];
++			uint8_t attr = cfg[pos + 3u] & 0x03u;
++			uint16_t maxp = (uint16_t)(cfg[pos + 4u] | ((uint16_t)cfg[pos + 5u] << 8));
++			uint8_t interval = cfg[pos + 6u];
++			if ((ep_addr & 0x80u) && attr == 0x03u && vh.hid_ep == 0) {
++				vh.hid_if = cur_if;
++				vh.hid_ep = ep_addr & 0x0fu;
++				vh.hid_maxp = maxp & 0x07ffu;
++				vh.hid_interval = interval ? interval : 4u;
++				vh.hid_proto = cur_proto;
++			}
++		}
++		pos += dlen;
++	}
++}
++
++static void
++vh_setup_hid_rx_ep(void)
++{
++	vm_offset_t m = vh.musb;
++	uint16_t maxp = vh.hid_maxp ? vh.hid_maxp : 64u;
++	if (maxp > 64u) {
++		maxp = 64u;
++	}
++	hwr8(m, MUSB_INDEX, 1);
++	hwr16(m, MUSB_RXFUNCADDR(1), vh.dev_addr);
++	hwr8(m, MUSB_RXFIFOSZ, 0x03u);
++	hwr16(m, MUSB_RXFIFOADD, 0x0010u);
++	hwr16(m, MUSB_RXMAXP, maxp);
++	hwr8(m, MUSB_RXTYPE, (uint8_t)((vh.speed << 6) | (3u << 4) | (vh.hid_ep & 0x0fu)));
++	hwr8(m, MUSB_RXINTERVAL, vh.hid_interval);
++	hwr16(m, MUSB_RXCSR, RXCSR_CLRDATATOG | RXCSR_FLUSHFIFO);
++	hwr8(m, MUSB_INDEX, 0);
++}
++
++static bool
++vh_enumerate_device(void)
++{
++	vm_offset_t m = vh.musb;
++	uint8_t dev_desc[18];
++	static uint8_t cfg_buf[512];
++	uint16_t got = 0;
++
++	hwr8(m, MUSB_POWER, POWER_HSENAB | POWER_RESET);
++	vh_sleep_ms(55);
++	hwr8(m, MUSB_POWER, POWER_HSENAB);
++	vh_sleep_ms(20);
++
++	uint8_t pwr = hrd8(m, MUSB_POWER);
++	uint8_t ctl = hrd8(m, MUSB_DEVCTL);
++	if (pwr & POWER_HSMODE) {
++		vh.speed = USB_SPEED_HS;
++		vh.ep0_maxp = 64u;
++	} else if (ctl & DEVCTL_LSDEV) {
++		vh.speed = USB_SPEED_LS;
++		vh.ep0_maxp = 8u;
++	} else {
++		vh.speed = USB_SPEED_FS;
++		vh.ep0_maxp = 8u;
++	}
++
++	uint8_t get_dev8[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0x00 };
++	if (vh_control_xfer(0, get_dev8, dev_desc, 8, &got) != 0 || got < 8u) {
++		return false;
++	}
++	uint8_t mps0 = dev_desc[7];
++	if (mps0 == 8u || mps0 == 16u || mps0 == 32u || mps0 == 64u) {
++		vh.ep0_maxp = mps0;
++	}
++
++	uint8_t get_dev[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00 };
++	if (vh_control_xfer(0, get_dev, dev_desc, sizeof(dev_desc), &got) != 0 || got < 18u) {
++		return false;
++	}
++	vh.vid = (uint16_t)(dev_desc[8] | ((uint16_t)dev_desc[9] << 8));
++	vh.pid = (uint16_t)(dev_desc[10] | ((uint16_t)dev_desc[11] << 8));
++
++	uint8_t set_addr[8] = { 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	if (vh_control_xfer(0, set_addr, NULL, 0, NULL) != 0) {
++		return false;
++	}
++	vh.dev_addr = 1;
++	vh_sleep_ms(5);
++
++	uint8_t get_cfg9[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 9, 0x00 };
++	if (vh_control_xfer(1, get_cfg9, cfg_buf, 9, &got) != 0 || got < 9u) {
++		return false;
++	}
++	uint16_t total = (uint16_t)(cfg_buf[2] | ((uint16_t)cfg_buf[3] << 8));
++	if (total > sizeof(cfg_buf)) {
++		total = sizeof(cfg_buf);
++	}
++	uint8_t get_cfg[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, (uint8_t)(total & 0xffu), (uint8_t)(total >> 8) };
++	if (vh_control_xfer(1, get_cfg, cfg_buf, total, &got) != 0 || got < 9u) {
++		return false;
++	}
++	uint8_t cfg_val = cfg_buf[5] ? cfg_buf[5] : 1u;
++	vh_parse_config(cfg_buf, got);
++
++	uint8_t set_cfg[8] = { 0x00, 0x09, cfg_val, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	if (vh_control_xfer(1, set_cfg, NULL, 0, NULL) != 0) {
++		return false;
++	}
++
++	vh.hid_boot_mode = false;
++	if (vh.hid_ep != 0) {
++		uint8_t set_idle[8] = { 0x21, 0x0a, 0x00, 0x00, vh.hid_if, 0x00, 0x00, 0x00 };
++		(void)vh_control_xfer(1, set_idle, NULL, 0, NULL);
++		if (vh.vid == 0x1209u && vh.pid == 0x0001u) {
++			uint8_t set_rep[8] = { 0x21, 0x0b, 0x01, 0x00, vh.hid_if, 0x00, 0x00, 0x00 };
++			if (vh_control_xfer(1, set_rep, NULL, 0, NULL) != 0) {
++				uint8_t set_boot[8] = { 0x21, 0x0b, 0x00, 0x00, vh.hid_if, 0x00, 0x00, 0x00 };
++				if (vh_control_xfer(1, set_boot, NULL, 0, NULL) == 0) {
++					vh.hid_boot_mode = true;
++				}
++			}
++		} else if (vh.hid_proto == 1u && !(vh.vid == 0x0661u && vh.pid == 0x0881u)) {
++			uint8_t set_boot[8] = { 0x21, 0x0b, 0x00, 0x00, vh.hid_if, 0x00, 0x00, 0x00 };
++			if (vh_control_xfer(1, set_boot, NULL, 0, NULL) == 0) {
++				vh.hid_boot_mode = true;
++			}
++		}
++		vh_setup_hid_rx_ep();
++		sweet_hid_keyboard_set_connected(1, vh.vid, vh.pid);
++	}
++
++	vh.enumerated = true;
++	printf("VIVA USB HOST: enumerated %04x:%04x speed=%u hid_if=%u hid_ep=0x%02x maxp=%u boot=%u uac2=%u\n",
++	    vh.vid, vh.pid, vh.speed, vh.hid_if, vh.hid_ep | 0x80u, vh.hid_maxp, vh.hid_boot_mode ? 1u : 0u,
++	    vh.uac2_present ? 1u : 0u);
++	return true;
++}
++
++static void
++vh_poll_hid(void)
++{
++	if (!vh.enumerated || vh.hid_ep == 0) {
++		return;
++	}
++	vm_offset_t m = vh.musb;
++	hwr8(m, MUSB_INDEX, 1);
++	uint16_t csr = hrd16(m, MUSB_RXCSR);
++	if (csr & (RXCSR_H_ERROR | RXCSR_H_RXSTALL | RXCSR_DATAERROR)) {
++		vh.errors++;
++		hwr16(m, MUSB_RXCSR, RXCSR_FLUSHFIFO);
++		hwr8(m, MUSB_INDEX, 0);
++		return;
++	}
++	if (csr & RXCSR_RXPKTRDY) {
++		uint8_t buf[64];
++		uint16_t cnt = hrd16(m, MUSB_RXCOUNT);
++		if (cnt > sizeof(buf)) {
++			cnt = sizeof(buf);
++		}
++		vh_fifo_read(m, 1, buf, cnt);
++		hwr16(m, MUSB_RXCSR, 0);
++		vh.reports_rx++;
++		sweet_hid_keyboard_report(buf, cnt, vh.hid_boot_mode ? 1 : 0);
++	} else if (!(csr & RXCSR_H_REQPKT)) {
++		hwr16(m, MUSB_RXCSR, RXCSR_H_REQPKT);
++	}
++	hwr8(m, MUSB_INDEX, 0);
++}
++
++static void
++vh_enter_host(void)
++{
++	vm_offset_t m = vh.musb;
++	if (vh.dev_active) {
++		viva_usb_device_deactivate(m);
++		vh.dev_active = false;
++	}
++	if (!vh.otg_on) {
++		int r = eta6965_set_otg(true);
++		vh.otg_on = (r == 0);
++		printf("VIVA USB HOST: ETA6965 OTG 5V %s (rc=%d)\n", vh.otg_on ? "ON" : "FAILED", r);
++		vh_sleep_ms(20);
++	}
++	vh_tphy_host_mode(vh.tphy_com);
++	hwr8(m, MUSB_POWER, 0);
++	for (uint32_t ch = 0; ch < 8; ch++) {
++		hwr32(m, MUSB_HSDMA_CTRL(ch), 0);
++	}
++	hwr8(m, MUSB_SWRST, 0x03u);
++	delay(50);
++	hwr8(m, MUSB_SWRST, 0x00u);
++	uint8_t babble = hrd8(m, MUSB_SWRST);
++	babble = (uint8_t)((babble | 0x80u) & ~0x40u);
++	hwr8(m, MUSB_SWRST, babble);
++	hwr32(m, MTK_L1INTM, 0);
++	hwr8(m, MUSB_INTRUSBE, 0);
++	hwr16(m, MUSB_INTRTXE, 0);
++	hwr16(m, MUSB_INTRRXE, 0);
++	(void)hrd8(m, MUSB_INTRUSB);
++	(void)hrd16(m, MUSB_INTRTX);
++	(void)hrd16(m, MUSB_INTRRX);
++	hwr8(m, MUSB_DEVCTL, 0);
++	vh_sleep_ms(5);
++	hwr8(m, MUSB_POWER, POWER_HSENAB);
++	hwr8(m, MUSB_DEVCTL, DEVCTL_SESSION);
++	vh.host_active = true;
++	vh.enumerated = false;
++}
++
++static void
++vh_leave_host(void)
++{
++	if (vh.enumerated) {
++		sweet_hid_keyboard_set_connected(0, 0, 0);
++		vh.enumerated = false;
++	}
++	if (vh.host_active) {
++		hwr8(vh.musb, MUSB_DEVCTL, 0);
++		hwr8(vh.musb, MUSB_POWER, 0);
++		vh.host_active = false;
++	}
++	if (vh.otg_on) {
++		(void)eta6965_set_otg(false);
++		vh.otg_on = false;
++	}
++}
++
++static void
++vh_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	vh_sleep_ms(200);
++	if (!vh.dual_role) {
++		vh_enter_host();
++	} else {
++		int role = rt1715_detect_role();
++		if (role == 1) {
++			vh_enter_host();
++		} else {
++			viva_usb_device_activate(vh.tphy_com, vh.musb);
++			vh.dev_active = true;
++		}
++	}
++
++	uint32_t ticks = 0;
++	for (;;) {
++		if (vh.dual_role && (ticks % 50u) == 0) {
++			int role = rt1715_detect_role();
++			if (role == 1 && !vh.host_active) {
++				printf("VIVA USB DRD: Rd detected -> switching to Host\n");
++				vh_enter_host();
++			} else if (role == 2 && !vh.dev_active) {
++				printf("VIVA USB DRD: Rp detected -> switching to Device link\n");
++				vh_leave_host();
++				viva_usb_device_activate(vh.tphy_com, vh.musb);
++				vh.dev_active = true;
++			} else if (role == 0 && vh.host_active) {
++				printf("VIVA USB DRD: detached -> leaving Host\n");
++				vh_leave_host();
++			}
++		}
++
++		if (vh.host_active) {
++			uint8_t intr = hrd8(vh.musb, MUSB_INTRUSB);
++			if (intr & INTR_DISCON) {
++				if (vh.enumerated) {
++					printf("VIVA USB HOST: device disconnected\n");
++					sweet_hid_keyboard_set_connected(0, 0, 0);
++					vh.enumerated = false;
++				}
++			}
++			if (!vh.enumerated) {
++				uint8_t ctl = hrd8(vh.musb, MUSB_DEVCTL);
++				if ((intr & INTR_CONN) || ((ctl & DEVCTL_HM) && (ctl & (DEVCTL_FSDEV | DEVCTL_LSDEV)))) {
++					if (!vh_enumerate_device()) {
++						vh_sleep_ms(250);
++					}
++				}
++			} else {
++				vh_poll_hid();
++			}
++		}
++		ticks++;
++		vh_sleep_ms(4);
++	}
++}
++
++void
++viva_usb_host_start(vm_offset_t tphy_com, vm_offset_t musb, int dual_role)
++{
++	thread_t thread;
++	vh.tphy_com = tphy_com;
++	vh.musb = musb;
++	vh.dual_role = dual_role;
++	printf("VIVA USB HOST: starting (%s)\n", dual_role ? "dual-role auto" : "forced host");
++	if (kernel_thread_start(vh_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++static bool
++ascii_to_hid(char c, uint8_t *usage, bool *shift)
++{
++	*shift = false;
++	if (c >= 'a' && c <= 'z') {
++		*usage = (uint8_t)(0x04u + (c - 'a'));
++		return true;
++	}
++	if (c >= 'A' && c <= 'Z') {
++		*usage = (uint8_t)(0x04u + (c - 'A'));
++		*shift = true;
++		return true;
++	}
++	if (c >= '1' && c <= '9') {
++		*usage = (uint8_t)(0x1eu + (c - '1'));
++		return true;
++	}
++	switch (c) {
++	case '0': *usage = 0x27u; return true;
++	case '\n': case '\r': *usage = 0x28u; return true;
++	case ' ': *usage = 0x2cu; return true;
++	case '-': *usage = 0x2du; return true;
++	case '=': *usage = 0x2eu; return true;
++	case '.': *usage = 0x37u; return true;
++	case ',': *usage = 0x36u; return true;
++	case '/': *usage = 0x38u; return true;
++	default: return false;
++	}
++}
++
++void
++viva_kbd_link(const char *args, char *out, size_t len)
++{
++	while (*args == ' ') {
++		args++;
++	}
++	if (*args == 0 || strncmp(args, "status", 6) == 0) {
++		snprintf(out, len, "kbd: host=%u drd=%u otg=%u enum=%u vid=%04x pid=%04x ep=0x%02x boot=%u uac2=%u rx=%u err=%u\n",
++		    vh.host_active ? 1u : 0u, (unsigned)vh.dual_role, vh.otg_on ? 1u : 0u,
++		    vh.enumerated ? 1u : 0u, vh.vid, vh.pid, vh.hid_ep ? (vh.hid_ep | 0x80u) : 0u,
++		    vh.hid_boot_mode ? 1u : 0u, vh.uac2_present ? 1u : 0u, vh.reports_rx, vh.errors);
++		return;
++	}
++	if (strncmp(args, "type ", 5) == 0) {
++		const char *p = args + 5;
++		uint32_t sent = 0;
++		for (; *p != 0; p++) {
++			uint8_t u = 0;
++			bool sh = false;
++			if (!ascii_to_hid(*p, &u, &sh)) {
++				continue;
++			}
++			if (sh) {
++				sweet_hid_keyboard_key(0x07u, 0xe1u, 1);
++				delay(5000);
++			}
++			sweet_hid_keyboard_key(0x07u, u, 1);
++			delay(10000);
++			sweet_hid_keyboard_key(0x07u, u, 0);
++			if (sh) {
++				delay(5000);
++				sweet_hid_keyboard_key(0x07u, 0xe1u, 0);
++			}
++			delay(10000);
++			sent++;
++		}
++		snprintf(out, len, "kbd: typed %u chars\n", sent);
++		return;
++	}
++	uint32_t usage = 0;
++	int down = -1;
++	const char *p = args;
++	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++		p += 2;
++	}
++	while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
++		uint32_t d = (*p <= '9') ? (uint32_t)(*p - '0') : (uint32_t)((*p | 0x20) - 'a' + 10);
++		usage = (usage << 4) | d;
++		p++;
++	}
++	while (*p == ' ') {
++		p++;
++	}
++	if (*p == '0' || *p == '1') {
++		down = (*p == '1') ? 1 : 0;
++	}
++	if (usage == 0) {
++		snprintf(out, len, "usage: kbd status | kbd <usage_hex> [0|1] | kbd type <text>\n");
++		return;
++	}
++	if (down < 0) {
++		sweet_hid_keyboard_key(0x07u, usage, 1);
++		delay(20000);
++		sweet_hid_keyboard_key(0x07u, usage, 0);
++		snprintf(out, len, "kbd: tap 0x%02x\n", usage);
++	} else {
++		sweet_hid_keyboard_key(0x07u, usage, down);
++		snprintf(out, len, "kbd: 0x%02x %s\n", usage, down ? "down" : "up");
++	}
++}
++#endif
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 8493f7f..bccdab6 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -25,6 +25,7 @@
+ #include "IOHIDEventService.h"
+ #include "IOHIDEventServiceUserClient.h"
+ #include "IOHIDEvent.h"
++#include "IOHIDDeviceKeys.h"
+ #include "IOHIDKeys.h"
+ #include "IOHIDPrivateKeys.h"
+ #include "IOHIDUsageTables.h"
+@@ -347,8 +348,206 @@ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+ 
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
++class SweetHIDKeyboard : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDKeyboard);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	void key(UInt32 usagePage, UInt32 usage, bool down);
++	void reportBoot(const uint8_t rep[8]);
++	void reportConsumer(uint16_t usage);
++	void releaseAll(void);
++	void setConnected(bool connected, uint16_t vid, uint16_t pid);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_GenericDesktop; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_GD_Keyboard; }
++	virtual OSString *getTransport() APPLE_KEXT_OVERRIDE { return OSString::withCString("USB"); }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("Snap-In Keyboard"); }
++	virtual UInt32 getVendorID() APPLE_KEXT_OVERRIDE { return 0x1209; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0001; }
++private:
++	IOLock *fKbdLock;
++	uint8_t fPrevMods;
++	uint8_t fPrevKeys[6];
++	uint16_t fPrevConsumer;
++};
++OSDefineMetaClassAndStructors(SweetHIDKeyboard, IOHIDEventService);
++
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
++static SweetHIDKeyboard *gSweetKeyboard;
++
++bool
++SweetHIDKeyboard::start(IOService *provider)
++{
++	fKbdLock = IOLockAlloc();
++	if (!fKbdLock || !IOHIDEventService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOHIDBuiltInKey, kOSBooleanFalse);
++	setProperty(kIOHIDManufacturerKey, "Kumi");
++	setProperty(kIOHIDCountryCodeKey, 0ULL, 32);
++	setProperty(kIOHIDStandardTypeKey, 0ULL, 32);
++
++	OSArray *pairs = OSArray::withCapacity(2);
++	if (pairs) {
++		static const UInt32 pairSpecs[2][2] = {
++			{ kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard },
++			{ kHIDPage_Consumer, kHIDUsage_Csmr_ConsumerControl },
++		};
++		for (int i = 0; i < 2; i++) {
++			OSDictionary *d = OSDictionary::withCapacity(2);
++			OSNumber *p = OSNumber::withNumber(pairSpecs[i][0], 32);
++			OSNumber *u = OSNumber::withNumber(pairSpecs[i][1], 32);
++			if (d && p && u) {
++				d->setObject(kIOHIDDeviceUsagePageKey, p);
++				d->setObject(kIOHIDDeviceUsageKey, u);
++				pairs->setObject(d);
++			}
++			OSSafeReleaseNULL(d);
++			OSSafeReleaseNULL(p);
++			OSSafeReleaseNULL(u);
++		}
++		setProperty(kIOHIDDeviceUsagePairsKey, pairs);
++		pairs->release();
++	}
++
++	gSweetKeyboard = this;
++	registerService();
++	IOLog("SWEET HID: external USB keyboard registered\n");
++	return true;
++}
++
++void
++SweetHIDKeyboard::free(void)
++{
++	if (gSweetKeyboard == this) {
++		gSweetKeyboard = NULL;
++	}
++	if (fKbdLock) {
++		IOLockFree(fKbdLock);
++		fKbdLock = NULL;
++	}
++	IOHIDEventService::free();
++}
++
++void
++SweetHIDKeyboard::key(UInt32 usagePage, UInt32 usage, bool down)
++{
++	viva_cpufreq_ui_activity();
++	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), usagePage, usage, down);
++	if (event) {
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++void
++SweetHIDKeyboard::reportBoot(const uint8_t rep[8])
++{
++	if (rep[2] == 0x01 && rep[3] == 0x01 && rep[4] == 0x01 &&
++	    rep[5] == 0x01 && rep[6] == 0x01 && rep[7] == 0x01) {
++		return;
++	}
++	uint8_t upKeys[6];
++	uint8_t downKeys[6];
++	int nUp = 0, nDown = 0;
++	uint8_t modsUp = 0, modsDown = 0;
++
++	IOLockLock(fKbdLock);
++	uint8_t modsDiff = (uint8_t)(rep[0] ^ fPrevMods);
++	modsUp = (uint8_t)(modsDiff & fPrevMods);
++	modsDown = (uint8_t)(modsDiff & rep[0]);
++	for (int i = 0; i < 6; i++) {
++		uint8_t pk = fPrevKeys[i];
++		if (pk == 0) {
++			continue;
++		}
++		bool still = false;
++		for (int j = 0; j < 6; j++) {
++			if (rep[2 + j] == pk) {
++				still = true;
++				break;
++			}
++		}
++		if (!still) {
++			upKeys[nUp++] = pk;
++		}
++	}
++	for (int j = 0; j < 6; j++) {
++		uint8_t ck = rep[2 + j];
++		if (ck == 0) {
++			continue;
++		}
++		bool had = false;
++		for (int i = 0; i < 6; i++) {
++			if (fPrevKeys[i] == ck) {
++				had = true;
++				break;
++			}
++		}
++		if (!had) {
++			downKeys[nDown++] = ck;
++		}
++	}
++	fPrevMods = rep[0];
++	memcpy(fPrevKeys, rep + 2, 6);
++	IOLockUnlock(fKbdLock);
++
++	for (int i = 0; i < nUp; i++) {
++		key(kHIDPage_KeyboardOrKeypad, upKeys[i], false);
++	}
++	for (uint32_t b = 0; b < 8; b++) {
++		if (modsUp & (1u << b)) {
++			key(kHIDPage_KeyboardOrKeypad, 0xe0u + b, false);
++		}
++	}
++	for (uint32_t b = 0; b < 8; b++) {
++		if (modsDown & (1u << b)) {
++			key(kHIDPage_KeyboardOrKeypad, 0xe0u + b, true);
++		}
++	}
++	for (int i = 0; i < nDown; i++) {
++		key(kHIDPage_KeyboardOrKeypad, downKeys[i], true);
++	}
++}
++
++void
++SweetHIDKeyboard::reportConsumer(uint16_t usage)
++{
++	uint16_t prev = 0;
++	IOLockLock(fKbdLock);
++	prev = fPrevConsumer;
++	fPrevConsumer = usage;
++	IOLockUnlock(fKbdLock);
++	if (prev != 0 && prev != usage) {
++		key(kHIDPage_Consumer, prev, false);
++	}
++	if (usage != 0 && usage != prev) {
++		key(kHIDPage_Consumer, usage, true);
++	}
++}
++
++void
++SweetHIDKeyboard::releaseAll(void)
++{
++	uint8_t zero[8] = { 0 };
++	reportBoot(zero);
++	reportConsumer(0);
++}
++
++void
++SweetHIDKeyboard::setConnected(bool connected, uint16_t vid, uint16_t pid)
++{
++	if (!connected) {
++		releaseAll();
++		return;
++	}
++	if (vid != 0) {
++		setProperty(kIOHIDVendorIDKey, (unsigned long long)vid, 32);
++		setProperty(kIOHIDProductIDKey, (unsigned long long)pid, 32);
++	}
++}
+ 
+ bool
+ SweetHIDButtons::start(IOService *provider)
+@@ -570,3 +769,42 @@ sweet_hid_touch(int finger, int down, int x, int y)
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+ }
++
++extern "C" void
++sweet_hid_keyboard_key(UInt32 usagePage, UInt32 usage, int down)
++{
++	if (gSweetKeyboard && usage != 0) {
++		gSweetKeyboard->key(usagePage, usage, down != 0);
++	}
++}
++
++extern "C" void
++sweet_hid_keyboard_report(const uint8_t *buf, uint32_t len, int is_boot)
++{
++	if (!gSweetKeyboard || buf == NULL || len == 0) {
++		return;
++	}
++	if (is_boot) {
++		if (len >= 8) {
++			gSweetKeyboard->reportBoot(buf);
++		}
++		return;
++	}
++	uint8_t rid = buf[0];
++	if ((rid == 1u || rid == 4u) && len >= 9u) {
++		gSweetKeyboard->reportBoot(buf + 1);
++	} else if ((rid == 2u || rid == 3u) && len >= 3u) {
++		uint16_t u = (uint16_t)(buf[1] | ((uint16_t)buf[2] << 8));
++		gSweetKeyboard->reportConsumer(u);
++	} else if (len == 8u) {
++		gSweetKeyboard->reportBoot(buf);
++	}
++}
++
++extern "C" void
++sweet_hid_keyboard_set_connected(int connected, uint16_t vid, uint16_t pid)
++{
++	if (gSweetKeyboard) {
++		gSweetKeyboard->setConnected(connected != 0, vid, pid);
++	}
++}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index a8d6633..dafe0db 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -139,6 +139,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetHIDKeyboard;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDKeyboard;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
